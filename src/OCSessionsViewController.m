@@ -1,6 +1,11 @@
 // OCSessionsViewController - list of OpenCode sessions from the in-app engine.
+// t3code's home list, natively: rows with title, relative time and
+// model, a Working mark on sessions the agent is busy in, grouped
+// Today / Earlier, + starts a new thread. Tapping a thread opens
+// the native t3code-style chat (OCChatViewController), which talks
+// directly to our OpenCode server on 4096.
 #import "OCSessionsViewController.h"
-#import "OCT3WebViewController.h"
+#import "OCChatViewController.h"
 #import "OCEngineViewController.h"
 #import "OCServerClient.h"
 #import "OCSettings.h"
@@ -9,12 +14,45 @@
 @interface OCSessionsViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) NSArray *sessions;
+@property (nonatomic, strong) NSArray *sectionTitles; // @"Today", @"Earlier" (only the non-empty ones)
+@property (nonatomic, strong) NSArray *sectionedSessions; // parallel arrays of session dicts
 @property (nonatomic, strong) UILabel *greetingLabel;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 @property (nonatomic, strong, nullable) id engineStateToken;
 @property (nonatomic, assign) BOOL listLoadFailed;
+@property (nonatomic, assign) BOOL creatingSession;
 @end
+
+// Relative time, t3code's way ("2m ago", "3h ago", "Yesterday").
+// The server's time.created is epoch milliseconds.
+static NSString *OCRelativeTime(NSNumber *createdMs) {
+    if (![createdMs isKindOfClass:[NSNumber class]] || createdMs.doubleValue <= 0) return @"";
+    NSTimeInterval created = createdMs.doubleValue / 1000.0;
+    NSTimeInterval age = [[NSDate date] timeIntervalSince1970] - created;
+    if (age < 60) return @"Just now";
+    if (age < 3600) return [NSString stringWithFormat:@"%ldm ago", (long)(age / 60)];
+    if (age < 86400) return [NSString stringWithFormat:@"%ldh ago", (long)(age / 3600)];
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:created];
+    if ([cal isDateInYesterday:date]) return @"Yesterday";
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateStyle = NSDateFormatterMediumStyle;
+    formatter.timeStyle = NSDateFormatterNoStyle;
+    return [formatter stringFromDate:date];
+}
+
+// YES when the agent is busy in this session (time.busy past
+// time.idle). The list endpoint carries the same time block the
+// chat's idle check reads.
+static BOOL OCSessionIsWorking(NSDictionary *session) {
+    NSDictionary *time = session[@"time"];
+    if (![time isKindOfClass:[NSDictionary class]]) return NO;
+    NSNumber *busy = time[@"busy"];
+    NSNumber *idle = time[@"idle"];
+    if (![busy isKindOfClass:[NSNumber class]] || ![idle isKindOfClass:[NSNumber class]]) return NO;
+    return busy.longLongValue > 0 && idle.longLongValue < busy.longLongValue;
+}
 
 @implementation OCSessionsViewController
 
@@ -139,57 +177,114 @@ static NSString *OCGreetingForNow(void) {
             // listening on 4096.
             self.listLoadFailed = YES;
             self.sessions = @[];
+            [self groupSessionsIntoSections];
             [self.tableView reloadData];
             self.statusLabel.text = [NSString stringWithFormat:@"Engine: %@  ·  Could not load chats (%@). Pull to retry.", engine.stateDescription, error.localizedDescription ?: @"server not answering"];
             return;
         }
         self.listLoadFailed = NO;
         self.sessions = sessions ?: @[];
+        [self groupSessionsIntoSections];
         [self.tableView reloadData];
         if (!self.sessions.count) self.statusLabel.text = @"No sessions yet. Tap + to start one.";
     }];
 }
 
+// Group the list into Today / Earlier by time.created. Sessions
+// without a time land in Earlier; if none has a time at all there
+// is a single section with no header.
+- (void)groupSessionsIntoSections {
+    NSMutableArray *today = [NSMutableArray array];
+    NSMutableArray *earlier = [NSMutableArray array];
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    BOOL anyTime = NO;
+    for (NSDictionary *s in self.sessions) {
+        NSDictionary *time = s[@"time"];
+        NSNumber *created = [time isKindOfClass:[NSDictionary class]] ? time[@"created"] : nil;
+        if ([created isKindOfClass:[NSNumber class]] && created.doubleValue > 0) {
+            anyTime = YES;
+            NSDate *date = [NSDate dateWithTimeIntervalSince1970:created.doubleValue / 1000.0];
+            if ([cal isDateInToday:date]) [today addObject:s];
+            else [earlier addObject:s];
+        } else {
+            [earlier addObject:s];
+        }
+    }
+    if (!anyTime) {
+        self.sectionTitles = @[];
+        self.sectionedSessions = @[self.sessions];
+        return;
+    }
+    NSMutableArray *titles = [NSMutableArray array];
+    NSMutableArray *sections = [NSMutableArray array];
+    if (today.count) { [titles addObject:@"Today"]; [sections addObject:today]; }
+    if (earlier.count) { [titles addObject:@"Earlier"]; [sections addObject:earlier]; }
+    self.sectionTitles = titles;
+    self.sectionedSessions = sections;
+}
+
 - (void)newChat {
-    // t3 manages its own threads: + opens the t3 UI root and the
-    // user starts the thread there, instead of creating an empty
-    // OpenCode session first.
-    [self openT3Chat];
+    // + starts a real OpenCode session first, then opens the
+    // native chat on it: the chat needs a session ID to load
+    // messages and send prompts.
+    if (self.creatingSession) return;
+    self.creatingSession = YES;
+    self.statusLabel.text = @"Starting a new chat…";
+    __weak typeof(self) weakSelf = self;
+    [[self client] createSessionWithTitle:nil agent:nil completion:^(NSDictionary *session, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.creatingSession = NO;
+        if (error || !session[@"id"]) {
+            strongSelf.statusLabel.text = [NSString stringWithFormat:@"Could not start a chat (%@). Pull to retry.", error.localizedDescription ?: @"server not answering"];
+            return;
+        }
+        [strongSelf openChatWithSession:session];
+    }];
 }
 
 - (void)openSession:(NSDictionary *)session {
-    // User decision (2026-11-26): the basic native chat is
-    // removed; tapping a thread opens t3code's UI instead
-    // (https://github.com/pingdotgg/t3code), served by the t3
-    // server the engine starts in the guest and wired to our
-    // OpenCode server. t3 threads are t3-managed, not OpenCode
-    // sessions, so there is no 1:1 mapping: the tap opens the
-    // t3 UI root (its own thread list) and the user picks or
-    // starts a thread there. No pairing, no connect screen, no
-    // QR, no sign-in: the pairing URL is loaded
-    // programmatically on the first open per engine run. The
-    // Terminal stays reachable from the Engine tab (Show
+    // Tapping a thread opens the native t3code-style chat on that
+    // OpenCode session. No pairing, no connect screen, no QR, no
+    // sign-in: the chat talks directly to the server on 4096.
+    // The Terminal stays reachable from the Engine tab (Show
     // terminal).
-    (void)session;
-    [self openT3Chat];
+    [self openChatWithSession:session];
 }
 
-- (void)openT3Chat {
-    OCT3WebViewController *chat = [[OCT3WebViewController alloc] init];
+- (void)openChatWithSession:(NSDictionary *)session {
+    OCChatViewController *chat = [[OCChatViewController alloc] initWithSession:session];
     [self.navigationController pushViewController:chat animated:YES];
 }
 
 #pragma mark - Table
 
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return MAX(1, (NSInteger)self.sectionedSessions.count);
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    if (section < (NSInteger)self.sectionTitles.count) return self.sectionTitles[section];
+    return nil;
+}
+
+- (NSArray *)sessionsInSection:(NSInteger)section {
+    if (section < (NSInteger)self.sectionedSessions.count) return self.sectionedSessions[section];
+    return @[];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return self.sessions.count;
+    (void)tableView;
+    return [self sessionsInSection:section].count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     static NSString *cellID = @"SessionCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellID];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellID];
-    NSDictionary *s = self.sessions[indexPath.row];
+    NSDictionary *s = [self sessionsInSection:indexPath.section][indexPath.row];
     NSString *title = s[@"title"];
     if (![title isKindOfClass:[NSString class]] || !title.length) title = @"New session";
     cell.textLabel.text = title;
@@ -197,8 +292,18 @@ static NSString *OCGreetingForNow(void) {
     NSString *modelID = [model isKindOfClass:[NSDictionary class]] ? model[@"id"] : nil;
     NSNumber *cost = s[@"cost"];
     NSMutableString *detail = [NSMutableString string];
-    if ([modelID isKindOfClass:[NSString class]]) [detail appendString:modelID];
+    NSDictionary *time = s[@"time"];
+    NSString *when = OCRelativeTime([time isKindOfClass:[NSDictionary class]] ? time[@"created"] : nil);
+    if (when.length) [detail appendString:when];
+    if ([modelID isKindOfClass:[NSString class]]) {
+        if (detail.length) [detail appendString:@"  ·  "];
+        [detail appendString:modelID];
+    }
     if ([cost isKindOfClass:[NSNumber class]] && cost.doubleValue > 0) [detail appendFormat:@"  ·  $%.4f", cost.doubleValue];
+    if (OCSessionIsWorking(s)) {
+        if (detail.length) [detail appendString:@"  ·  "];
+        [detail appendString:@"Working"];
+    }
     cell.detailTextLabel.text = detail;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
@@ -206,14 +311,14 @@ static NSString *OCGreetingForNow(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    [self openSession:self.sessions[indexPath.row]];
+    [self openSession:[self sessionsInSection:indexPath.section][indexPath.row]];
 }
 
-- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath { return YES; }
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath { (void)indexPath; return YES; }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle != UITableViewCellEditingStyleDelete) return;
-    NSDictionary *s = self.sessions[indexPath.row];
+    NSDictionary *s = [self sessionsInSection:indexPath.section][indexPath.row];
     NSString *sessionID = s[@"id"];
     if (![sessionID isKindOfClass:[NSString class]]) return;
     __weak typeof(self) weakSelf = self;

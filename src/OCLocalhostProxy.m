@@ -42,10 +42,13 @@
 
 // The ports forwarded when the user has not configured any. The
 // common localhost haunts: dev servers (3000, 5000, 8080),
-// Jupyter (8888), T3 Code pairing (3773). 4096 and 8000 are NOT
+// Jupyter (8888). 4096 and 8000 are NOT
 // here: OCVsockBridge already owns them (the OpenCode server and
 // app.py), and a second bind on either fails with EADDRINUSE.
-#define OC_LOCALHOST_DEFAULT_PORTS 3000, 3773, 5000, 8080, 8888
+// (3773 was the t3 server's port; the t3 server was removed
+// 2026-11-27, so it is no longer a default. A user who saved it
+// keeps it in their own list.)
+#define OC_LOCALHOST_DEFAULT_PORTS 3000, 5000, 8080, 8888
 
 static NSString * const kOCLocalhostPortsDefaultsKey = @"opencode.localhostPorts";
 

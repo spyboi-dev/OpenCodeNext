@@ -12,7 +12,7 @@
 // native OS — for any port, any tool, any agent.
 //
 // The forwarded set is the union of two sources. The configured
-// ports (the user's manual list, defaults 3000, 3773, 5000, 8080,
+// ports (the user's manual list, defaults 3000, 5000, 8080,
 // 8888) are always forwarded, even before anything listens in the
 // guest. And the proxy polls the bridge once a second for the
 // guest's listening TCP ports (a port-0 control request; the bridge

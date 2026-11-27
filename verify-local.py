@@ -351,29 +351,35 @@ new_strings = ["Retrying in 60s", "Automatic retry: starting engine",
                "resetGuestDataWithError"]
 for m in new_strings:
     check(f"new string present: {m}", m in blob)
-# The t3code chat UI (2026-11-26): Threads taps open
-# OCT3WebViewController, a WKWebView shell over the t3 server the
-# engine starts in the guest (127.0.0.1:3773, via the localhost
-# proxy), wired to our OpenCode server on 4096 through the
-# provider settings the bootstrap seeds. First open per engine
-# run loads the one-time pairing URL the bootstrap captured;
-# later opens load the t3 root with the t3_session cookie. A
-# failed load shows a retry screen, never a pairing/connect
-# screen. The basic native chat (OCChatViewController) is deleted.
+# The native t3code-style chat (2026-11-27, user direction: "use
+# our opencode cli server and native t3code ui"): Threads taps open
+# OCChatViewController, a native UIKit chat built to t3code's
+# mobile design (user bubbles, plain assistant text, compact tool
+# rows, Thinking rows, inline Approval cards, floating glass
+# composer pill with model chip + send/stop button). It talks
+# directly to our OpenCode server on 4096 through OCServerClient
+# (Basic auth, same 2.3.0 API as before). The t3 server is gone:
+# no t3 bootstrap, no install, no 3773, no pairing URL, no
+# t3Failed/t3ServerReady state, no "Starting the t3 server" wait.
+for m in ["OCChatViewController",
+          "How can I help?",
+          "APPROVAL NEEDED",
+          "Allow once",
+          "Always allow",
+          "Working",  # footer is "Working…" — the ellipsis splits the UTF-16 run, so check the ASCII head
+          "Ask anything",
+          "Could not load this chat",
+          "tap here to retry",
+          "Choose a model"]:
+    check(f"new string present: {m}", m in blob)
 for m in ["OCT3WebViewController",
           "Could not load the t3 UI",
           "t3-pairing-url",
-          "http://127.0.0.1:3773",
+          "127.0.0.1:3773",
           "T3 Code server is ready",
           "T3 pairing URL captured",
           "providerInstances",
-          "serverUrl",
           "t3 serve",
-          # The t3 UI wait/poll fix (2026-11-27): dc3caf2 did one
-          # fs read and failed at once when the t3 server was
-          # still starting. The view now polls the pairing-URL
-          # file with a waiting state, surfaces the engine's t3
-          # failure step, and accepts localhost / ?token= URLs.
           "Starting the t3 server",
           "t3 UI: waiting for pairing URL",
           "t3 UI: pairing URL loaded",
@@ -381,12 +387,12 @@ for m in ["OCT3WebViewController",
           "t3 UI: timed out waiting for pairing URL",
           "t3Failed",
           "t3FailureMessage",
-          "t3ServerReady"]:
-    check(f"new string present: {m}", m in blob)
-for m in ["OCChatViewController",
-          "Could not load this chat",
-          "tap here to retry"]:
-    check(f"no native chat leftover: {m}", m not in blob)
+          "t3ServerReady",
+          "t3PairingURLLoaded",
+          "t3Bootstrap",
+          "deliverT3Bootstrap",
+          "T3 BOOTSTRAP DONE"]:
+    check(f"no t3 server leftover: {m}", m not in blob)
 # The WKWebView shell was rejected on device (it opened the web UI's
 # "Connect to a server" pairing screen) and is deleted: its class,
 # its load-error string and its session deep link must be gone.
