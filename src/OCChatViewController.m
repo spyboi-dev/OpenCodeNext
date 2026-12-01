@@ -13,6 +13,22 @@
 #import "OCAttachCardViewController.h"
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
+
+static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
+
+// A button whose touch target is larger than its visual bounds:
+// the 32 pt glass circles keep their look but take touches
+// like the 44 pt targets the HIG asks for.
+@interface OCHitButton : UIButton
+@end
+
+@implementation OCHitButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)event;
+    return CGRectContainsPoint(CGRectInset(self.bounds, -6, -6), point);
+}
+@end
 
 @interface OCChatViewController () <UITableViewDataSource, UITableViewDelegate, OCServerEventDelegate, UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) NSDictionary *session;
@@ -39,6 +55,9 @@
 @property (nonatomic, strong) NSArray *displayItems; // @{kind, role, text, detail, output, state, model, duration, key, ...}
 @property (nonatomic, strong) NSArray *lastMessages; // raw message dicts from the last fetch, newest first
 @property (nonatomic, strong) NSArray *pendingPermissions; // raw permission request dicts, shown as inline cards
+@property (nonatomic, strong) NSArray *pendingForms; // raw form dicts (question tool), shown as inline cards
+@property (nonatomic, strong) NSMutableDictionary *formAnswers; // formID -> {fieldKey: value} being edited
+@property (nonatomic, assign) BOOL formEditing; // a form text field has focus; table reloads pause
 @property (nonatomic, strong) OCServerClient *client;
 @property (nonatomic, strong, nullable) NSTimer *pollTimer;
 @property (nonatomic, assign) BOOL waitingForReply;
@@ -66,6 +85,8 @@
         _session = session;
         _displayItems = @[];
         _pendingPermissions = @[];
+        _pendingForms = @[];
+        _formAnswers = [NSMutableDictionary dictionary];
         _pendingAttachments = [NSMutableArray array];
         _expandedKeys = [NSMutableSet set];
         _expandedUserKeys = [NSMutableSet set];
@@ -114,7 +135,7 @@
     // The list runs to the bottom of the screen, under the floating
     // glass composer: content passes behind the glass by design,
     // and updateChatInsets keeps the latest row above the composer.
-    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 16, 0);
+    self.tableView.contentInset = UIEdgeInsetsMake(8, 0, 16, 0);
     [self.view addSubview:self.tableView];
 
     // Inline error banner: a short reason at the top of the thread
@@ -125,12 +146,17 @@
     self.errorBanner.backgroundColor = [OCTheme surfaceRaised];
     self.errorBanner.layer.borderColor = [OCTheme borderWeak].CGColor;
     self.errorBanner.layer.borderWidth = 1;
-    self.errorBanner.layer.cornerRadius = 12;
+    self.errorBanner.layer.cornerRadius = 14;
+    self.errorBanner.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.errorBanner.layer.shadowOffset = CGSizeMake(0, 4);
+    self.errorBanner.layer.shadowRadius = 12;
+    self.errorBanner.layer.shadowOpacity = 0.18;
     self.errorBanner.hidden = YES;
     self.errorBanner.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.errorBanner];
     self.errorBannerLabel = [[UILabel alloc] init];
-    self.errorBannerLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    self.errorBannerLabel.font = [OCTheme scaledFontOfSize:14 weight:UIFontWeightMedium];
+    self.errorBannerLabel.adjustsFontForContentSizeCategory = YES;
     self.errorBannerLabel.textColor = [OCTheme textStrong];
     self.errorBannerLabel.numberOfLines = 0;
     self.errorBannerLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -180,6 +206,31 @@
     [super viewWillDisappear:animated];
     [self.serverClient stopEventStream];
     [self stopPolling];
+}
+
+// Press feedback the moment a finger lands: a quick ease-out
+// scale down, released back on lift. Transform-only, so it
+// stays on the GPU and never fights layout. Reduce Motion
+// keeps the system highlight alone.
+- (void)addPressFeedbackToButton:(UIButton *)button scale:(CGFloat)scale {
+    objc_setAssociatedObject(button, @selector(addPressFeedbackToButton:scale:), @(scale), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [button addTarget:self action:@selector(pressFeedbackDown:) forControlEvents:UIControlEventTouchDown];
+    [button addTarget:self action:@selector(pressFeedbackUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+}
+
+- (void)pressFeedbackDown:(UIButton *)button {
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    NSNumber *scale = objc_getAssociatedObject(button, @selector(addPressFeedbackToButton:scale:));
+    CGFloat s = scale ? scale.doubleValue : 0.97;
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        button.transform = CGAffineTransformMakeScale(s, s);
+    } completion:nil];
+}
+
+- (void)pressFeedbackUp:(UIButton *)button {
+    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        button.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 
 // One Liquid Glass surface behind a composer button's icon or
@@ -238,7 +289,8 @@
 
     self.composer = [[UITextView alloc] init];
     self.composer.backgroundColor = [UIColor clearColor];
-    self.composer.font = [UIFont systemFontOfSize:16];
+    self.composer.font = [OCTheme scaledFontOfSize:17 weight:UIFontWeightRegular];
+    self.composer.adjustsFontForContentSizeCategory = YES;
     self.composer.textColor = [OCTheme textStrong];
     self.composer.delegate = self;
     self.composer.scrollEnabled = NO;
@@ -248,14 +300,15 @@
 
     self.composerPlaceholder = [[UILabel alloc] init];
     self.composerPlaceholder.text = @"Ask anything";
-    self.composerPlaceholder.font = [UIFont systemFontOfSize:16];
+    self.composerPlaceholder.font = [OCTheme scaledFontOfSize:17 weight:UIFontWeightRegular];
+    self.composerPlaceholder.adjustsFontForContentSizeCategory = YES;
     self.composerPlaceholder.textColor = [OCTheme textBase];
     self.composerPlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.composerPlaceholder];
 
     // Grok's + is a glass circle with a small white + on top,
     // not a solid filled disc.
-    self.attachButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.attachButton = [OCHitButton buttonWithType:UIButtonTypeSystem];
     UIImageSymbolConfiguration *plusConfig = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightMedium];
     [self.attachButton setImage:[UIImage systemImageNamed:@"plus" withConfiguration:plusConfig] forState:UIControlStateNormal];
     self.attachButton.tintColor = [OCTheme textStrong];
@@ -267,12 +320,14 @@
     self.attachButton.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.attachButton];
     self.attachGlassEffectView = [self addGlassBackgroundToButton:self.attachButton cornerRadius:16];
+    [self addPressFeedbackToButton:self.attachButton scale:0.92];
 
     // The model chip is a glass pill, like Grok's mode chip:
     // the model name and chevron sit inside a capsule surface.
-    self.modelChipButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.modelChipButton = [OCHitButton buttonWithType:UIButtonTypeSystem];
     [self.modelChipButton setTitle:[self modelChipTitle] forState:UIControlStateNormal];
-    self.modelChipButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.modelChipButton.titleLabel.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightSemibold];
+    self.modelChipButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     self.modelChipButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.modelChipButton setTitleColor:[OCTheme textStrong] forState:UIControlStateNormal];
     self.modelChipButton.tintColor = [OCTheme textStrong];
@@ -286,11 +341,12 @@
     self.modelChipButton.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.modelChipButton];
     self.modelChipGlassEffectView = [self addGlassBackgroundToButton:self.modelChipButton cornerRadius:16];
+    [self addPressFeedbackToButton:self.modelChipButton scale:0.96];
 
     // The send control is a glass circle too. Its icon stays the
     // regular up arrow; updateSendButton only dims the whole
     // control when there is nothing to send.
-    self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.sendButton = [OCHitButton buttonWithType:UIButtonTypeSystem];
     self.sendButton.backgroundColor = [UIColor clearColor];
     self.sendButton.layer.cornerRadius = 16;
     self.sendButton.clipsToBounds = YES;
@@ -299,6 +355,7 @@
     [self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:self.sendButton];
     self.sendGlassEffectView = [self addGlassBackgroundToButton:self.sendButton cornerRadius:16];
+    [self addPressFeedbackToButton:self.sendButton scale:0.92];
     [self updateSendButton];
 
     // One line tall to start; grows with the text to four lines.
@@ -467,18 +524,22 @@
 }
 
 - (UIButton *)pillButtonWithTitle:(NSString *)title action:(SEL)action {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *button = [OCHitButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    button.backgroundColor = [OCTheme surfaceRaised];
+    button.titleLabel.font = [OCTheme scaledFontOfSize:13 weight:UIFontWeightMedium];
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.backgroundColor = [UIColor clearColor];
     button.layer.borderColor = [OCTheme borderWeak].CGColor;
     button.layer.borderWidth = 1;
     button.layer.cornerRadius = 16;
+    button.clipsToBounds = YES;
     button.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
     [button setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self addPressFeedbackToButton:button scale:0.96];
     button.translatesAutoresizingMaskIntoConstraints = NO;
     button.hidden = YES;
+    [self addGlassBackgroundToButton:button cornerRadius:16];
     return button;
 }
 
@@ -508,8 +569,9 @@
 }
 
 - (void)updatePills {
-    BOOL needsYou = self.pendingPermissions.count > 0;
-    [self.needsYouPill setTitle:[NSString stringWithFormat:@"Needs you · %ld", (long)self.pendingPermissions.count] forState:UIControlStateNormal];
+    NSInteger needsYouCount = self.pendingPermissions.count + self.pendingForms.count;
+    BOOL needsYou = needsYouCount > 0;
+    [self.needsYouPill setTitle:[NSString stringWithFormat:@"Needs you · %ld", (long)needsYouCount] forState:UIControlStateNormal];
     self.needsYouPill.hidden = !needsYou;
     if (needsYou) {
         // Amber, the reference's needs-you hint: tinted fill,
@@ -531,7 +593,8 @@
 
 - (void)scrollToFirstPermission {
     for (NSInteger i = 0; i < (NSInteger)self.displayItems.count; i++) {
-        if ([self.displayItems[i][@"kind"] isEqualToString:@"permission"]) {
+        NSString *kind = self.displayItems[i][@"kind"];
+        if ([kind isEqualToString:@"permission"] || [kind isEqualToString:@"form"]) {
             [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:i inSection:0] atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
             return;
         }
@@ -684,6 +747,105 @@
     return [parts componentsJoinedByString:@"\n"];
 }
 
+// A tool row's title: the server's own title when a state
+// carries one, else a readable name for the tool. The bare tool
+// id ("question", "todowrite") is what made rows read as
+// generic labels.
++ (NSString *)friendlyTitleForTool:(NSString *)tool state:(NSDictionary *)state {
+    if ([state isKindOfClass:[NSDictionary class]]) {
+        id title = state[@"title"];
+        if ([title isKindOfClass:[NSString class]] && ((NSString *)title).length) return title;
+        id metadata = state[@"metadata"];
+        if ([metadata isKindOfClass:[NSDictionary class]] && [metadata[@"title"] isKindOfClass:[NSString class]] && ((NSString *)metadata[@"title"]).length)
+            return metadata[@"title"];
+    }
+    static NSDictionary *names = nil;
+    if (!names) names = @{
+        @"shell": @"Shell", @"bash": @"Shell", @"read": @"Read", @"write": @"Write",
+        @"edit": @"Edit", @"apply_patch": @"Edit", @"patch": @"Edit",
+        @"glob": @"Find files", @"grep": @"Search", @"list": @"List files",
+        @"webfetch": @"Fetch page", @"websearch": @"Web search", @"codesearch": @"Code search",
+        @"task": @"Subagent", @"subagent": @"Subagent", @"question": @"Question",
+        @"todowrite": @"Todos", @"todoread": @"Todos", @"skill": @"Skill",
+        @"lsp": @"Code intelligence", @"batch": @"Batch", @"execute": @"Execute",
+        @"invalid": @"Tool",
+    };
+    NSString *friendly = names[tool.lowercaseString ?: @""];
+    if (friendly) return friendly;
+    // MCP tools arrive as server_tool; show the tool part.
+    NSString *base = tool ?: @"";
+    NSRange underscore = [base rangeOfString:@"_" options:NSBackwardsSearch];
+    if (underscore.location != NSNotFound && underscore.location + 1 < base.length)
+        base = [base substringFromIndex:underscore.location + 1];
+    base = [[base stringByReplacingOccurrencesOfString:@"_" withString:@" "]
+            stringByReplacingOccurrencesOfString:@"-" withString:@" "];
+    if (!base.length) return @"Tool";
+    return [[[base substringToIndex:1] uppercaseString] stringByAppendingString:[base substringFromIndex:1]];
+}
+
+// The one-line summary under a tool title: the command, path,
+// query, or question the call is actually about. Covers the
+// known input shapes first, then nested ones (question's
+// questions[], todowrite's todos[]), then a streaming state's
+// raw JSON input.
++ (NSString *)detailFromToolInput:(id)input tool:(NSString *)tool {
+    if ([input isKindOfClass:[NSString class]]) {
+        NSString *raw = input;
+        for (NSString *key in @[@"command", @"filePath", @"path", @"pattern", @"query", @"url", @"description"]) {
+            NSRange r = [raw rangeOfString:[NSString stringWithFormat:@"\"%@\"", key]];
+            if (r.location == NSNotFound) continue;
+            NSString *rest = [raw substringFromIndex:NSMaxRange(r)];
+            NSRange colon = [rest rangeOfString:@":"];
+            if (colon.location == NSNotFound) continue;
+            rest = [[rest substringFromIndex:NSMaxRange(colon)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (![rest hasPrefix:@"\""]) continue;
+            rest = [rest substringFromIndex:1];
+            NSRange end = [rest rangeOfString:@"\""];
+            if (end.location == NSNotFound) continue;
+            NSString *value = [rest substringToIndex:end.location];
+            if (value.length) return value;
+        }
+        return @"";
+    }
+    if (![input isKindOfClass:[NSDictionary class]]) return @"";
+    NSDictionary *dict = input;
+    if ([tool isEqualToString:@"question"]) {
+        id questions = dict[@"questions"];
+        if ([questions isKindOfClass:[NSArray class]] && ((NSArray *)questions).count &&
+            [((NSArray *)questions)[0] isKindOfClass:[NSDictionary class]]) {
+            id q = ((NSArray *)questions)[0][@"question"] ?: ((NSArray *)questions)[0][@"header"];
+            if ([q isKindOfClass:[NSString class]] && ((NSString *)q).length) return q;
+        }
+    }
+    for (NSString *key in @[@"command", @"description", @"filePath", @"path", @"pattern", @"query", @"url",
+                            @"prompt", @"name", @"title", @"question", @"header", @"file", @"directory", @"cwd"]) {
+        id value = dict[key];
+        if ([value isKindOfClass:[NSString class]] && ((NSString *)value).length) return value;
+    }
+    for (NSString *key in dict.allKeys) {
+        id value = dict[key];
+        if (![value isKindOfClass:[NSArray class]] || !((NSArray *)value).count) continue;
+        id first = ((NSArray *)value)[0];
+        if ([first isKindOfClass:[NSDictionary class]]) {
+            for (NSString *inner in @[@"question", @"header", @"content", @"title", @"name", @"path", @"filePath", @"command", @"text"]) {
+                id iv = first[inner];
+                if ([iv isKindOfClass:[NSString class]] && ((NSString *)iv).length) return iv;
+            }
+        } else if ([first isKindOfClass:[NSString class]] && ((NSString *)first).length) {
+            return first;
+        }
+    }
+    return @"";
+}
+
++ (NSString *)durationTextFromMilliseconds:(long long)ms {
+    if (ms <= 0) return @"";
+    long seconds = (long)(ms / 1000);
+    if (seconds < 1) return @"<1s";
+    if (seconds < 60) return [NSString stringWithFormat:@"%lds", seconds];
+    return [NSString stringWithFormat:@"%ldm %lds", seconds / 60, seconds % 60];
+}
+
 + (NSArray *)displayItemsFromMessages:(NSArray *)messages {
     // Real server shape (opencode 2.3.0, pinned a6b15d33):
     // user:      {type:"user", text:"...", time:{created}}
@@ -742,15 +904,26 @@
             if (![command isKindOfClass:[NSString class]]) command = @"";
             NSString *shellStatus = message[@"status"];
             if (![shellStatus isKindOfClass:[NSString class]]) shellStatus = @"";
+            // Map shell statuses onto tool states: exited clean
+            // is completed; a nonzero exit, timeout, or kill is
+            // an error, not a green check.
+            NSNumber *exitCode = message[@"exit"];
+            NSString *mappedStatus = shellStatus;
+            if ([shellStatus isEqualToString:@"exited"])
+                mappedStatus = ([exitCode isKindOfClass:[NSNumber class]] && exitCode.longLongValue != 0) ? @"error" : @"completed";
+            else if ([shellStatus isEqualToString:@"timeout"] || [shellStatus isEqualToString:@"killed"])
+                mappedStatus = @"error";
             NSString *shellOutput = message[@"output"];
             if (![shellOutput isKindOfClass:[NSString class]]) shellOutput = @"";
             if (shellOutput.length > 65536) shellOutput = [shellOutput substringFromIndex:shellOutput.length - 65536];
-            [items addObject:@{@"kind": @"tool", @"role": role, @"text": @"shell", @"detail": command, @"output": shellOutput, @"state": shellStatus, @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": messageID}];
+            [items addObject:@{@"kind": @"tool", @"role": role, @"text": @"Shell", @"toolName": @"shell", @"detail": command, @"output": shellOutput, @"state": mappedStatus, @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": messageID}];
             messageIndex++;
             continue;
         }
         if (![parts isKindOfClass:[NSArray class]] || !parts.count) {
             NSString *text = message[@"text"];
+            // A compaction message carries its summary instead of text.
+            if (![text isKindOfClass:[NSString class]] && [role isEqualToString:@"compaction"]) text = message[@"summary"];
             if ([text isKindOfClass:[NSString class]] && text.length)
                 [items addObject:@{@"kind": @"text", @"role": role, @"text": text, @"detail": @"", @"output": @"", @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": [NSString stringWithFormat:@"%@:0", messageID]}];
             messageIndex++;
@@ -773,17 +946,18 @@
                 NSString *output = @"";
                 if ([state isKindOfClass:[NSDictionary class]]) {
                     if ([state[@"status"] isKindOfClass:[NSString class]]) status = state[@"status"];
-                    id input = state[@"input"];
-                    if ([input isKindOfClass:[NSDictionary class]]) {
-                        detail = input[@"command"] ?: input[@"filePath"] ?: input[@"path"] ?: input[@"pattern"] ?: input[@"query"] ?: input[@"url"] ?: @"";
-                        if (![detail isKindOfClass:[NSString class]]) detail = @"";
-                    } else if ([input isKindOfClass:[NSString class]]) {
-                        // A streaming state's input is a plain string.
-                        detail = input;
-                    }
+                    detail = [OCChatViewController detailFromToolInput:state[@"input"] tool:tool];
                     // 2.3.0 has no state.output: completed/error
                     // output is state.content (see textFromToolContent).
                     output = [OCChatViewController textFromToolContent:state[@"content"]];
+                    if (!output.length) {
+                        // A running shell streams its partial output
+                        // through state.metadata; without this a
+                        // running command shows nothing until it ends.
+                        id metadata = state[@"metadata"];
+                        if ([metadata isKindOfClass:[NSDictionary class]] && [metadata[@"output"] isKindOfClass:[NSString class]])
+                            output = metadata[@"output"];
+                    }
                     if (!output.length) {
                         id out = state[@"output"]; // pre-2.3.0 shape, kept as a fallback
                         if ([out isKindOfClass:[NSString class]]) output = out;
@@ -800,13 +974,63 @@
                 }
                 // OpenCode keeps only the last 64 KiB of shell output.
                 if (output.length > 65536) output = [output substringFromIndex:output.length - 65536];
-                [items addObject:@{@"kind": @"tool", @"role": role, @"text": tool, @"detail": detail, @"output": output, @"state": status, @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": key}];
-            } else if ([type isEqualToString:@"reasoning"] && [part[@"text"] isKindOfClass:[NSString class]] && ((NSString *)part[@"text"]).length) {
-                [items addObject:@{@"kind": @"reasoning", @"role": @"reasoning", @"text": part[@"text"], @"detail": @"", @"output": @"", @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": key}];
+                // The part's own clock: created -> ran -> completed.
+                // Duration and the live elapsed counter come from
+                // here, not from the whole message.
+                NSString *toolDuration = @"";
+                NSNumber *startedAt = @0;
+                NSDictionary *partTime = part[@"time"];
+                if ([partTime isKindOfClass:[NSDictionary class]]) {
+                    NSNumber *ran = partTime[@"ran"];
+                    NSNumber *created = partTime[@"created"];
+                    NSNumber *completed = partTime[@"completed"];
+                    if ([ran isKindOfClass:[NSNumber class]]) startedAt = ran;
+                    else if ([created isKindOfClass:[NSNumber class]]) startedAt = created;
+                    if ([completed isKindOfClass:[NSNumber class]] && startedAt.longLongValue > 0)
+                        toolDuration = [OCChatViewController durationTextFromMilliseconds:completed.longLongValue - startedAt.longLongValue];
+                }
+                NSString *title = [OCChatViewController friendlyTitleForTool:tool state:state];
+                [items addObject:@{@"kind": @"tool", @"role": role, @"text": title, @"toolName": tool, @"detail": detail, @"output": output, @"state": status, @"model": modelID, @"provider": providerID, @"duration": toolDuration, @"startedAt": startedAt, @"sentTime": sentTime, @"key": key}];
+            } else if ([type isEqualToString:@"reasoning"]) {
+                NSString *reasoningText = [part[@"text"] isKindOfClass:[NSString class]] ? part[@"text"] : @"";
+                // The part's clock says whether thinking is still
+                // streaming or done, and how long it took.
+                NSString *reasoningState = @"streaming";
+                NSString *reasoningDuration = @"";
+                NSDictionary *partTime = part[@"time"];
+                if ([partTime isKindOfClass:[NSDictionary class]]) {
+                    NSNumber *created = partTime[@"created"];
+                    NSNumber *completed = partTime[@"completed"];
+                    if ([completed isKindOfClass:[NSNumber class]]) {
+                        reasoningState = @"completed";
+                        if ([created isKindOfClass:[NSNumber class]])
+                            reasoningDuration = [OCChatViewController durationTextFromMilliseconds:completed.longLongValue - created.longLongValue];
+                    }
+                }
+                [items addObject:@{@"kind": @"reasoning", @"role": @"reasoning", @"text": reasoningText, @"detail": @"", @"output": @"", @"state": reasoningState, @"model": modelID, @"provider": providerID, @"duration": reasoningDuration, @"sentTime": sentTime, @"key": key}];
             }
             partIndex++;
         }
         messageIndex++;
+    }
+    return items;
+}
+
+// Pending forms (the question tool) become display items too
+// (kind "form"), appended after the messages: the agent is
+// blocked on the answer, so the question renders as an inline
+// card the user answers in place, like a permission request.
++ (NSArray *)formItemsFromForms:(NSArray *)forms {
+    NSMutableArray *items = [NSMutableArray array];
+    for (id raw in forms ?: @[]) {
+        if (![raw isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *form = raw;
+        NSString *formID = form[@"id"];
+        if (![formID isKindOfClass:[NSString class]]) continue;
+        NSString *title = form[@"title"];
+        if (![title isKindOfClass:[NSString class]] || !title.length) title = @"Question";
+        NSArray *fields = [form[@"fields"] isKindOfClass:[NSArray class]] ? form[@"fields"] : @[];
+        [items addObject:@{@"kind": @"form", @"role": @"form", @"text": title, @"detail": @"", @"output": @"", @"state": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": [@"form:" stringByAppendingString:formID], @"requestID": formID, @"fields": fields}];
     }
     return items;
 }
@@ -856,6 +1080,7 @@
         [strongSelf rebuildDisplayItemsPreservingScroll:wasNearBottom];
     }];
     [self checkPermissions];
+    [self checkForms];
 }
 
 // One rebuild from the last fetched messages plus the current
@@ -865,8 +1090,13 @@
     NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
     NSMutableArray *items = [[OCChatViewController displayItemsFromMessages:chronological] mutableCopy];
     [items addObjectsFromArray:[OCChatViewController permissionItemsFromRequests:self.pendingPermissions]];
+    [items addObjectsFromArray:[OCChatViewController formItemsFromForms:self.pendingForms]];
     self.displayItems = items;
-    [self.tableView reloadData];
+    // While the user types in a question form, a reload would
+    // rebuild the cell and drop the keyboard mid-answer; the
+    // items still refresh, and the table catches up when
+    // editing ends.
+    if (!self.formEditing) [self.tableView reloadData];
     [self updateEmptyState];
     [self updatePills];
     if (wasNearBottom) [self scrollToBottom];
@@ -885,6 +1115,21 @@
         NSArray *newIDs = [(requests ?: @[]) valueForKey:@"id"];
         if ([oldIDs isEqualToArray:newIDs]) return;
         strongSelf.pendingPermissions = requests ?: @[];
+        [strongSelf rebuildDisplayItemsPreservingScroll:[strongSelf isNearBottom]];
+    }];
+}
+
+// Pending question forms, same replace-don't-accumulate rule
+// as permissions: the server lists what is still unanswered.
+- (void)checkForms {
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] fetchFormsForSession:self.sessionID completion:^(NSArray *forms, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || error) return;
+        NSArray *oldIDs = [strongSelf.pendingForms valueForKey:@"id"];
+        NSArray *newIDs = [(forms ?: @[]) valueForKey:@"id"];
+        if ([oldIDs isEqualToArray:newIDs]) return;
+        strongSelf.pendingForms = forms ?: @[];
         [strongSelf rebuildDisplayItemsPreservingScroll:[strongSelf isNearBottom]];
     }];
 }
@@ -966,6 +1211,10 @@
             [dot.widthAnchor constraintEqualToConstant:dotSize],
             [dot.heightAnchor constraintEqualToConstant:dotSize],
         ]];
+        if (UIAccessibilityIsReduceMotionEnabled()) {
+            dot.alpha = 0.8;
+            continue;
+        }
         CFTimeInterval begin = CACurrentMediaTime() + i * 0.18;
         CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
         fade.fromValue = @0.25;
@@ -1017,6 +1266,8 @@
     ring.layer.borderColor = [[OCTheme interactive] colorWithAlphaComponent:0.55].CGColor;
     ring.translatesAutoresizingMaskIntoConstraints = NO;
     [markWrap addSubview:ring];
+    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+    if (reduceMotion) ring.alpha = 0.35;
     CABasicAnimation *ringGrow = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     ringGrow.fromValue = @1.0;
     ringGrow.toValue = @1.28;
@@ -1024,7 +1275,7 @@
     ringGrow.repeatCount = HUGE_VALF;
     ringGrow.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     ringGrow.removedOnCompletion = NO;
-    [ring.layer addAnimation:ringGrow forKey:@"ocRingGrow"];
+    if (!reduceMotion) [ring.layer addAnimation:ringGrow forKey:@"ocRingGrow"];
     CABasicAnimation *ringFade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     ringFade.fromValue = @0.55;
     ringFade.toValue = @0.0;
@@ -1032,7 +1283,7 @@
     ringFade.repeatCount = HUGE_VALF;
     ringFade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     ringFade.removedOnCompletion = NO;
-    [ring.layer addAnimation:ringFade forKey:@"ocRingFade"];
+    if (!reduceMotion) [ring.layer addAnimation:ringFade forKey:@"ocRingFade"];
 
     UIImageView *mark = [[UIImageView alloc] init];
     NSString *logoPath = [[NSBundle mainBundle] pathForResource:@"OpenCodeLogo" ofType:@"png"];
@@ -1050,11 +1301,12 @@
     breathe.repeatCount = HUGE_VALF;
     breathe.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
     breathe.removedOnCompletion = NO;
-    [mark.layer addAnimation:breathe forKey:@"ocMarkBreathe"];
+    if (!reduceMotion) [mark.layer addAnimation:breathe forKey:@"ocMarkBreathe"];
 
     UILabel *label = [[UILabel alloc] init];
     label.text = @"Working";
-    label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    label.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightSemibold];
+    label.adjustsFontForContentSizeCategory = YES;
     label.textColor = [OCTheme textStrong];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:label];
@@ -1178,12 +1430,29 @@
     NSString *message = error.localizedDescription ?: @"Something went wrong.";
     dispatch_async(dispatch_get_main_queue(), ^{
         self.errorBannerLabel.text = message;
+        BOOL wasHidden = self.errorBanner.hidden;
         self.errorBanner.hidden = NO;
+        if (wasHidden && !UIAccessibilityIsReduceMotionEnabled()) {
+            self.errorBanner.alpha = 0;
+            self.errorBanner.transform = CGAffineTransformMakeTranslation(0, -6);
+            [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                self.errorBanner.alpha = 1;
+                self.errorBanner.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
         self.errorBannerToken++;
         NSInteger token = self.errorBannerToken;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (token == self.errorBannerToken) {
-                self.errorBanner.hidden = YES;
+                [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                    self.errorBanner.alpha = 0;
+                } completion:^(BOOL finished) {
+                    (void)finished;
+                    if (token == self.errorBannerToken) {
+                        self.errorBanner.hidden = YES;
+                        self.errorBanner.alpha = 1;
+                    }
+                }];
             }
         });
     });
@@ -1421,9 +1690,10 @@
     NSString *type = event[@"type"];
     if (![type isKindOfClass:[NSString class]]) return;
     if ([type isEqualToString:@"server.connected"]) return;
-    // Any session/message/permission/tool event refreshes this thread.
+    // Any session/message/permission/tool/form event refreshes this thread.
     if ([type containsString:@"message"] || [type containsString:@"session"] ||
-        [type containsString:@"permission"] || [type containsString:@"tool"]) {
+        [type containsString:@"permission"] || [type containsString:@"tool"] ||
+        [type containsString:@"form"] || [type containsString:@"question"]) {
         [self reloadMessages];
     }
 }
@@ -1473,6 +1743,8 @@
 
     if ([kind isEqualToString:@"permission"]) {
         [self configurePermissionCell:cell item:item row:indexPath.row];
+    } else if ([kind isEqualToString:@"form"]) {
+        [self configureFormCell:cell item:item row:indexPath.row];
     } else if ([kind isEqualToString:@"tool"]) {
         [self configureToolCell:cell item:item];
     } else if ([kind isEqualToString:@"reasoning"]) {
@@ -1502,13 +1774,14 @@
     }
     UIView *bubble = [[UIView alloc] init];
     bubble.backgroundColor = [OCTheme surfaceBase];
-    bubble.layer.cornerRadius = OCThemeRadiusSmall;
+    bubble.layer.cornerRadius = OCThemeRadiusLarge;
     bubble.layer.borderColor = [OCTheme borderWeak].CGColor;
     bubble.layer.borderWidth = 1;
     bubble.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *label = [[UILabel alloc] init];
     label.text = shownText;
-    label.font = [UIFont systemFontOfSize:16];
+    label.font = [OCTheme scaledFontOfSize:17 weight:UIFontWeightRegular];
+    label.adjustsFontForContentSizeCategory = YES;
     label.textColor = [OCTheme textStrong];
     label.numberOfLines = 0;
     label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1516,11 +1789,11 @@
     [cell.contentView addSubview:bubble];
 
     NSMutableArray *constraints = [NSMutableArray arrayWithArray:@[
-        [label.topAnchor constraintEqualToAnchor:bubble.topAnchor constant:10],
-        [label.leadingAnchor constraintEqualToAnchor:bubble.leadingAnchor constant:14],
-        [label.trailingAnchor constraintEqualToAnchor:bubble.trailingAnchor constant:-14],
-        [label.bottomAnchor constraintEqualToAnchor:bubble.bottomAnchor constant:-10],
-        [bubble.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:6],
+        [label.topAnchor constraintEqualToAnchor:bubble.topAnchor constant:12],
+        [label.leadingAnchor constraintEqualToAnchor:bubble.leadingAnchor constant:16],
+        [label.trailingAnchor constraintEqualToAnchor:bubble.trailingAnchor constant:-16],
+        [label.bottomAnchor constraintEqualToAnchor:bubble.bottomAnchor constant:-12],
+        [bubble.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
         [bubble.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
         [bubble.widthAnchor constraintLessThanOrEqualToAnchor:cell.contentView.widthAnchor multiplier:0.82],
     ]];
@@ -1546,8 +1819,8 @@
     if ([sentTime isKindOfClass:[NSString class]] && sentTime.length) {
         UILabel *meta = [[UILabel alloc] init];
         meta.text = sentTime;
-        meta.font = [UIFont systemFontOfSize:12];
-        meta.textColor = [OCTheme textBase];
+        meta.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
+        meta.textColor = [OCTheme textWeak];
         meta.textAlignment = NSTextAlignmentRight;
         meta.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:meta];
@@ -1572,14 +1845,14 @@
     [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row inSection:0]] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
-// Assistant text, OpenCode Mobile's way: no bubble, no avatar,
-// plain flowing text at 16px with 4pt line spacing. A faint footer
-// carries a copy button plus the model and duration.
+// Assistant text: no bubble, no avatar, plain flowing text at
+// the 17 pt body size with generous line spacing. A quiet
+// footer carries a copy button plus the model and duration.
 - (void)configureAssistantCell:(UITableViewCell *)cell item:(NSDictionary *)item {
     UILabel *label = [[UILabel alloc] init];
-    NSMutableAttributedString *body = [[OCUtil attributedFromMarkdown:item[@"text"] baseFont:[UIFont systemFontOfSize:16]] mutableCopy];
+    NSMutableAttributedString *body = [[OCUtil attributedFromMarkdown:item[@"text"] baseFont:[OCTheme scaledFontOfSize:17 weight:UIFontWeightRegular]] mutableCopy];
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-    para.lineSpacing = 4;
+    para.lineSpacing = 5;
     [body addAttribute:NSParagraphStyleAttributeName value:para range:NSMakeRange(0, body.length)];
     label.attributedText = body;
     label.numberOfLines = 0;
@@ -1597,34 +1870,36 @@
     if ([duration isKindOfClass:[NSString class]] && duration.length) [metaParts addObject:duration];
     NSString *metaText = [metaParts componentsJoinedByString:@" · "];
 
-    UIButton *copyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *copyButton = [OCHitButton buttonWithType:UIButtonTypeSystem];
     [copyButton setTitle:@"Copy" forState:UIControlStateNormal];
-    copyButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    copyButton.titleLabel.font = [OCTheme scaledFontOfSize:13 weight:UIFontWeightMedium];
+    copyButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     [copyButton setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
     copyButton.translatesAutoresizingMaskIntoConstraints = NO;
     [copyButton addTarget:self action:@selector(copyButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self addPressFeedbackToButton:copyButton scale:0.94];
     copyButton.tag = [self.displayItems indexOfObject:item];
     [cell.contentView addSubview:copyButton];
 
     UILabel *metaLabel = [[UILabel alloc] init];
     metaLabel.text = metaText;
-    metaLabel.font = [UIFont systemFontOfSize:12];
-    metaLabel.textColor = [OCTheme textBase];
+    metaLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
+    metaLabel.textColor = [OCTheme textWeak];
     metaLabel.numberOfLines = 0;
     metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:metaLabel];
 
     [NSLayoutConstraint activateConstraints:@[
-        [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+        [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:14],
         [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
         [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-        [copyButton.topAnchor constraintEqualToAnchor:label.bottomAnchor constant:6],
+        [copyButton.topAnchor constraintEqualToAnchor:label.bottomAnchor constant:8],
         [copyButton.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-        [copyButton.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+        [copyButton.heightAnchor constraintEqualToConstant:32],
+        [copyButton.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10],
         [metaLabel.centerYAnchor constraintEqualToAnchor:copyButton.centerYAnchor],
         [metaLabel.leadingAnchor constraintEqualToAnchor:copyButton.trailingAnchor constant:12],
         [metaLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-        [metaLabel.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
     ]];
 }
 
@@ -1642,21 +1917,36 @@
     }
 }
 
-// A tool call: one compact row — a status mark,
-// the tool name, and its main argument — that opens to show the
-// output. Streaming or running gets pulsing dots; completed
-// gets a green check; error gets a red cross.
+// The last few lines of a running command's output, for the
+// live preview under its row.
++ (NSString *)tailLinesOfText:(NSString *)text maxLines:(NSInteger)maxLines {
+    NSArray *lines = [text componentsSeparatedByString:@"\n"];
+    if ((NSInteger)lines.count <= maxLines) return text;
+    return [[lines subarrayWithRange:NSMakeRange(lines.count - maxLines, maxLines)] componentsJoinedByString:@"\n"];
+}
+
+// A tool call: one compact row — a status mark, the tool's
+// title, its command or key argument, and how long it has been
+// running. A running command streams its output live under the
+// row; a finished one opens on tap to show the full output.
 - (void)configureToolCell:(UITableViewCell *)cell item:(NSDictionary *)item {
     NSString *key = item[@"key"];
     BOOL expanded = [self.expandedKeys containsObject:key];
     NSString *state = item[@"state"];
     BOOL running = [state isEqualToString:@"streaming"] || [state isEqualToString:@"running"];
     BOOL failed = [state isEqualToString:@"error"];
+    NSString *output = [item[@"output"] isKindOfClass:[NSString class]] ? item[@"output"] : @"";
+    BOOL showOutput = output.length && (running || expanded);
 
     UIView *row = [[UIView alloc] init];
     row.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:row];
 
+    // A fixed 20 pt status slot keeps every activity title on
+    // the same leading edge.
+    UIView *statusSlot = [[UIView alloc] init];
+    statusSlot.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:statusSlot];
     UIView *statusView = nil;
     if (running) {
         statusView = [self pulsingDotsViewWithDotSize:4 spacing:3];
@@ -1664,67 +1954,118 @@
         UIImageView *mark = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:failed ? @"xmark.circle.fill" : @"checkmark.circle.fill"]];
         mark.tintColor = failed ? [OCTheme error] : [OCTheme success];
         mark.translatesAutoresizingMaskIntoConstraints = NO;
-        [mark.widthAnchor constraintEqualToConstant:20].active = YES;
-        [mark.heightAnchor constraintEqualToConstant:20].active = YES;
+        [mark.widthAnchor constraintEqualToConstant:18].active = YES;
+        [mark.heightAnchor constraintEqualToConstant:18].active = YES;
         statusView = mark;
     }
-    [row addSubview:statusView];
+    [statusSlot addSubview:statusView];
 
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = item[@"text"];
-    titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    titleLabel.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightSemibold];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.textColor = [OCTheme textStrong];
+    titleLabel.numberOfLines = 1;
+    titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:titleLabel];
+
+    // Live elapsed while running, final duration when done.
+    // Tabular figures keep the ticking seconds from jittering.
+    UILabel *durationLabel = [[UILabel alloc] init];
+    NSString *durationText = item[@"duration"];
+    if (running) {
+        NSNumber *startedAt = item[@"startedAt"];
+        if ([startedAt isKindOfClass:[NSNumber class]] && startedAt.longLongValue > 0) {
+            long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
+            durationText = [OCChatViewController durationTextFromMilliseconds:nowMs - startedAt.longLongValue];
+        }
+    }
+    durationLabel.text = ([durationText isKindOfClass:[NSString class]] && durationText.length) ? durationText : @"";
+    durationLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
+    durationLabel.textColor = [OCTheme textWeak];
+    durationLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:durationLabel];
+
+    UIImageView *chevron = nil;
+    if (!running && output.length) {
+        chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.tintColor = [OCTheme textWeak];
+        chevron.contentMode = UIViewContentModeCenter;
+        chevron.translatesAutoresizingMaskIntoConstraints = NO;
+        if (expanded) chevron.transform = CGAffineTransformMakeRotation(M_PI_2);
+        [row addSubview:chevron];
+    }
 
     UILabel *detailLabel = [[UILabel alloc] init];
     NSString *detail = item[@"detail"];
     detailLabel.text = ([detail isKindOfClass:[NSString class]] && detail.length) ? detail : @"";
-    detailLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    detailLabel.font = [OCTheme scaledMonospacedFontOfSize:13 weight:UIFontWeightRegular];
+    detailLabel.adjustsFontForContentSizeCategory = YES;
     detailLabel.textColor = [OCTheme textBase];
     detailLabel.numberOfLines = 1;
-    detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    detailLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:detailLabel];
 
     NSMutableArray *constraints = [NSMutableArray arrayWithArray:@[
-        [row.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+        [row.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:6],
         [row.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
         [row.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-        [statusView.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [statusView.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [titleLabel.leadingAnchor constraintEqualToAnchor:statusView.trailingAnchor constant:8],
+        [statusSlot.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [statusSlot.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [statusSlot.widthAnchor constraintEqualToConstant:20],
+        [statusSlot.heightAnchor constraintEqualToConstant:20],
+        [statusView.centerXAnchor constraintEqualToAnchor:statusSlot.centerXAnchor],
+        [statusView.centerYAnchor constraintEqualToAnchor:statusSlot.centerYAnchor],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:statusSlot.trailingAnchor constant:8],
         [titleLabel.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [titleLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:durationLabel.leadingAnchor constant:-8],
+        [durationLabel.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [durationLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:titleLabel.trailingAnchor constant:8],
         [detailLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
         [detailLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2],
         [detailLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
         [detailLabel.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
     ]];
+    if (chevron) {
+        [constraints addObjectsFromArray:@[
+            [chevron.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [chevron.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+            [chevron.widthAnchor constraintEqualToConstant:14],
+            [chevron.heightAnchor constraintEqualToConstant:14],
+            [durationLabel.trailingAnchor constraintEqualToAnchor:chevron.leadingAnchor constant:-4],
+        ]];
+    } else {
+        [constraints addObject:[durationLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor]];
+    }
     UIView *lastView = row;
-    NSString *output = item[@"output"];
-    if (expanded && [output isKindOfClass:[NSString class]] && output.length) {
-        // The expanded output is a mono card, capped for display:
+    if (showOutput) {
+        // Running: the last lines, streaming live. Done and
+        // opened: the output from the top, capped for display —
         // a shell call can return tens of KiB, and the cell must
         // not grow to the full 64 KiB the parser keeps.
-        NSString *shown = output.length > 4000 ? [[output substringToIndex:4000] stringByAppendingString:@"\n…"] : output;
+        NSString *shown = running
+            ? [OCChatViewController tailLinesOfText:output maxLines:6]
+            : (output.length > 4000 ? [[output substringToIndex:4000] stringByAppendingString:@"\n…"] : output);
         UIView *card = [[UIView alloc] init];
         card.backgroundColor = [OCTheme surfaceRaised];
-        card.layer.borderColor = [OCTheme borderWeak].CGColor;
+        card.layer.borderColor = (failed ? [[OCTheme error] colorWithAlphaComponent:0.4] : [OCTheme borderWeak]).CGColor;
         card.layer.borderWidth = 1;
         card.layer.cornerRadius = 12;
         card.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:card];
         UILabel *outputLabel = [[UILabel alloc] init];
         outputLabel.text = shown;
-        outputLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+        outputLabel.font = [OCTheme scaledMonospacedFontOfSize:12.5 weight:UIFontWeightRegular];
+        outputLabel.adjustsFontForContentSizeCategory = YES;
         outputLabel.textColor = [OCTheme textStrong];
         outputLabel.numberOfLines = 0;
         outputLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [card addSubview:outputLabel];
         [constraints addObjectsFromArray:@[
             [card.topAnchor constraintEqualToAnchor:lastView.bottomAnchor constant:6],
-            [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:44],
             [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
             [outputLabel.topAnchor constraintEqualToAnchor:card.topAnchor constant:10],
             [outputLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
@@ -1733,50 +2074,96 @@
         ]];
         lastView = card;
     }
-    [constraints addObject:[lastView.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]];
+    [constraints addObject:[lastView.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-6]];
     [NSLayoutConstraint activateConstraints:constraints];
 }
 
-// Thinking: a compact bare row, no card.
-// "Thinking" while the agent is still on it, "Thought" + the
-// elapsed time once done. Opening shows the reasoning text.
+// Thinking: while the agent is still reasoning, the row shows
+// "Thinking" with the live tail of the reasoning text under
+// it; once done it collapses to "Thought for 12s" and opens on
+// tap to show the full text.
 - (void)configureReasoningCell:(UITableViewCell *)cell item:(NSDictionary *)item {
     NSString *key = item[@"key"];
     BOOL expanded = [self.expandedKeys containsObject:key];
+    BOOL streaming = ![item[@"state"] isEqualToString:@"completed"];
+    NSString *text = [item[@"text"] isKindOfClass:[NSString class]] ? item[@"text"] : @"";
+
     UIView *row = [[UIView alloc] init];
     row.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:row];
 
+    UIView *statusSlot = [[UIView alloc] init];
+    statusSlot.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:statusSlot];
+    if (streaming) {
+        UIView *dots = [self pulsingDotsViewWithDotSize:4 spacing:3];
+        [statusSlot addSubview:dots];
+        [NSLayoutConstraint activateConstraints:@[
+            [dots.centerXAnchor constraintEqualToAnchor:statusSlot.centerXAnchor],
+            [dots.centerYAnchor constraintEqualToAnchor:statusSlot.centerYAnchor],
+        ]];
+    } else if (text.length) {
+        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.tintColor = [OCTheme textWeak];
+        chevron.contentMode = UIViewContentModeCenter;
+        chevron.translatesAutoresizingMaskIntoConstraints = NO;
+        if (expanded) chevron.transform = CGAffineTransformMakeRotation(M_PI_2);
+        [statusSlot addSubview:chevron];
+        [NSLayoutConstraint activateConstraints:@[
+            [chevron.centerXAnchor constraintEqualToAnchor:statusSlot.centerXAnchor],
+            [chevron.centerYAnchor constraintEqualToAnchor:statusSlot.centerYAnchor],
+            [chevron.widthAnchor constraintEqualToConstant:14],
+            [chevron.heightAnchor constraintEqualToConstant:14],
+        ]];
+    }
+
     UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.text = expanded ? @"Thought" : @"Thinking";
-    titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    titleLabel.textColor = [OCTheme textStrong];
+    NSString *duration = item[@"duration"];
+    if (streaming) titleLabel.text = @"Thinking";
+    else if ([duration isKindOfClass:[NSString class]] && duration.length)
+        titleLabel.text = [NSString stringWithFormat:@"Thought for %@", duration];
+    else titleLabel.text = @"Thought";
+    titleLabel.font = [OCTheme scaledFontOfSize:14 weight:UIFontWeightSemibold];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.textColor = [OCTheme textBase];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:titleLabel];
 
-    UILabel *subtitleLabel = [[UILabel alloc] init];
-    NSString *duration = item[@"duration"];
-    subtitleLabel.text = ([duration isKindOfClass:[NSString class]] && duration.length) ? duration : @"";
-    subtitleLabel.font = [UIFont systemFontOfSize:14];
-    subtitleLabel.textColor = [OCTheme textBase];
-    subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:subtitleLabel];
-
     NSMutableArray *constraints = [NSMutableArray arrayWithArray:@[
-        [row.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+        [row.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:6],
         [row.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
         [row.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-        [titleLabel.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [statusSlot.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [statusSlot.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [statusSlot.widthAnchor constraintEqualToConstant:20],
+        [statusSlot.heightAnchor constraintEqualToConstant:20],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:statusSlot.trailingAnchor constant:8],
         [titleLabel.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
         [titleLabel.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
-        [subtitleLabel.leadingAnchor constraintEqualToAnchor:titleLabel.trailingAnchor constant:8],
-        [subtitleLabel.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
-        [subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
     ]];
     UIView *lastView = row;
-    if (expanded) {
+    if (streaming && text.length) {
+        // The live tail of the reasoning, three lines, updating
+        // as tokens arrive.
+        UILabel *previewLabel = [[UILabel alloc] init];
+        previewLabel.text = [OCChatViewController tailLinesOfText:text maxLines:3];
+        previewLabel.font = [OCTheme scaledFontOfSize:14 weight:UIFontWeightRegular];
+        previewLabel.adjustsFontForContentSizeCategory = YES;
+        previewLabel.textColor = [OCTheme textWeak];
+        previewLabel.numberOfLines = 3;
+        previewLabel.lineBreakMode = NSLineBreakByTruncatingHead;
+        previewLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:previewLabel];
+        [constraints addObjectsFromArray:@[
+            [previewLabel.topAnchor constraintEqualToAnchor:lastView.bottomAnchor constant:4],
+            [previewLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:44],
+            [previewLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        ]];
+        lastView = previewLabel;
+    } else if (!streaming && expanded && text.length) {
         UILabel *bodyLabel = [[UILabel alloc] init];
-        NSMutableAttributedString *body = [[OCUtil attributedFromMarkdown:item[@"text"] baseFont:[UIFont systemFontOfSize:14]] mutableCopy];
+        NSMutableAttributedString *body = [[OCUtil attributedFromMarkdown:text baseFont:[OCTheme scaledFontOfSize:15 weight:UIFontWeightRegular]] mutableCopy];
         bodyLabel.attributedText = body;
         bodyLabel.numberOfLines = 0;
         bodyLabel.textColor = [OCTheme textBase];
@@ -1784,12 +2171,12 @@
         [cell.contentView addSubview:bodyLabel];
         [constraints addObjectsFromArray:@[
             [bodyLabel.topAnchor constraintEqualToAnchor:lastView.bottomAnchor constant:6],
-            [bodyLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [bodyLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:44],
             [bodyLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
         ]];
         lastView = bodyLabel;
     }
-    [constraints addObject:[lastView.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]];
+    [constraints addObject:[lastView.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-6]];
     [NSLayoutConstraint activateConstraints:constraints];
 }
 
@@ -1802,7 +2189,7 @@
     card.backgroundColor = [OCTheme surfaceRaised];
     card.layer.borderColor = [OCTheme borderWeak].CGColor;
     card.layer.borderWidth = 1;
-    card.layer.cornerRadius = OCThemeRadiusMedium;
+    card.layer.cornerRadius = OCThemeRadiusLarge;
     card.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:card];
 
@@ -1815,7 +2202,8 @@
 
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = [NSString stringWithFormat:@"Allow %@?", item[@"text"]];
-    titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    titleLabel.font = [OCTheme scaledFontOfSize:17 weight:UIFontWeightSemibold];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.textColor = [OCTheme textStrong];
     titleLabel.numberOfLines = 0;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1823,7 +2211,8 @@
 
     UILabel *messageLabel = [[UILabel alloc] init];
     messageLabel.text = item[@"detail"];
-    messageLabel.font = [UIFont systemFontOfSize:14];
+    messageLabel.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightRegular];
+    messageLabel.adjustsFontForContentSizeCategory = YES;
     messageLabel.textColor = [OCTheme textBase];
     messageLabel.numberOfLines = 0;
     messageLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1903,6 +2292,383 @@
     NSString *requestID = item[@"requestID"];
     if (![requestID isKindOfClass:[NSString class]]) return;
     [self replyPermission:requestID decision:decision];
+}
+
+#pragma mark - Question forms
+
+- (NSMutableDictionary *)answersForForm:(NSString *)formID {
+    NSMutableDictionary *answers = self.formAnswers[formID];
+    if (!answers) {
+        answers = [NSMutableDictionary dictionary];
+        self.formAnswers[formID] = answers;
+    }
+    return answers;
+}
+
+// A field shows unless it is hidden or its when conditions
+// fail against the answers given so far.
+- (BOOL)formFieldVisible:(NSDictionary *)field answers:(NSDictionary *)answers {
+    if ([field[@"hidden"] isKindOfClass:[NSNumber class]] && [field[@"hidden"] boolValue]) return NO;
+    id when = field[@"when"];
+    if (![when isKindOfClass:[NSArray class]]) return YES;
+    for (id raw in (NSArray *)when) {
+        if (![raw isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *cond = raw;
+        NSString *key = cond[@"key"];
+        NSString *op = cond[@"op"];
+        if (![key isKindOfClass:[NSString class]] || ![op isKindOfClass:[NSString class]]) continue;
+        id actual = answers[key];
+        id expected = cond[@"value"];
+        BOOL equal = (actual == expected) || [actual isEqual:expected] ||
+            ([actual isKindOfClass:[NSString class]] && [expected isKindOfClass:[NSString class]] && [actual isEqualToString:expected]) ||
+            ([actual isKindOfClass:[NSNumber class]] && [expected isKindOfClass:[NSNumber class]] && [actual isEqualToNumber:expected]);
+        if ([op isEqualToString:@"eq"] && !equal) return NO;
+        if ([op isEqualToString:@"neq"] && equal) return NO;
+    }
+    return YES;
+}
+
+- (UIButton *)formOptionButtonWithLabel:(NSString *)label description:(NSString *)description
+                               selected:(BOOL)selected info:(NSDictionary *)info {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:label ?: @""
+        attributes:@{NSFontAttributeName: [OCTheme scaledFontOfSize:15 weight:selected ? UIFontWeightSemibold : UIFontWeightRegular],
+                     NSForegroundColorAttributeName: [OCTheme textStrong]}];
+    if ([description isKindOfClass:[NSString class]] && description.length) {
+        [title appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:description]
+            attributes:@{NSFontAttributeName: [OCTheme scaledFontOfSize:13 weight:UIFontWeightRegular],
+                         NSForegroundColorAttributeName: [OCTheme textBase]}]];
+    }
+    [button setAttributedTitle:title forState:UIControlStateNormal];
+    button.titleLabel.numberOfLines = 0;
+    [button setImage:[UIImage systemImageNamed:selected ? @"checkmark.circle.fill" : @"circle"] forState:UIControlStateNormal];
+    button.tintColor = selected ? [OCTheme interactive] : [OCTheme textWeak];
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    button.contentEdgeInsets = UIEdgeInsetsMake(10, 12, 10, 12);
+    button.imageEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 10);
+    button.layer.cornerRadius = 12;
+    button.layer.borderWidth = selected ? 1.5 : 1;
+    button.layer.borderColor = (selected ? [OCTheme interactive] : [OCTheme borderWeak]).CGColor;
+    button.backgroundColor = selected ? [[OCTheme interactive] colorWithAlphaComponent:0.08] : [UIColor clearColor];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    objc_setAssociatedObject(button, OCFormControlInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [button addTarget:self action:@selector(formOptionTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self addPressFeedbackToButton:button scale:0.98];
+    return button;
+}
+
+// A question from the agent: an inline card with the form's
+// fields — option rows for choices, a text field for free
+// answers, Yes/No for booleans — answered in place. The agent
+// stays blocked until Submit or Cancel settles the form.
+- (void)configureFormCell:(UITableViewCell *)cell item:(NSDictionary *)item row:(NSInteger)row {
+    NSString *formID = item[@"requestID"];
+    NSMutableDictionary *answers = [self answersForForm:formID ?: @""];
+    NSArray *fields = [item[@"fields"] isKindOfClass:[NSArray class]] ? item[@"fields"] : @[];
+
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [OCTheme surfaceRaised];
+    card.layer.borderColor = [OCTheme borderWeak].CGColor;
+    card.layer.borderWidth = 1;
+    card.layer.cornerRadius = OCThemeRadiusLarge;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:card];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:stack];
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = item[@"text"];
+    titleLabel.font = [OCTheme scaledFontOfSize:17 weight:UIFontWeightSemibold];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.textColor = [OCTheme textStrong];
+    titleLabel.numberOfLines = 0;
+    [stack addArrangedSubview:titleLabel];
+
+    for (NSInteger fieldIndex = 0; fieldIndex < (NSInteger)fields.count; fieldIndex++) {
+        NSDictionary *field = fields[fieldIndex];
+        if (![field isKindOfClass:[NSDictionary class]]) continue;
+        if (![self formFieldVisible:field answers:answers]) continue;
+        NSString *key = field[@"key"];
+        NSString *type = field[@"type"];
+        if (![key isKindOfClass:[NSString class]] || ![type isKindOfClass:[NSString class]]) continue;
+
+        NSString *fieldTitle = field[@"title"];
+        if ([fieldTitle isKindOfClass:[NSString class]] && fieldTitle.length) {
+            UILabel *label = [[UILabel alloc] init];
+            label.text = fieldTitle;
+            label.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightSemibold];
+            label.adjustsFontForContentSizeCategory = YES;
+            label.textColor = [OCTheme textStrong];
+            label.numberOfLines = 0;
+            [stack addArrangedSubview:label];
+        }
+        NSString *fieldDescription = field[@"description"];
+        if ([fieldDescription isKindOfClass:[NSString class]] && fieldDescription.length) {
+            UILabel *label = [[UILabel alloc] init];
+            label.text = fieldDescription;
+            label.font = [OCTheme scaledFontOfSize:14 weight:UIFontWeightRegular];
+            label.adjustsFontForContentSizeCategory = YES;
+            label.textColor = [OCTheme textBase];
+            label.numberOfLines = 0;
+            [stack addArrangedSubview:label];
+        }
+
+        NSDictionary *baseInfo = @{@"row": @(row), @"field": @(fieldIndex)};
+        if ([type isEqualToString:@"boolean"]) {
+            id current = answers[key];
+            for (NSNumber *value in @[@YES, @NO]) {
+                NSMutableDictionary *info = [baseInfo mutableCopy];
+                info[@"value"] = value;
+                BOOL selected = [current isKindOfClass:[NSNumber class]] && [current isEqualToNumber:value];
+                [stack addArrangedSubview:[self formOptionButtonWithLabel:value.boolValue ? @"Yes" : @"No"
+                                                               description:nil selected:selected info:info]];
+            }
+        } else if ([type isEqualToString:@"string"] || [type isEqualToString:@"multiselect"]) {
+            NSArray *options = [field[@"options"] isKindOfClass:[NSArray class]] ? field[@"options"] : @[];
+            BOOL multi = [type isEqualToString:@"multiselect"];
+            for (NSInteger optionIndex = 0; optionIndex < (NSInteger)options.count; optionIndex++) {
+                NSDictionary *option = options[optionIndex];
+                if (![option isKindOfClass:[NSDictionary class]]) continue;
+                NSString *value = option[@"value"];
+                NSString *label = option[@"label"];
+                if (![value isKindOfClass:[NSString class]]) continue;
+                if (![label isKindOfClass:[NSString class]] || !label.length) label = value;
+                BOOL selected = NO;
+                if (multi) {
+                    id current = answers[key];
+                    selected = [current isKindOfClass:[NSArray class]] && [(NSArray *)current containsObject:value];
+                } else {
+                    selected = [answers[key] isEqual:value];
+                }
+                NSMutableDictionary *info = [baseInfo mutableCopy];
+                info[@"value"] = value;
+                [stack addArrangedSubview:[self formOptionButtonWithLabel:label description:option[@"description"]
+                                                               selected:selected info:info]];
+            }
+            BOOL custom = [field[@"custom"] isKindOfClass:[NSNumber class]] && [field[@"custom"] boolValue];
+            if (!options.count || custom) {
+                [stack addArrangedSubview:[self formTextFieldForField:field info:baseInfo answers:answers]];
+            }
+        } else if ([type isEqualToString:@"number"] || [type isEqualToString:@"integer"]) {
+            [stack addArrangedSubview:[self formTextFieldForField:field info:baseInfo answers:answers]];
+        } else if ([type isEqualToString:@"external"]) {
+            NSString *url = field[@"url"];
+            if ([url isKindOfClass:[NSString class]] && url.length) {
+                UIButton *open = [UIButton buttonWithType:UIButtonTypeSystem];
+                [open setTitle:@"Open link" forState:UIControlStateNormal];
+                open.titleLabel.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightSemibold];
+                [open setTitleColor:[OCTheme textInteractive] forState:UIControlStateNormal];
+                open.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+                open.translatesAutoresizingMaskIntoConstraints = NO;
+                [open.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+                NSMutableDictionary *info = [baseInfo mutableCopy];
+                info[@"url"] = url;
+                objc_setAssociatedObject(open, OCFormControlInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [open addTarget:self action:@selector(formExternalTapped:) forControlEvents:UIControlEventTouchUpInside];
+                [stack addArrangedSubview:open];
+            }
+        }
+    }
+
+    UIButton *submit = [UIButton buttonWithType:UIButtonTypeSystem];
+    [submit setTitle:@"Submit" forState:UIControlStateNormal];
+    submit.titleLabel.font = [OCTheme scaledFontOfSize:16 weight:UIFontWeightSemibold];
+    submit.backgroundColor = [OCTheme buttonPrimary];
+    [submit setTitleColor:[OCTheme onButtonPrimary] forState:UIControlStateNormal];
+    submit.layer.cornerRadius = 12;
+    submit.translatesAutoresizingMaskIntoConstraints = NO;
+    [submit.heightAnchor constraintEqualToConstant:48].active = YES;
+    submit.tag = row;
+    [submit addTarget:self action:@selector(formSubmitTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self addPressFeedbackToButton:submit scale:0.98];
+    [stack addArrangedSubview:submit];
+
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"Cancel" forState:UIControlStateNormal];
+    cancel.titleLabel.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightMedium];
+    [cancel setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
+    cancel.translatesAutoresizingMaskIntoConstraints = NO;
+    [cancel.heightAnchor constraintEqualToConstant:36].active = YES;
+    cancel.tag = row;
+    [cancel addTarget:self action:@selector(formCancelTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:cancel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+        [card.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        [card.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+    ]];
+}
+
+- (UIView *)formTextFieldForField:(NSDictionary *)field info:(NSDictionary *)info answers:(NSDictionary *)answers {
+    UIView *wrap = [[UIView alloc] init];
+    wrap.layer.borderColor = [OCTheme borderWeak].CGColor;
+    wrap.layer.borderWidth = 1;
+    wrap.layer.cornerRadius = 12;
+    wrap.translatesAutoresizingMaskIntoConstraints = NO;
+    [wrap.heightAnchor constraintEqualToConstant:48].active = YES;
+    UITextField *textField = [[UITextField alloc] init];
+    textField.font = [OCTheme scaledFontOfSize:16 weight:UIFontWeightRegular];
+    textField.adjustsFontForContentSizeCategory = YES;
+    textField.textColor = [OCTheme textStrong];
+    NSString *placeholder = field[@"placeholder"];
+    textField.placeholder = ([placeholder isKindOfClass:[NSString class]] && placeholder.length) ? placeholder : @"Type your answer";
+    NSString *type = field[@"type"];
+    if ([type isEqualToString:@"number"]) textField.keyboardType = UIKeyboardTypeDecimalPad;
+    else if ([type isEqualToString:@"integer"]) textField.keyboardType = UIKeyboardTypeNumberPad;
+    id current = answers[field[@"key"] ?: @""];
+    if ([current isKindOfClass:[NSString class]]) textField.text = current;
+    textField.translatesAutoresizingMaskIntoConstraints = NO;
+    objc_setAssociatedObject(textField, OCFormControlInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [textField addTarget:self action:@selector(formTextChanged:) forControlEvents:UIControlEventEditingChanged];
+    [textField addTarget:self action:@selector(formTextBegan:) forControlEvents:UIControlEventEditingDidBegin];
+    [textField addTarget:self action:@selector(formTextEnded:) forControlEvents:UIControlEventEditingDidEnd];
+    [wrap addSubview:textField];
+    [NSLayoutConstraint activateConstraints:@[
+        [textField.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:12],
+        [textField.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-12],
+        [textField.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor],
+    ]];
+    return wrap;
+}
+
+- (NSDictionary *)formItemAtRow:(NSInteger)row field:(NSDictionary **)fieldOut info:(NSDictionary *)info {
+    if (row < 0 || row >= (NSInteger)self.displayItems.count) return nil;
+    NSDictionary *item = self.displayItems[row];
+    if (![item[@"kind"] isEqualToString:@"form"]) return nil;
+    if (fieldOut) {
+        NSInteger fieldIndex = [info[@"field"] integerValue];
+        NSArray *fields = item[@"fields"];
+        *fieldOut = ([fields isKindOfClass:[NSArray class]] && fieldIndex >= 0 && fieldIndex < (NSInteger)fields.count)
+            ? fields[fieldIndex] : nil;
+    }
+    return item;
+}
+
+- (void)formOptionTapped:(UIButton *)sender {
+    NSDictionary *info = objc_getAssociatedObject(sender, OCFormControlInfoKey);
+    NSDictionary *field = nil;
+    NSDictionary *item = [self formItemAtRow:[info[@"row"] integerValue] field:&field info:info];
+    if (!item || !field) return;
+    NSMutableDictionary *answers = [self answersForForm:item[@"requestID"] ?: @""];
+    NSString *key = field[@"key"];
+    if (![key isKindOfClass:[NSString class]]) return;
+    if ([field[@"type"] isEqualToString:@"multiselect"]) {
+        NSMutableArray *selected = [answers[key] isKindOfClass:[NSArray class]] ? [answers[key] mutableCopy] : [NSMutableArray array];
+        if ([selected containsObject:info[@"value"]]) [selected removeObject:info[@"value"]];
+        else if (info[@"value"]) [selected addObject:info[@"value"]];
+        answers[key] = selected;
+    } else {
+        answers[key] = info[@"value"];
+    }
+    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:[info[@"row"] integerValue] inSection:0]]
+                          withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)formTextBegan:(UITextField *)sender {
+    (void)sender;
+    self.formEditing = YES;
+}
+
+- (void)formTextEnded:(UITextField *)sender {
+    (void)sender;
+    self.formEditing = NO;
+    [self.tableView reloadData];
+}
+
+- (void)formTextChanged:(UITextField *)sender {
+    NSDictionary *info = objc_getAssociatedObject(sender, OCFormControlInfoKey);
+    NSDictionary *field = nil;
+    NSDictionary *item = [self formItemAtRow:[info[@"row"] integerValue] field:&field info:info];
+    if (!item || !field) return;
+    NSString *key = field[@"key"];
+    if (![key isKindOfClass:[NSString class]]) return;
+    [self answersForForm:item[@"requestID"] ?: @""][key] = sender.text ?: @"";
+}
+
+- (void)formExternalTapped:(UIButton *)sender {
+    NSDictionary *info = objc_getAssociatedObject(sender, OCFormControlInfoKey);
+    NSURL *url = [NSURL URLWithString:info[@"url"] ?: @""];
+    if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+}
+
+- (void)formSubmitTapped:(UIButton *)sender {
+    NSDictionary *item = [self formItemAtRow:sender.tag field:nil info:@{}];
+    if (!item) return;
+    NSString *formID = item[@"requestID"];
+    NSDictionary *answers = [self answersForForm:formID ?: @""];
+    NSMutableDictionary *answer = [NSMutableDictionary dictionary];
+    for (NSDictionary *field in item[@"fields"] ?: @[]) {
+        if (![field isKindOfClass:[NSDictionary class]]) continue;
+        if (![self formFieldVisible:field answers:answers]) continue;
+        NSString *key = field[@"key"];
+        NSString *type = field[@"type"];
+        if (![key isKindOfClass:[NSString class]] || [type isEqualToString:@"external"]) continue;
+        id value = answers[key];
+        BOOL required = [field[@"required"] isKindOfClass:[NSNumber class]] && [field[@"required"] boolValue];
+        BOOL missing = !value ||
+            ([value isKindOfClass:[NSString class]] && ![((NSString *)value) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length) ||
+            ([value isKindOfClass:[NSArray class]] && !((NSArray *)value).count);
+        if (missing) {
+            if (required) {
+                NSString *fieldTitle = field[@"title"];
+                NSString *name = ([fieldTitle isKindOfClass:[NSString class]] && fieldTitle.length) ? fieldTitle : @"the question";
+                [self showError:[NSError errorWithDomain:@"OC" code:-1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Answer %@ first.", name]}]];
+                return;
+            }
+            continue;
+        }
+        if ([type isEqualToString:@"number"] || [type isEqualToString:@"integer"]) {
+            NSString *text = [value isKindOfClass:[NSString class]] ? value : [value description];
+            answer[key] = [type isEqualToString:@"integer"] ? @([text longLongValue]) : @([text doubleValue]);
+        } else {
+            answer[key] = value;
+        }
+    }
+    sender.enabled = NO;
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] replyForm:formID sessionID:self.sessionID answer:answer completion:^(NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error) {
+            sender.enabled = YES;
+            [strongSelf showError:error];
+            return;
+        }
+        [strongSelf.formAnswers removeObjectForKey:formID ?: @""];
+        [strongSelf checkForms];
+        [strongSelf reloadMessages];
+    }];
+}
+
+- (void)formCancelTapped:(UIButton *)sender {
+    NSDictionary *item = [self formItemAtRow:sender.tag field:nil info:@{}];
+    if (!item) return;
+    NSString *formID = item[@"requestID"];
+    sender.enabled = NO;
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] cancelForm:formID sessionID:self.sessionID completion:^(NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error) {
+            sender.enabled = YES;
+            [strongSelf showError:error];
+            return;
+        }
+        [strongSelf.formAnswers removeObjectForKey:formID ?: @""];
+        [strongSelf checkForms];
+        [strongSelf reloadMessages];
+    }];
 }
 
 @end

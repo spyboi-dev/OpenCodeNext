@@ -57,6 +57,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// fall back to an opaque theme surface there. Real glass, not a
 /// blur.
 + (UIVisualEffectView *)liquidGlassEffectView;
+
+/// Dynamic Type fonts: the chat hierarchy is fixed point sizes
+/// at the default text size (body 17, meta 12, mono 13), scaled
+/// by UIFontMetrics so Larger Text grows the thread instead of
+/// being ignored. Labels using these also set
+/// adjustsFontForContentSizeCategory.
++ (UIFont *)scaledFontOfSize:(CGFloat)size weight:(UIFontWeight)weight;
++ (UIFont *)scaledMonospacedFontOfSize:(CGFloat)size weight:(UIFontWeight)weight;
 @end
 
 static const CGFloat OCThemeRadiusSmall = 8;

@@ -51,7 +51,17 @@
         if (error) { dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); }); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         if (http.statusCode < 200 || http.statusCode >= 300) {
-            NSString *msg = [NSString stringWithFormat:@"Server returned HTTP %ld", (long)http.statusCode];
+            // Surface the server's own error message when it sent
+            // one (form validation, session busy, ...): "Server
+            // returned HTTP 400" alone gives the user nothing to
+            // act on.
+            NSString *msg = nil;
+            if (data.length) {
+                id json = [OCUtil jsonObjectFromData:data];
+                if ([json isKindOfClass:[NSDictionary class]] && [json[@"message"] isKindOfClass:[NSString class]])
+                    msg = json[@"message"];
+            }
+            if (!msg.length) msg = [NSString stringWithFormat:@"Server returned HTTP %ld", (long)http.statusCode];
             NSError *e = [NSError errorWithDomain:@"OCServerClient" code:http.statusCode
                                          userInfo:@{NSLocalizedDescriptionKey: msg}];
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, e); });
@@ -249,6 +259,27 @@
              completion:(void (^)(NSError * _Nullable))completion {
     NSString *path = [NSString stringWithFormat:@"/api/session/%@/permission/%@/reply", sessionID, requestID];
     [self post:path body:@{@"decision": decision} completion:^(id json, NSError *error) { (void)json; completion(error); }];
+}
+
+#pragma mark - Forms (the question tool)
+
+- (void)fetchFormsForSession:(NSString *)sessionID completion:(void (^)(NSArray * _Nullable, NSError * _Nullable))completion {
+    NSString *path = [NSString stringWithFormat:@"/api/session/%@/form", sessionID];
+    [self get:path completion:^(id json, NSError *error) {
+        completion(error ? nil : [OCServerClient dataArrayFromResponse:json], error);
+    }];
+}
+
+- (void)replyForm:(NSString *)formID sessionID:(NSString *)sessionID answer:(NSDictionary *)answer
+       completion:(void (^)(NSError * _Nullable))completion {
+    NSString *path = [NSString stringWithFormat:@"/api/session/%@/form/%@/reply", sessionID, formID];
+    [self post:path body:@{@"answer": answer ?: @{}} completion:^(id json, NSError *error) { (void)json; completion(error); }];
+}
+
+- (void)cancelForm:(NSString *)formID sessionID:(NSString *)sessionID
+        completion:(void (^)(NSError * _Nullable))completion {
+    NSString *path = [NSString stringWithFormat:@"/api/session/%@/form/%@", sessionID, formID];
+    [self delete:path completion:^(id json, NSError *error) { (void)json; completion(error); }];
 }
 
 #pragma mark - Files, shell

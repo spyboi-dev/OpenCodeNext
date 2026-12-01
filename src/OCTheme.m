@@ -59,4 +59,14 @@ static UIColor *OCThemeColorAlpha(uint32_t light, uint32_t dark, CGFloat lightAl
     effectView.translatesAutoresizingMaskIntoConstraints = NO;
     return effectView;
 }
+
++ (UIFont *)scaledFontOfSize:(CGFloat)size weight:(UIFontWeight)weight {
+    UIFont *base = [UIFont systemFontOfSize:size weight:weight];
+    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:base];
+}
+
++ (UIFont *)scaledMonospacedFontOfSize:(CGFloat)size weight:(UIFontWeight)weight {
+    UIFont *base = [UIFont monospacedSystemFontOfSize:size weight:weight];
+    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:base];
+}
 @end

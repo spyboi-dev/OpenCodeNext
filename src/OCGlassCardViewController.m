@@ -120,22 +120,39 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 
 - (void)animateTransition:(id<UIViewControllerContextTransitioning>)transitionContext {
     UIView *container = transitionContext.containerView;
+    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
     if (self.presentingCard) {
         UIView *card = [transitionContext viewForKey:UITransitionContextToViewKey];
         [container addSubview:card];
-        card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        // Origin-aware: the card grows out of its bottom edge,
+        // the side facing the composer it belongs to — the
+        // narrow attach card from its bottom-left, the wide
+        // model card from its bottom centre. Transform and
+        // opacity only, spring-settled; Reduce Motion fades.
+        CGRect frame = card.frame;
+        CGFloat anchorX = self.widthFraction > 0.75 ? 0.5 : 0.18;
+        CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+        if (!reduceMotion) {
+            card.layer.anchorPoint = CGPointMake(anchorX, 1.0);
+            card.layer.position = CGPointMake(frame.origin.x + frame.size.width * anchorX, frame.origin.y + frame.size.height);
+            card.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.96, 0.96),
+                                                     CGAffineTransformMakeTranslation(0, 10));
+        }
         card.alpha = 0;
-        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.6 options:0 animations:^{
+        [UIView animateWithDuration:reduceMotion ? 0.2 : 0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.6 options:0 animations:^{
             card.transform = CGAffineTransformIdentity;
             card.alpha = 1;
         } completion:^(BOOL finished) {
             (void)finished;
+            card.layer.anchorPoint = CGPointMake(0.5, 0.5);
+            card.layer.position = center;
             [transitionContext completeTransition:YES];
         }];
     } else {
         UIView *card = [transitionContext viewForKey:UITransitionContextFromViewKey];
-        [UIView animateWithDuration:0.25 animations:^{
-            card.transform = CGAffineTransformMakeScale(0.97, 0.97);
+        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            if (!reduceMotion) card.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.97, 0.97),
+                                                                         CGAffineTransformMakeTranslation(0, 6));
             card.alpha = 0;
         } completion:^(BOOL finished) {
             (void)finished;

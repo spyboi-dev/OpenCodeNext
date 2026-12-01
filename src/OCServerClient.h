@@ -50,6 +50,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)replyPermission:(NSString *)requestID sessionID:(NSString *)sessionID
                decision:(NSString *)decision // "once", "always" or "reject"
              completion:(void (^)(NSError * _Nullable error))completion;
+// Forms are how the question tool asks the user something: the
+// agent blocks until a pending form is answered or cancelled.
+// A form is {id, sessionID, title, fields:[{key, type, title,
+// description, options, ...}]}; the reply body is
+// {answer: {<field key>: value}}.
+- (void)fetchFormsForSession:(NSString *)sessionID
+                  completion:(void (^)(NSArray * _Nullable forms, NSError * _Nullable error))completion;
+- (void)replyForm:(NSString *)formID sessionID:(NSString *)sessionID answer:(NSDictionary *)answer
+       completion:(void (^)(NSError * _Nullable error))completion;
+- (void)cancelForm:(NSString *)formID sessionID:(NSString *)sessionID
+        completion:(void (^)(NSError * _Nullable error))completion;
 - (void)listFilesAtPath:(NSString *)path
              completion:(void (^)(NSArray * _Nullable entries, NSError * _Nullable error))completion;
 - (void)readFileAtPath:(NSString *)path
