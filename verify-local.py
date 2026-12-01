@@ -406,10 +406,13 @@ for m in ["/api/agent",
 # (2026-12-01, user direction: "use glass", Apple Liquid Glass
 # docs): the composer pill and the + button's attach menu are
 # UIGlassEffect (Liquid Glass, iOS 26+), not a UIVisualEffectView
-# blur and not TermX's custom blur. The Model picker is a proper
-# sheet now, not a glass card; the chip shows the model name only,
-# no bolt icon. The thread's bottom inset keeps the latest row
-# above the composer.
+# blur and not TermX's custom blur. The Model picker is a compact
+# glass card above the composer, like the + card (the sheet
+# covered the whole screen and read empty while loading); the
+# chip shows the model name only, no bolt icon. The send button
+# shows the regular up arrow, no waveform/voice state, and there
+# is no microphone button. The thread's bottom inset keeps the
+# latest row above the composer.
 for m in ["OCGlassCardViewController",
           "OCAttachCardViewController",
           "UIGlassEffect",
@@ -420,13 +423,14 @@ for m in ["OCGlassCardViewController",
           "Paste",
           "updateChatInsets",
           "UIVisualEffectView",
-          "waveform",
+          "Loading models",
           "/tmp/attachments",
           "sendPrompt:files:toSession:completion:"]:
     check(f"new string present: {m}", m in blob)
 for m in ["UIBlurEffect",
-          "bolt.fill"]:
-    check(f"no blur/bolt leftover: {m}", m not in blob)
+          "bolt.fill",
+          "waveform"]:
+    check(f"no blur/bolt/waveform leftover: {m}", m not in blob)
 # Attach needs camera + photo usage descriptions in Info.plist.
 check("NSCameraUsageDescription present", bool(info.get('NSCameraUsageDescription')))
 check("NSPhotoLibraryUsageDescription present", bool(info.get('NSPhotoLibraryUsageDescription')))
@@ -509,8 +513,12 @@ print(f"'Start engine' present: {'Start engine' in blob} "
 
 # Source checks (this script lives in the repo root): the Model
 # picker rows carry no letter-avatar circle and the picker is a
-# sheet, not a card; the composer chip carries no bolt icon; the
-# glass surfaces use UIGlassEffect.
+# compact glass card (preferredContentSize sizing, a loading
+# state, no navigation sheet); the composer chip carries no
+# bolt icon; the send button shows the up arrow with no
+# waveform state and there is no microphone button; the +
+# button matches the send button's filled circle; the glass
+# surfaces use UIGlassEffect.
 import os
 _root = os.path.dirname(os.path.abspath(__file__))
 
@@ -525,13 +533,17 @@ _chat_src = _src("src/OCChatViewController.m")
 _card_src = _src("src/OCGlassCardViewController.m")
 _theme_src = _src("src/OCTheme.m")
 check("picker: no avatar circle", "iconCircle" not in _picker_src)
-check("picker: no card sizing", "preferredContentSize" not in _picker_src)
-check("picker: glass background", "liquidGlassEffectView" in _picker_src)
-check("picker: sheet title", '"Model"' in _picker_src)
+check("picker: card sizing", "preferredContentSize" in _picker_src)
+check("picker: loading state", "Loading models" in _picker_src)
+check("picker: no nav sheet", "navigationItem" not in _picker_src)
 check("chat: no bolt icon", "bolt.fill" not in _chat_src)
+check("chat: no waveform icon", "waveform" not in _chat_src)
+check("chat: send shows arrow.up", "arrow.up" in _chat_src)
+check("chat: no mic button", "micButton" not in _chat_src and '"mic"' not in _chat_src)
+check("chat: plus matches send", "attachButton.backgroundColor = [OCTheme buttonPrimary]" in _chat_src)
 check("chat: glass composer", "liquidGlassEffectView" in _chat_src)
 check("chat: no blur", "UIBlurEffect" not in _chat_src)
-check("chat: picker as sheet", "initWithRootViewController:picker" in _chat_src)
+check("chat: picker as card", "initWithContentViewController:picker" in _chat_src)
 check("card: glass, not blur", "liquidGlassEffectView" in _card_src and "UIBlurEffect" not in _card_src)
 check("theme: glass helper", "UIGlassEffect" in _theme_src)
 print()

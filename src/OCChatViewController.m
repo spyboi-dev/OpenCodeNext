@@ -25,7 +25,6 @@
 @property (nonatomic, strong) NSLayoutConstraint *composerBottomConstraint;
 @property (nonatomic, strong) UIButton *attachButton;
 @property (nonatomic, strong) UIButton *modelChipButton;
-@property (nonatomic, strong) UIButton *micButton;
 @property (nonatomic, strong) UIButton *sendButton;
 @property (nonatomic, strong) UIView *attachmentsContainer;
 @property (nonatomic, strong) UIStackView *attachmentsStack;
@@ -228,10 +227,13 @@
     self.composerPlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.composerPlaceholder];
 
+    // The + button matches the send button: the same filled
+    // circle (buttonPrimary with an onButtonPrimary glyph), so
+    // the two ends of the composer read as a pair.
     self.attachButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.attachButton setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
-    self.attachButton.tintColor = [OCTheme textStrong];
-    self.attachButton.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+    self.attachButton.tintColor = [OCTheme onButtonPrimary];
+    self.attachButton.backgroundColor = [OCTheme buttonPrimary];
     self.attachButton.layer.cornerRadius = 16;
     [self.attachButton addTarget:self action:@selector(attachButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     self.attachButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -246,12 +248,6 @@
     [self.modelChipButton addTarget:self action:@selector(pickModel) forControlEvents:UIControlEventTouchUpInside];
     self.modelChipButton.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.modelChipButton];
-
-    self.micButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.micButton setImage:[UIImage systemImageNamed:@"mic"] forState:UIControlStateNormal];
-    self.micButton.tintColor = [OCTheme textBase];
-    self.micButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:self.micButton];
 
     self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.sendButton.backgroundColor = [OCTheme buttonPrimary];
@@ -281,12 +277,8 @@
         [self.attachButton.heightAnchor constraintEqualToConstant:32],
         [self.modelChipButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
         [self.modelChipButton.leadingAnchor constraintEqualToAnchor:self.attachButton.trailingAnchor constant:4],
-        [self.modelChipButton.trailingAnchor constraintLessThanOrEqualToAnchor:self.micButton.leadingAnchor constant:-8],
+        [self.modelChipButton.trailingAnchor constraintLessThanOrEqualToAnchor:self.sendButton.leadingAnchor constant:-8],
         [self.modelChipButton.heightAnchor constraintEqualToConstant:32],
-        [self.micButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
-        [self.micButton.trailingAnchor constraintEqualToAnchor:self.sendButton.leadingAnchor constant:-4],
-        [self.micButton.widthAnchor constraintEqualToConstant:32],
-        [self.micButton.heightAnchor constraintEqualToConstant:32],
         [self.sendButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
         [self.sendButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
         [self.sendButton.widthAnchor constraintEqualToConstant:32],
@@ -557,20 +549,18 @@
     return [name stringByAppendingString:@"  ⌄"];
 }
 
-// The send button: a filled circle. While a reply is in flight
-// it shows a stop square; with text it shows an up arrow; empty
-// it shows a waveform glyph (layout only, like the reference).
+// The send button: a filled circle with the regular send icon
+// (an up arrow). While a reply is in flight it shows a stop
+// square instead; with no text it is dimmed and disabled, but
+// the up arrow stays — there is no voice state.
 - (void)updateSendButton {
-    UIImage *icon = nil;
-    if (self.waitingForReply) {
-        icon = [UIImage systemImageNamed:@"stop.fill"];
-    } else if (![self.composer.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length) {
-        icon = [UIImage systemImageNamed:@"waveform"];
-    } else {
-        icon = [UIImage systemImageNamed:@"arrow.up"];
-    }
+    BOOL hasText = [self.composer.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+    UIImage *icon = [UIImage systemImageNamed:self.waitingForReply ? @"stop.fill" : @"arrow.up"];
     [self.sendButton setImage:icon forState:UIControlStateNormal];
     self.sendButton.tintColor = [OCTheme onButtonPrimary];
+    BOOL active = self.waitingForReply || hasText;
+    self.sendButton.enabled = active;
+    self.sendButton.alpha = active ? 1.0 : 0.4;
 }
 
 - (void)keyboardWillChange:(NSNotification *)note {
@@ -1002,8 +992,9 @@
 
 - (void)sendTapped {
     // The circular send button: while a reply is in flight it
-    // stops, with text it sends, and when empty it just focuses
-    // the composer.
+    // stops, with text it sends. Empty, the button is dimmed
+    // and disabled (see updateSendButton), so this does not
+    // fire; the empty check stays as a guard.
     if (self.waitingForReply) { [self stopTapped]; return; }
     NSString *text = [self.composer.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!text.length) { [self.composer becomeFirstResponder]; return; }
@@ -1065,8 +1056,16 @@
     picker.dismissHandler = ^{
         [weakSelf dismissViewControllerAnimated:YES completion:nil];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
-    [self presentViewController:nav animated:YES completion:nil];
+    // A compact glass card above the composer, like the + attach
+    // card — not a full-screen sheet. Slightly wider than the +
+    // card (0.85 vs 0.7) so model names fit; still anchored
+    // bottom-left, height capped by the card, models scrolling
+    // inside.
+    CGFloat bottomOffset = self.view.bounds.size.height - self.composerPill.frame.origin.y + 8;
+    OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:picker
+                                                                                         widthFraction:0.85
+                                                                                          bottomOffset:bottomOffset];
+    [self presentViewController:card animated:YES completion:nil];
 }
 
 #pragma mark - Attach

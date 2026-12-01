@@ -60,13 +60,14 @@ OUT=build-local
 APP=$OUT/Payload/OpenCode.app
 MIN=15.0
 
-# Termx-Kernel fork framework (fork HEAD 962678f49, upstream 9bda5e831,
-# runtime API 46, LocalhostProxy, boot-ramdisk persistent-upper patch).
-# The old upstream fbe12ee framework stays cached alongside at
-# KRuntime_6_18_4K.framework, so the old build stays reproducible.
-KRUNTIME_SHA="18275b14a448ebb59d52af6daeeaa0d93c33c82c828d007effac35706a79e978"
+# Termx-Kernel fork framework (fork HEAD e1358dd90, upstream 9bda5e831,
+# runtime API 46, LocalhostProxy, boot-ramdisk persistent-upper patch,
+# UML window-placement fix). The previous fork build 962678f49 stays
+# cached alongside at KRuntime_6_18_4K-fork-962678f49.framework, so the
+# old build stays reproducible.
+KRUNTIME_SHA="5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de"
 KRUNTIME_CACHE_DIR="$HOME/workspace/opencode-local-frameworks"
-KRUNTIME_CACHE="$KRUNTIME_CACHE_DIR/KRuntime_6_18_4K-fork-962678f49.framework"
+KRUNTIME_CACHE="$KRUNTIME_CACHE_DIR/KRuntime_6_18_4K-fork-e1358dd90.framework"
 MAC_IPA="mac-ipas/OpenCode-Inbuilt-kernarium-d6cb75f.ipa"
 # NOTE: the fallback IPA below holds the OLD fbe12ee framework (API 43);
 # extracting from it yields a framework that fails the SHA check above.

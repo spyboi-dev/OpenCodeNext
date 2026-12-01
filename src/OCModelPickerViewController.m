@@ -14,6 +14,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
 @property (nonatomic, strong) NSArray *providerIDs; // ordered provider IDs
 @property (nonatomic, strong) NSDictionary *modelsByProvider; // providerID -> model dicts
 @property (nonatomic, assign) BOOL loadFailed;
+@property (nonatomic, assign) BOOL loading;
 @end
 
 @implementation OCModelPickerViewController
@@ -27,57 +28,54 @@ static const CGFloat OCModelPickerRowHeight = 48;
         _currentProviderID = [providerID copy];
         _providerIDs = @[];
         _modelsByProvider = @{};
+        _loading = YES;
+        // The loading card's height before the models arrive;
+        // reload replaces it with the real one.
+        self.preferredContentSize = CGSizeMake(0, 120);
     }
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Model";
-    // Done is the blue checkmark, like the real OpenCode app.
-    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.circle.fill"]
-                                                             style:UIBarButtonItemStylePlain
-                                                            target:self
-                                                            action:@selector(doneTapped)];
-    done.tintColor = [UIColor systemBlueColor];
-    self.navigationItem.rightBarButtonItem = done;
-
-    // The sheet's background is Liquid Glass (iOS 26+), not a blur:
-    // the chat behind shows through it. On older iOS there is no
-    // glass; the sheet falls back to the plain screen background.
-    UIVisualEffectView *glassView = [OCTheme liquidGlassEffectView];
-    if (glassView.effect) {
-        self.view.backgroundColor = [UIColor clearColor];
-        [self.view addSubview:glassView];
-        [NSLayoutConstraint activateConstraints:@[
-            [glassView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-            [glassView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-            [glassView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-            [glassView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        ]];
-    } else {
-        self.view.backgroundColor = [OCTheme backgroundBase];
-    }
+    // Hosted in the glass card: transparent, the card's Liquid
+    // Glass behind shows through. No title bar or Done button —
+    // tapping a row selects and dismisses, tapping outside the
+    // card dismisses too.
+    self.view.backgroundColor = [UIColor clearColor];
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.backgroundColor = [UIColor clearColor];
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
     self.tableView.rowHeight = OCModelPickerRowHeight;
+    // The card insets the table itself; no extra safe-area inset
+    // on top of that.
+    self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.tableView];
+    // A 12 pt inset top and bottom keeps the first header and
+    // the last row clear of the card's rounded corners.
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:12],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-12],
     ]];
     [self reload];
 }
 
-- (void)doneTapped {
-    if (self.dismissHandler) self.dismissHandler();
+// The card sizes from this: one 48 pt row per model, one 30 pt
+// header per provider, plus the table's 12+12 inset. With no
+// models yet (loading, failed, or empty) it is a single status
+// row, with a 120 pt floor so the card does not collapse.
+- (void)updatePreferredContentSize {
+    NSInteger rows = 0;
+    for (NSString *providerID in self.providerIDs) rows += [(NSArray *)self.modelsByProvider[providerID] count];
+    CGFloat height = rows * OCModelPickerRowHeight + self.providerIDs.count * 30 + 24;
+    if (!self.providerIDs.count) height = 120;
+    self.preferredContentSize = CGSizeMake(0, height);
 }
 
 - (OCServerClient *)client {
@@ -91,6 +89,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
     [client listModelsWithCompletion:^(NSArray *models, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        strongSelf.loading = NO;
         if (error) { strongSelf.loadFailed = YES; }
         else {
             strongSelf.loadFailed = NO;
@@ -108,32 +107,37 @@ static const CGFloat OCModelPickerRowHeight = 48;
             strongSelf.modelsByProvider = byProvider;
             strongSelf.providerIDs = order;
         }
+        [strongSelf updatePreferredContentSize];
         [strongSelf.tableView reloadData];
+        // Start at the very top: the card just grew to fit, and
+        // a kept scroll offset would leave the first provider
+        // header half cut under the card's top corner.
+        [strongSelf.tableView setContentOffset:CGPointZero animated:NO];
     }];
 }
 
 #pragma mark - Table
 
-// One section per provider, in server order. A failed load with no
-// models shows a single "Could not load models." row instead.
+// One section per provider, in server order. With no models
+// yet the picker shows one status row instead of a blank body:
+// "Loading models…" while the request runs, "Could not load
+// models." after a failure, "No models available." after a
+// successful but empty answer.
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    if (!self.providerIDs.count && self.loadFailed) return 1;
-    return self.providerIDs.count;
+    return self.providerIDs.count ? self.providerIDs.count : 1;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    (void)tableView;
-    return 30;
+    (void)tableView; (void)section;
+    return self.providerIDs.count ? 30 : 0;
 }
 
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    NSString *title = @"Models";
-    if (self.providerIDs.count) {
-        NSString *providerID = self.providerIDs[section];
-        title = providerID.length ? providerID : @"Models";
-    }
+    if (!self.providerIDs.count) return nil;
+    NSString *providerID = self.providerIDs[section];
+    NSString *title = providerID.length ? providerID : @"Models";
     UILabel *label = [[UILabel alloc] init];
     label.text = [title uppercaseString];
     label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
@@ -168,7 +172,8 @@ static const CGFloat OCModelPickerRowHeight = 48;
 
     if (!self.providerIDs.count) {
         UILabel *label = [[UILabel alloc] init];
-        label.text = @"Could not load models.";
+        label.text = self.loading ? @"Loading models…"
+            : (self.loadFailed ? @"Could not load models." : @"No models available.");
         label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
         label.textColor = [OCTheme textWeak];
         label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -245,7 +250,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
         [strongSelf.tableView reloadData];
         if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID);
     }];
-    // Tapping a row selects the model and dismisses the sheet at
+    // Tapping a row selects the model and dismisses the card at
     // once; the switch above still lands through selectionChanged.
     if (self.dismissHandler) self.dismissHandler();
 }

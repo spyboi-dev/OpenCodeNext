@@ -77,6 +77,10 @@
 }
 
 + (NSArray *)dataArrayFromResponse:(nullable id)json {
+    // The server wraps lists as {location, data: [...]}, but
+    // accept a bare top-level array too: a shape the unwrap
+    // does not know must not read as an empty list.
+    if ([json isKindOfClass:[NSArray class]]) return json;
     if ([json isKindOfClass:[NSDictionary class]]) {
         id data = json[@"data"];
         if ([data isKindOfClass:[NSArray class]]) return data;
