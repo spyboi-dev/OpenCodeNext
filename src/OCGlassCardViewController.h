@@ -16,7 +16,11 @@
 // the presentation container's coordinates on every layout, so
 // the card's bottom sits the requested spacing above the
 // composer whether the keyboard is up or down and whatever the
-// container's own bounds are.
+// container's own bounds are. The anchored frame is settled
+// before the presentation animation begins and held through
+// both transitions, so the card never jumps or flashes at a
+// stale frame; size and keyboard changes after it lands
+// animate to the new frame.
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN

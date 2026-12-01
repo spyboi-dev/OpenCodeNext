@@ -567,6 +567,9 @@ check("card: glass, not blur", "liquidGlassEffectView" in _card_src and "UIBlurE
 check("card: dynamic anchor conversion", "convertRect:self.anchorView.bounds fromView:self.anchorView" in _card_src
       and "bottomOffset" not in _card_src)
 check("card: keyboard relayout", "UIKeyboardWillChangeFrameNotification" in _card_src)
+check("card: frame held through transition", "transitionInFlight" in _card_src
+      and "finalFrameForViewController" in _card_src)
+check("card: animated relayout on size change", "relayoutCardAnimated" in _card_src)
 check("picker: no scroll line", "showsVerticalScrollIndicator = NO" in _picker_src)
 check("picker: no provider heading", "uppercaseString" not in _picker_src
       and "heightForHeaderInSection" in _picker_src)
