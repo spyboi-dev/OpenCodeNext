@@ -544,9 +544,17 @@ check("chat: no bolt icon", "bolt.fill" not in _chat_src)
 check("chat: no waveform icon", "waveform" not in _chat_src)
 check("chat: send shows arrow.up", "arrow.up" in _chat_src)
 check("chat: no mic button", "micButton" not in _chat_src and '"mic"' not in _chat_src)
-check("chat: glass attach button", "attachGlassEffectView = [self addGlassBackgroundToButton:self.attachButton" in _chat_src)
-check("chat: glass model chip", "modelChipGlassEffectView = [self addGlassBackgroundToButton:self.modelChipButton" in _chat_src)
-check("chat: glass send button", "sendGlassEffectView = [self addGlassBackgroundToButton:self.sendButton" in _chat_src)
+check("chat: glass attach button", "attachContainer = [self wrapButtonInGlassContainer:self.attachButton" in _chat_src)
+check("chat: glass model chip", "modelChipContainer = [self wrapButtonInGlassContainer:self.modelChipButton" in _chat_src)
+check("chat: glass send button", "sendContainer = [self wrapButtonInGlassContainer:self.sendButton" in _chat_src)
+check("chat: glass behind button, not in it", "addGlassBackgroundToButton" not in _chat_src
+      and "sendSubviewToBack:glass" not in _chat_src
+      and "[container addSubview:glass]" in _chat_src
+      and "[container addSubview:button]" in _chat_src)
+check("chat: short model chip label", "shortModelLabel" in _chat_src and "currentModelName" in _chat_src)
+check("chat: glass pills", "wrapButtonInGlassContainer:self.needsYouPill" in _chat_src
+      and "needsYouPillContainer.hidden" in _chat_src)
+check("picker: passes display name", "selectionChanged(modelID, providerID," in _picker_src)
 check("chat: no solid button fill", "attachButton.backgroundColor = [OCTheme buttonPrimary]" not in _chat_src
       and "sendButton.backgroundColor = [OCTheme buttonPrimary]" not in _chat_src)
 check("chat: chip pill insets", "contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12)" in _chat_src)

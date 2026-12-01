@@ -229,6 +229,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
     NSDictionary *model = models[indexPath.row];
     NSString *modelID = model[@"id"] ?: model[@"modelID"];
     NSString *providerID = model[@"providerID"];
+    NSString *name = model[@"name"];
     if (![modelID isKindOfClass:[NSString class]] || ![providerID isKindOfClass:[NSString class]]) return;
     [[self client] setModel:modelID providerID:providerID forSession:self.sessionID completion:^(NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -236,7 +237,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
         strongSelf.currentModelID = modelID;
         strongSelf.currentProviderID = providerID;
         [strongSelf.tableView reloadData];
-        if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID);
+        if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID, [name isKindOfClass:[NSString class]] && name.length ? name : nil);
     }];
     // Tapping a row selects the model and dismisses the card at
     // once; the switch above still lands through selectionChanged.

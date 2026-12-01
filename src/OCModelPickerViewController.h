@@ -27,8 +27,9 @@ NS_ASSUME_NONNULL_BEGIN
                   currentModelID:(nullable NSString *)modelID
                 currentProviderID:(nullable NSString *)providerID;
 
-/// Called on the main thread after a model switch lands.
-@property (nonatomic, copy, nullable) void (^selectionChanged)(NSString * _Nullable modelID, NSString * _Nullable providerID);
+/// Called on the main thread after a model switch lands, with
+/// the model's display name so the chat chip can show it short.
+@property (nonatomic, copy, nullable) void (^selectionChanged)(NSString * _Nullable modelID, NSString * _Nullable providerID, NSString * _Nullable modelName);
 
 /// Called when a row is tapped so the host can dismiss the card.
 @property (nonatomic, copy, nullable) void (^dismissHandler)(void);

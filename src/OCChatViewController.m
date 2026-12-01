@@ -30,6 +30,21 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
 }
 @end
 
+// The glass container behind a composer button: the same
+// expanded touch target as OCHitButton, so wrapping a button
+// in it does not shrink the 44 pt target.
+@interface OCHitView : UIView
+@end
+
+@implementation OCHitView
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)event;
+    return CGRectContainsPoint(CGRectInset(self.bounds, -6, -6), point);
+}
+@end
+
+static const void *OCGlassContainerKey = &OCGlassContainerKey;
+
 @interface OCChatViewController () <UITableViewDataSource, UITableViewDelegate, OCServerEventDelegate, UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) NSDictionary *session;
 @property (nonatomic, strong) UITableView *tableView;
@@ -42,9 +57,9 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
 @property (nonatomic, strong) UIButton *attachButton;
 @property (nonatomic, strong) UIButton *modelChipButton;
 @property (nonatomic, strong) UIButton *sendButton;
-@property (nonatomic, strong) UIVisualEffectView *attachGlassEffectView;
-@property (nonatomic, strong) UIVisualEffectView *modelChipGlassEffectView;
-@property (nonatomic, strong) UIVisualEffectView *sendGlassEffectView;
+@property (nonatomic, strong) UIView *attachContainer;
+@property (nonatomic, strong) UIView *modelChipContainer;
+@property (nonatomic, strong) UIView *sendContainer;
 @property (nonatomic, strong) UIView *attachmentsContainer;
 @property (nonatomic, strong) UIStackView *attachmentsStack;
 @property (nonatomic, strong) NSLayoutConstraint *attachmentsHeightConstraint;
@@ -64,6 +79,7 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
 @property (nonatomic, strong) NSMutableSet *expandedKeys; // keys of expanded tool/reasoning/shell rows
 @property (nonatomic, strong) NSMutableSet *expandedUserKeys; // keys of unfolded user bubbles
 @property (nonatomic, copy, nullable) NSString *currentModelID;
+@property (nonatomic, copy, nullable) NSString *currentModelName;
 @property (nonatomic, copy, nullable) NSString *currentProviderID;
 @property (nonatomic, assign) BOOL loadError;
 @property (nonatomic, strong) UIView *pillsContainer;
@@ -72,6 +88,9 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
 @property (nonatomic, strong) UIButton *needsYouPill;
 @property (nonatomic, strong) UIButton *todosPill;
 @property (nonatomic, strong) UIButton *changesPill;
+@property (nonatomic, strong) UIView *needsYouPillContainer;
+@property (nonatomic, strong) UIView *todosPillContainer;
+@property (nonatomic, strong) UIView *changesPillContainer;
 @property (nonatomic, assign) NSInteger todosTotal;
 @property (nonatomic, assign) NSInteger todosDone;
 @property (nonatomic, assign) NSInteger diffFileCount;
@@ -96,6 +115,7 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
         id model = session[@"model"];
         if ([model isKindOfClass:[NSDictionary class]]) {
             if ([model[@"id"] isKindOfClass:[NSString class]]) _currentModelID = model[@"id"];
+            if ([model[@"name"] isKindOfClass:[NSString class]]) _currentModelName = model[@"name"];
             if ([model[@"providerID"] isKindOfClass:[NSString class]]) _currentProviderID = model[@"providerID"];
         } else if ([model isKindOfClass:[NSString class]]) {
             _currentModelID = model;
@@ -210,8 +230,10 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
 
 // Press feedback the moment a finger lands: a quick ease-out
 // scale down, released back on lift. Transform-only, so it
-// stays on the GPU and never fights layout. Reduce Motion
-// keeps the system highlight alone.
+// stays on the GPU and never fights layout. The glass
+// container scales with the button, so the glass and its icon
+// move as one control. Reduce Motion keeps the system
+// highlight alone.
 - (void)addPressFeedbackToButton:(UIButton *)button scale:(CGFloat)scale {
     objc_setAssociatedObject(button, @selector(addPressFeedbackToButton:scale:), @(scale), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [button addTarget:self action:@selector(pressFeedbackDown:) forControlEvents:UIControlEventTouchDown];
@@ -222,37 +244,55 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     if (UIAccessibilityIsReduceMotionEnabled()) return;
     NSNumber *scale = objc_getAssociatedObject(button, @selector(addPressFeedbackToButton:scale:));
     CGFloat s = scale ? scale.doubleValue : 0.97;
+    UIView *target = objc_getAssociatedObject(button, OCGlassContainerKey) ?: button;
     [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        button.transform = CGAffineTransformMakeScale(s, s);
+        target.transform = CGAffineTransformMakeScale(s, s);
     } completion:nil];
 }
 
 - (void)pressFeedbackUp:(UIButton *)button {
+    UIView *target = objc_getAssociatedObject(button, OCGlassContainerKey) ?: button;
     [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        button.transform = CGAffineTransformIdentity;
+        target.transform = CGAffineTransformIdentity;
     } completion:nil];
 }
 
 // One Liquid Glass surface behind a composer button's icon or
-// label. The button itself stays clear; the glass view fills it
-// and takes no touches, so the button keeps its normal target,
-// highlight, and accessibility behaviour. Older iOS has no glass
-// effect, so the surface falls back to a translucent theme fill.
-- (UIVisualEffectView *)addGlassBackgroundToButton:(UIButton *)button cornerRadius:(CGFloat)cornerRadius {
+// label. The glass is a sibling behind the button inside a
+// shared container, never a subview of the button itself: a
+// button re-inserts its own image and label during layout,
+// which leaves a glass subview rendering over the icon and
+// washing it out. With the glass behind and the clear button
+// above it, the icon and label stay crisp on the glass, like
+// Grok's buttons. The glass takes no touches, so the button
+// keeps its normal target, highlight, and accessibility
+// behaviour. Older iOS has no glass effect, so the surface
+// falls back to a translucent theme fill.
+- (UIView *)wrapButtonInGlassContainer:(UIButton *)button cornerRadius:(CGFloat)cornerRadius {
+    OCHitView *container = [[OCHitView alloc] init];
+    container.layer.cornerRadius = cornerRadius;
+    container.clipsToBounds = YES;
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+
     UIVisualEffectView *glass = [OCTheme liquidGlassEffectView];
     if (!glass.effect) glass.backgroundColor = [OCTheme composerControlBackground];
     glass.layer.cornerRadius = cornerRadius;
     glass.clipsToBounds = YES;
     glass.userInteractionEnabled = NO;
-    [button addSubview:glass];
-    [button sendSubviewToBack:glass];
+    [container addSubview:glass];
+    [container addSubview:button];
     [NSLayoutConstraint activateConstraints:@[
-        [glass.topAnchor constraintEqualToAnchor:button.topAnchor],
-        [glass.leadingAnchor constraintEqualToAnchor:button.leadingAnchor],
-        [glass.trailingAnchor constraintEqualToAnchor:button.trailingAnchor],
-        [glass.bottomAnchor constraintEqualToAnchor:button.bottomAnchor],
+        [glass.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [glass.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+        [button.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [button.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [button.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [button.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
     ]];
-    return glass;
+    objc_setAssociatedObject(button, OCGlassContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return container;
 }
 
 // The composer, like the reference's: a rounded glass pill
@@ -318,8 +358,8 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     self.attachButton.accessibilityLabel = @"Attach";
     [self.attachButton addTarget:self action:@selector(attachButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     self.attachButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:self.attachButton];
-    self.attachGlassEffectView = [self addGlassBackgroundToButton:self.attachButton cornerRadius:16];
+    self.attachContainer = [self wrapButtonInGlassContainer:self.attachButton cornerRadius:16];
+    [content addSubview:self.attachContainer];
     [self addPressFeedbackToButton:self.attachButton scale:0.92];
 
     // The model chip is a glass pill, like Grok's mode chip:
@@ -339,8 +379,8 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     self.modelChipButton.accessibilityLabel = @"Choose model";
     [self.modelChipButton addTarget:self action:@selector(pickModel) forControlEvents:UIControlEventTouchUpInside];
     self.modelChipButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:self.modelChipButton];
-    self.modelChipGlassEffectView = [self addGlassBackgroundToButton:self.modelChipButton cornerRadius:16];
+    self.modelChipContainer = [self wrapButtonInGlassContainer:self.modelChipButton cornerRadius:16];
+    [content addSubview:self.modelChipContainer];
     [self addPressFeedbackToButton:self.modelChipButton scale:0.96];
 
     // The send control is a glass circle too. Its icon stays the
@@ -353,8 +393,8 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     self.sendButton.accessibilityLabel = @"Send";
     self.sendButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
-    [content addSubview:self.sendButton];
-    self.sendGlassEffectView = [self addGlassBackgroundToButton:self.sendButton cornerRadius:16];
+    self.sendContainer = [self wrapButtonInGlassContainer:self.sendButton cornerRadius:16];
+    [content addSubview:self.sendContainer];
     [self addPressFeedbackToButton:self.sendButton scale:0.92];
     [self updateSendButton];
 
@@ -371,19 +411,19 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
         self.composerHeightConstraint,
         [self.composerPlaceholder.leadingAnchor constraintEqualToAnchor:self.composer.leadingAnchor constant:11],
         [self.composerPlaceholder.centerYAnchor constraintEqualToAnchor:self.composer.centerYAnchor],
-        [self.attachButton.topAnchor constraintEqualToAnchor:self.composer.bottomAnchor constant:2],
-        [self.attachButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
-        [self.attachButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
-        [self.attachButton.widthAnchor constraintEqualToConstant:32],
-        [self.attachButton.heightAnchor constraintEqualToConstant:32],
-        [self.modelChipButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
-        [self.modelChipButton.leadingAnchor constraintEqualToAnchor:self.attachButton.trailingAnchor constant:8],
-        [self.modelChipButton.trailingAnchor constraintLessThanOrEqualToAnchor:self.sendButton.leadingAnchor constant:-8],
-        [self.modelChipButton.heightAnchor constraintEqualToConstant:32],
-        [self.sendButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
-        [self.sendButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [self.sendButton.widthAnchor constraintEqualToConstant:32],
-        [self.sendButton.heightAnchor constraintEqualToConstant:32],
+        [self.attachContainer.topAnchor constraintEqualToAnchor:self.composer.bottomAnchor constant:2],
+        [self.attachContainer.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
+        [self.attachContainer.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
+        [self.attachContainer.widthAnchor constraintEqualToConstant:32],
+        [self.attachContainer.heightAnchor constraintEqualToConstant:32],
+        [self.modelChipContainer.centerYAnchor constraintEqualToAnchor:self.attachContainer.centerYAnchor],
+        [self.modelChipContainer.leadingAnchor constraintEqualToAnchor:self.attachContainer.trailingAnchor constant:8],
+        [self.modelChipContainer.trailingAnchor constraintLessThanOrEqualToAnchor:self.sendContainer.leadingAnchor constant:-8],
+        [self.modelChipContainer.heightAnchor constraintEqualToConstant:32],
+        [self.sendContainer.centerYAnchor constraintEqualToAnchor:self.attachContainer.centerYAnchor],
+        [self.sendContainer.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+        [self.sendContainer.widthAnchor constraintEqualToConstant:32],
+        [self.sendContainer.heightAnchor constraintEqualToConstant:32],
     ]];
 }
 
@@ -509,9 +549,15 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     self.needsYouPill = [self pillButtonWithTitle:@"" action:@selector(needsYouPillTapped)];
     self.todosPill = [self pillButtonWithTitle:@"" action:@selector(todosPillTapped)];
     self.changesPill = [self pillButtonWithTitle:@"" action:@selector(changesPillTapped)];
-    [self.pillsStack addArrangedSubview:self.needsYouPill];
-    [self.pillsStack addArrangedSubview:self.todosPill];
-    [self.pillsStack addArrangedSubview:self.changesPill];
+    self.needsYouPillContainer = [self wrapButtonInGlassContainer:self.needsYouPill cornerRadius:16];
+    self.todosPillContainer = [self wrapButtonInGlassContainer:self.todosPill cornerRadius:16];
+    self.changesPillContainer = [self wrapButtonInGlassContainer:self.changesPill cornerRadius:16];
+    self.needsYouPillContainer.hidden = YES;
+    self.todosPillContainer.hidden = YES;
+    self.changesPillContainer.hidden = YES;
+    [self.pillsStack addArrangedSubview:self.needsYouPillContainer];
+    [self.pillsStack addArrangedSubview:self.todosPillContainer];
+    [self.pillsStack addArrangedSubview:self.changesPillContainer];
 
     self.pillsHeightConstraint = [self.pillsContainer.heightAnchor constraintEqualToConstant:0];
     [NSLayoutConstraint activateConstraints:@[
@@ -538,8 +584,6 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [self addPressFeedbackToButton:button scale:0.96];
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.hidden = YES;
-    [self addGlassBackgroundToButton:button cornerRadius:16];
     return button;
 }
 
@@ -572,7 +616,7 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     NSInteger needsYouCount = self.pendingPermissions.count + self.pendingForms.count;
     BOOL needsYou = needsYouCount > 0;
     [self.needsYouPill setTitle:[NSString stringWithFormat:@"Needs you · %ld", (long)needsYouCount] forState:UIControlStateNormal];
-    self.needsYouPill.hidden = !needsYou;
+    self.needsYouPillContainer.hidden = !needsYou;
     if (needsYou) {
         // Amber, the reference's needs-you hint: tinted fill,
         // amber text, amber border.
@@ -582,10 +626,10 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     }
     BOOL hasTodos = self.todosTotal > 0;
     [self.todosPill setTitle:[NSString stringWithFormat:@"Todos · %ld of %ld", (long)self.todosDone, (long)self.todosTotal] forState:UIControlStateNormal];
-    self.todosPill.hidden = !hasTodos;
+    self.todosPillContainer.hidden = !hasTodos;
     BOOL hasChanges = self.diffFileCount > 0;
     [self.changesPill setTitle:[NSString stringWithFormat:@"Review changes · %ld file%@", (long)self.diffFileCount, self.diffFileCount == 1 ? @"" : @"s"] forState:UIControlStateNormal];
-    self.changesPill.hidden = !hasChanges;
+    self.changesPillContainer.hidden = !hasChanges;
     self.pillsHeightConstraint.constant = (needsYou || hasTodos || hasChanges) ? 36 : 0;
     self.pillsContainer.hidden = !(needsYou || hasTodos || hasChanges);
     [self updateChatInsets];
@@ -652,8 +696,38 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
 }
 
 - (NSString *)modelChipTitle {
-    NSString *name = self.currentModelID.length ? self.currentModelID : @"Choose a model";
-    return [name stringByAppendingString:@"  ⌄"];
+    return [[self shortModelLabel] stringByAppendingString:@"  ⌄"];
+}
+
+// The chip shows a short model label, not the full id: the
+// display name with the trailing "Free" tier word dropped
+// ("DeepSeek V4.1 Flash Free" -> "DeepSeek V4.1 Flash"), or
+// the id tidied into words when no display name is known yet
+// ("deepseek-v4.1-flash-free" -> "Deepseek V4.1 Flash"). A
+// label that is still long truncates with an ellipsis. The
+// full name stays in the Model picker card.
+- (NSString *)shortModelLabel {
+    NSString *label = nil;
+    if (self.currentModelName.length) {
+        label = [self.currentModelName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (label.length > 5 && [[label lowercaseString] hasSuffix:@" free"]) {
+            label = [label substringToIndex:label.length - 5];
+        }
+    } else if (self.currentModelID.length) {
+        NSMutableArray *words = [NSMutableArray array];
+        NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"-_"];
+        for (NSString *token in [self.currentModelID componentsSeparatedByCharactersInSet:separators]) {
+            if (!token.length) continue;
+            [words addObject:[token capitalizedString]];
+        }
+        if (words.count > 1 && [[words.lastObject lowercaseString] isEqualToString:@"free"]) {
+            [words removeLastObject];
+        }
+        label = [words componentsJoinedByString:@" "];
+    }
+    if (!label.length) return @"Choose a model";
+    if (label.length > 24) label = [[label substringToIndex:23] stringByAppendingString:@"…"];
+    return label;
 }
 
 // The send button: a glass circle with the regular send icon
@@ -670,7 +744,7 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
     self.sendButton.accessibilityLabel = self.waitingForReply ? @"Stop" : @"Send";
     BOOL active = self.waitingForReply || hasText;
     self.sendButton.enabled = active;
-    self.sendButton.alpha = active ? 1.0 : 0.4;
+    self.sendContainer.alpha = active ? 1.0 : 0.4;
 }
 
 - (void)keyboardWillChange:(NSNotification *)note {
@@ -1470,11 +1544,12 @@ static const void *OCFormControlInfoKey = &OCFormControlInfoKey;
                                                                                    currentModelID:self.currentModelID
                                                                                  currentProviderID:self.currentProviderID];
     __weak typeof(self) weakSelf = self;
-    picker.selectionChanged = ^(NSString *modelID, NSString *providerID) {
+    picker.selectionChanged = ^(NSString *modelID, NSString *providerID, NSString *modelName) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf.currentModelID = modelID;
         strongSelf.currentProviderID = providerID;
+        strongSelf.currentModelName = modelName;
         [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
     };
     picker.dismissHandler = ^{
