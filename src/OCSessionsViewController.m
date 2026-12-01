@@ -1,17 +1,18 @@
 // OCSessionsViewController - list of OpenCode sessions from the in-app engine.
-// t3code's home list, natively: rows with title, relative time and
-// model, a Working mark on sessions the agent is busy in, grouped
-// Today / Earlier, + starts a new thread. Tapping a thread opens
-// the native t3code-style chat (OCChatViewController), which talks
-// directly to our OpenCode server on 4096.
+// OpenCode Mobile's home list, natively: rows with title, relative
+// time and model, a Working mark on sessions the agent is busy in,
+// grouped Today / Earlier, a search field over titles, + starts a
+// new thread. Tapping a thread opens the chat (OCChatViewController),
+// which talks directly to our OpenCode server on 4096.
 #import "OCSessionsViewController.h"
 #import "OCChatViewController.h"
+#import "OCTheme.h"
 #import "OCEngineViewController.h"
 #import "OCServerClient.h"
 #import "OCSettings.h"
 #import "OCEngine.h"
 
-@interface OCSessionsViewController () <UITableViewDataSource, UITableViewDelegate>
+@interface OCSessionsViewController () <UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating>
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) NSArray *sessions;
 @property (nonatomic, strong) NSArray *sectionTitles; // @"Today", @"Earlier" (only the non-empty ones)
@@ -20,6 +21,7 @@
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 @property (nonatomic, strong, nullable) id engineStateToken;
+@property (nonatomic, copy, nullable) NSString *searchText;
 @property (nonatomic, assign) BOOL listLoadFailed;
 @property (nonatomic, assign) BOOL creatingSession;
 @end
@@ -70,7 +72,7 @@ static NSString *OCGreetingForNow(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Threads";
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.view.backgroundColor = [OCTheme backgroundBase];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(newChat)];
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Engine" style:UIBarButtonItemStylePlain target:self action:@selector(showEngine)];
 
@@ -79,19 +81,20 @@ static NSString *OCGreetingForNow(void) {
     UIFont *base = [UIFont systemFontOfSize:28 weight:UIFontWeightBold];
     UIFontDescriptor *rounded = [[base fontDescriptor] fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded];
     self.greetingLabel.font = [UIFont fontWithDescriptor:rounded size:28] ?: base;
-    self.greetingLabel.textColor = [UIColor labelColor];
+    self.greetingLabel.textColor = [OCTheme textStrong];
     self.greetingLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.greetingLabel];
 
     self.statusLabel = [[UILabel alloc] init];
     self.statusLabel.font = [UIFont systemFontOfSize:13];
-    self.statusLabel.textColor = [UIColor secondaryLabelColor];
+    self.statusLabel.textColor = [OCTheme textBase];
     self.statusLabel.textAlignment = NSTextAlignmentLeft;
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.statusLabel];
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.tableView.backgroundColor = [OCTheme backgroundBase];
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -99,6 +102,12 @@ static NSString *OCGreetingForNow(void) {
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(reloadSessions) forControlEvents:UIControlEventValueChanged];
     [self.tableView addSubview:self.refreshControl];
+
+    UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    search.searchResultsUpdater = self;
+    search.obscuresBackgroundDuringPresentation = NO;
+    search.searchBar.placeholder = @"Search chats";
+    self.navigationItem.searchController = search;
 
     [NSLayoutConstraint activateConstraints:@[
         [self.greetingLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:12],
@@ -198,7 +207,14 @@ static NSString *OCGreetingForNow(void) {
     NSMutableArray *earlier = [NSMutableArray array];
     NSCalendar *cal = [NSCalendar currentCalendar];
     BOOL anyTime = NO;
-    for (NSDictionary *s in self.sessions) {
+    NSArray *visible = self.sessions;
+    if (self.searchText.length) {
+        // Search filters by title, the way the reference's session
+        // search does; a filtered list is one flat section.
+        NSPredicate *match = [NSPredicate predicateWithFormat:@"title CONTAINS[cd] %@", self.searchText];
+        visible = [self.sessions filteredArrayUsingPredicate:match];
+    }
+    for (NSDictionary *s in visible) {
         NSDictionary *time = s[@"time"];
         NSNumber *created = [time isKindOfClass:[NSDictionary class]] ? time[@"created"] : nil;
         if ([created isKindOfClass:[NSNumber class]] && created.doubleValue > 0) {
@@ -209,6 +225,11 @@ static NSString *OCGreetingForNow(void) {
         } else {
             [earlier addObject:s];
         }
+    }
+    if (self.searchText.length) {
+        self.sectionTitles = @[];
+        self.sectionedSessions = @[visible];
+        return;
     }
     if (!anyTime) {
         self.sectionTitles = @[];
@@ -221,6 +242,12 @@ static NSString *OCGreetingForNow(void) {
     if (earlier.count) { [titles addObject:@"Earlier"]; [sections addObject:earlier]; }
     self.sectionTitles = titles;
     self.sectionedSessions = sections;
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    self.searchText = searchController.searchBar.text;
+    [self groupSessionsIntoSections];
+    [self.tableView reloadData];
 }
 
 - (void)newChat {
@@ -244,9 +271,9 @@ static NSString *OCGreetingForNow(void) {
 }
 
 - (void)openSession:(NSDictionary *)session {
-    // Tapping a thread opens the native t3code-style chat on that
-    // OpenCode session. No pairing, no connect screen, no QR, no
-    // sign-in: the chat talks directly to the server on 4096.
+    // Tapping a thread opens the chat on that OpenCode session.
+    // No pairing, no connect screen, no QR, no sign-in: the chat
+    // talks directly to the server on 4096.
     // The Terminal stays reachable from the Engine tab (Show
     // terminal).
     [self openChatWithSession:session];
@@ -288,6 +315,8 @@ static NSString *OCGreetingForNow(void) {
     NSString *title = s[@"title"];
     if (![title isKindOfClass:[NSString class]] || !title.length) title = @"New session";
     cell.textLabel.text = title;
+    cell.textLabel.textColor = [OCTheme textStrong];
+    cell.backgroundColor = [OCTheme backgroundBase];
     NSDictionary *model = s[@"model"];
     NSString *modelID = [model isKindOfClass:[NSDictionary class]] ? model[@"id"] : nil;
     NSNumber *cost = s[@"cost"];
@@ -305,6 +334,7 @@ static NSString *OCGreetingForNow(void) {
         [detail appendString:@"Working"];
     }
     cell.detailTextLabel.text = detail;
+    cell.detailTextLabel.textColor = [OCTheme textBase];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }

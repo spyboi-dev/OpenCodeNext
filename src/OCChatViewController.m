@@ -3,84 +3,12 @@
 #import "OCServerClient.h"
 #import "OCSettings.h"
 #import "OCUtil.h"
-
-// t3code's own theme tokens (apps/mobile generated-uniwind theme):
-// light first, dark second. systemBackground would be close, but
-// t3code's screen is #fcfcfc light and #0a0a0a dark, and its card /
-// grouped / composer / border colours are distinct from the system
-// greys, so they are spelled out here.
-static UIColor *T3Screen(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x0a/255.0 green:0x0a/255.0 blue:0x0a/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0xfc/255.0 green:0xfc/255.0 blue:0xfc/255.0 alpha:1.0];
-    }];
-}
-static UIColor *T3Card(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x11/255.0 green:0x11/255.0 blue:0x11/255.0 alpha:1.0]
-            : [UIColor whiteColor];
-    }];
-}
-static UIColor *T3Grouped(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x1a/255.0 green:0x1b/255.0 blue:0x1b/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0xf4/255.0 green:0xf4/255.0 blue:0xf5/255.0 alpha:1.0];
-    }];
-}
-static UIColor *T3ComposerSurface(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x1a/255.0 green:0x1b/255.0 blue:0x1b/255.0 alpha:0.9]
-            : [UIColor colorWithRed:0xf4/255.0 green:0xf4/255.0 blue:0xf5/255.0 alpha:0.94];
-    }];
-}
-static UIColor *T3Border(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x19/255.0 green:0x19/255.0 blue:0x19/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0xe4/255.0 green:0xe4/255.0 blue:0xe7/255.0 alpha:1.0];
-    }];
-}
-static UIColor *T3Foreground(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0xf5/255.0 green:0xf5/255.0 blue:0xf5/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0x27/255.0 green:0x27/255.0 blue:0x2a/255.0 alpha:1.0];
-    }];
-}
-static UIColor *T3Secondary(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x83/255.0 green:0x83/255.0 blue:0x83/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0x6f/255.0 green:0x6f/255.0 blue:0x79/255.0 alpha:1.0];
-    }];
-}
-static UIColor *T3Primary(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x34/255.0 green:0x6b/255.0 blue:0xf1/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0x1b/255.0 green:0x4e/255.0 blue:0xd8/255.0 alpha:1.0];
-    }];
-}
-// t3code's prominent action: a near-black button in light mode, a
-// near-white one in dark mode, with the opposite text on it.
-static UIColor *T3Prominent(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0xf5/255.0 green:0xf5/255.0 blue:0xf5/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0x27/255.0 green:0x27/255.0 blue:0x2a/255.0 alpha:1.0];
-    }];
-}
-static UIColor *T3OnProminent(void) {
-    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
-        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithRed:0x0a/255.0 green:0x0a/255.0 blue:0x0a/255.0 alpha:1.0]
-            : [UIColor colorWithRed:0xfc/255.0 green:0xfc/255.0 blue:0xfc/255.0 alpha:1.0];
-    }];
-}
+#import "OCTheme.h"
+#import "OCModelPickerViewController.h"
+#import "OCTodosViewController.h"
+#import "OCChangesViewController.h"
+#import "OCFilesViewController.h"
+#import "OCTerminalViewController.h"
 
 @interface OCChatViewController () <UITableViewDataSource, UITableViewDelegate, OCServerEventDelegate, UITextViewDelegate>
 @property (nonatomic, strong) NSDictionary *session;
@@ -105,7 +33,18 @@ static UIColor *T3OnProminent(void) {
 @property (nonatomic, strong) NSMutableSet *expandedUserKeys; // keys of unfolded user bubbles
 @property (nonatomic, copy, nullable) NSString *currentModelID;
 @property (nonatomic, copy, nullable) NSString *currentProviderID;
+@property (nonatomic, copy, nullable) NSString *currentAgent;
 @property (nonatomic, assign) BOOL loadError;
+@property (nonatomic, strong) UIView *pillsContainer;
+@property (nonatomic, strong) UIStackView *pillsStack;
+@property (nonatomic, strong) NSLayoutConstraint *pillsHeightConstraint;
+@property (nonatomic, strong) UIButton *needsYouPill;
+@property (nonatomic, strong) UIButton *todosPill;
+@property (nonatomic, strong) UIButton *changesPill;
+@property (nonatomic, assign) NSInteger todosTotal;
+@property (nonatomic, assign) NSInteger todosDone;
+@property (nonatomic, assign) NSInteger diffFileCount;
+@property (nonatomic, assign) BOOL hasReverted;
 @end
 
 @implementation OCChatViewController
@@ -127,6 +66,7 @@ static UIColor *T3OnProminent(void) {
         } else if ([model isKindOfClass:[NSString class]]) {
             _currentModelID = model;
         }
+        if ([session[@"agent"] isKindOfClass:[NSString class]]) _currentAgent = session[@"agent"];
     }
     return self;
 }
@@ -149,10 +89,10 @@ static UIColor *T3OnProminent(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = T3Screen();
+    self.view.backgroundColor = [OCTheme backgroundBase];
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    self.tableView.backgroundColor = T3Screen();
+    self.tableView.backgroundColor = [OCTheme backgroundBase];
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 80;
@@ -168,8 +108,8 @@ static UIColor *T3OnProminent(void) {
     // itself after a few seconds; errorBannerToken keeps a stale
     // hide from dismissing a newer message.
     self.errorBanner = [[UIView alloc] init];
-    self.errorBanner.backgroundColor = T3Card();
-    self.errorBanner.layer.borderColor = T3Border().CGColor;
+    self.errorBanner.backgroundColor = [OCTheme surfaceRaised];
+    self.errorBanner.layer.borderColor = [OCTheme borderWeak].CGColor;
     self.errorBanner.layer.borderWidth = 1;
     self.errorBanner.layer.cornerRadius = 12;
     self.errorBanner.hidden = YES;
@@ -177,7 +117,7 @@ static UIColor *T3OnProminent(void) {
     [self.view addSubview:self.errorBanner];
     self.errorBannerLabel = [[UILabel alloc] init];
     self.errorBannerLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    self.errorBannerLabel.textColor = T3Foreground();
+    self.errorBannerLabel.textColor = [OCTheme textStrong];
     self.errorBannerLabel.numberOfLines = 0;
     self.errorBannerLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.errorBanner addSubview:self.errorBannerLabel];
@@ -189,12 +129,17 @@ static UIColor *T3OnProminent(void) {
     ]];
 
     [self buildComposer];
+    [self buildPills];
+    [self buildSessionMenu];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.tableView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.composerPill.topAnchor constant:-8],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.pillsContainer.topAnchor constant:-8],
+        [self.pillsContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.pillsContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.pillsContainer.bottomAnchor constraintEqualToAnchor:self.composerPill.topAnchor constant:-8],
         [self.errorBanner.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
         [self.errorBanner.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
         [self.errorBanner.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
@@ -204,6 +149,19 @@ static UIColor *T3OnProminent(void) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillChange:) name:UIKeyboardWillHideNotification object:nil];
 
     [self reloadMessages];
+    [self refreshPills];
+    // The session dict from the list may not carry the agent; the
+    // session itself does. Refresh the chip once it answers.
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] fetchSession:self.sessionID completion:^(NSDictionary *session, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || error || !session) return;
+        NSString *agent = session[@"agent"];
+        if ([agent isKindOfClass:[NSString class]] && agent.length) {
+            strongSelf.currentAgent = agent;
+            [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
+        }
+    }];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -218,22 +176,22 @@ static UIColor *T3OnProminent(void) {
     [self stopPolling];
 }
 
-// t3code's composer: a floating glass pill (radius 27, bordered)
-// with the editor on top and a toolbar row under it — model chip
-// on the left, circular send/stop button on the right.
+// OpenCode Mobile's composer: a floating pill (radius 18,
+// bordered) with the editor on top and a toolbar row under it —
+// model chip on the left, circular send/stop button on the right.
 - (void)buildComposer {
     self.composerPill = [[UIView alloc] init];
-    self.composerPill.backgroundColor = T3ComposerSurface();
-    self.composerPill.layer.borderColor = T3Border().CGColor;
+    self.composerPill.backgroundColor = [OCTheme surfaceRaised];
+    self.composerPill.layer.borderColor = [OCTheme borderWeak].CGColor;
     self.composerPill.layer.borderWidth = 1;
-    self.composerPill.layer.cornerRadius = 27;
+    self.composerPill.layer.cornerRadius = OCThemeRadiusLarge;
     self.composerPill.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.composerPill];
 
     self.composer = [[UITextView alloc] init];
     self.composer.backgroundColor = [UIColor clearColor];
     self.composer.font = [UIFont systemFontOfSize:16];
-    self.composer.textColor = T3Foreground();
+    self.composer.textColor = [OCTheme textStrong];
     self.composer.delegate = self;
     self.composer.scrollEnabled = NO;
     self.composer.textContainerInset = UIEdgeInsetsMake(10, 6, 2, 6);
@@ -243,21 +201,21 @@ static UIColor *T3OnProminent(void) {
     self.composerPlaceholder = [[UILabel alloc] init];
     self.composerPlaceholder.text = @"Ask anything";
     self.composerPlaceholder.font = [UIFont systemFontOfSize:16];
-    self.composerPlaceholder.textColor = T3Secondary();
+    self.composerPlaceholder.textColor = [OCTheme textBase];
     self.composerPlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
     [self.composerPill addSubview:self.composerPlaceholder];
 
     self.modelChipButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.modelChipButton setTitle:[self modelChipTitle] forState:UIControlStateNormal];
     self.modelChipButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    [self.modelChipButton setTitleColor:T3Secondary() forState:UIControlStateNormal];
+    [self.modelChipButton setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
     self.modelChipButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
     [self.modelChipButton addTarget:self action:@selector(pickModel) forControlEvents:UIControlEventTouchUpInside];
     self.modelChipButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.composerPill addSubview:self.modelChipButton];
 
     self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.sendButton.backgroundColor = T3Prominent();
+    self.sendButton.backgroundColor = [OCTheme buttonPrimary];
     self.sendButton.layer.cornerRadius = 16;
     self.sendButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -289,8 +247,179 @@ static UIColor *T3OnProminent(void) {
     ]];
 }
 
+// The session menu: Review changes, Todos, Files, Terminal,
+// Fork session, Revert — OpenCode Mobile's session actions, in
+// the top bar instead of scattered buttons.
+- (void)buildSessionMenu {
+    __weak typeof(self) weakSelf = self;
+    UIMenu *menu = [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:@"Review changes" image:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf showChanges]; }],
+        [UIAction actionWithTitle:@"Todos" image:[UIImage systemImageNamed:@"checklist"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf showTodos]; }],
+        [UIAction actionWithTitle:@"Files" image:[UIImage systemImageNamed:@"folder"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf showFiles]; }],
+        [UIAction actionWithTitle:@"Terminal" image:[UIImage systemImageNamed:@"terminal"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf showTerminal]; }],
+        [UIAction actionWithTitle:@"Fork session" image:[UIImage systemImageNamed:@"arrow.branch"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf forkSession]; }],
+        [UIAction actionWithTitle:@"Revert" image:[UIImage systemImageNamed:@"arrow.uturn.backward"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf revertSession]; }],
+    ]];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:menu];
+}
+
+// The pills above the composer: "Needs you" while a permission
+// waits, "Todos" with the done count, "Review changes" with the
+// changed-file count. Only the pills with something to show are
+// visible; the row collapses to zero height when there are none.
+- (void)buildPills {
+    self.pillsContainer = [[UIView alloc] init];
+    self.pillsContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.pillsContainer];
+
+    self.pillsStack = [[UIStackView alloc] init];
+    self.pillsStack.axis = UILayoutConstraintAxisHorizontal;
+    self.pillsStack.spacing = 8;
+    self.pillsStack.alignment = UIStackViewAlignmentCenter;
+    self.pillsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.pillsContainer addSubview:self.pillsStack];
+
+    self.needsYouPill = [self pillButtonWithTitle:@"" action:@selector(needsYouPillTapped)];
+    self.todosPill = [self pillButtonWithTitle:@"" action:@selector(todosPillTapped)];
+    self.changesPill = [self pillButtonWithTitle:@"" action:@selector(changesPillTapped)];
+    [self.pillsStack addArrangedSubview:self.needsYouPill];
+    [self.pillsStack addArrangedSubview:self.todosPill];
+    [self.pillsStack addArrangedSubview:self.changesPill];
+
+    self.pillsHeightConstraint = [self.pillsContainer.heightAnchor constraintEqualToConstant:0];
+    [NSLayoutConstraint activateConstraints:@[
+        self.pillsHeightConstraint,
+        [self.pillsStack.leadingAnchor constraintEqualToAnchor:self.pillsContainer.leadingAnchor constant:16],
+        [self.pillsStack.trailingAnchor constraintLessThanOrEqualToAnchor:self.pillsContainer.trailingAnchor constant:-16],
+        [self.pillsStack.centerYAnchor constraintEqualToAnchor:self.pillsContainer.centerYAnchor],
+        [self.pillsStack.heightAnchor constraintEqualToConstant:32],
+    ]];
+}
+
+- (UIButton *)pillButtonWithTitle:(NSString *)title action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    button.backgroundColor = [OCTheme surfaceRaised];
+    button.layer.borderColor = [OCTheme borderWeak].CGColor;
+    button.layer.borderWidth = 1;
+    button.layer.cornerRadius = 16;
+    button.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+    [button setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.hidden = YES;
+    return button;
+}
+
+- (void)needsYouPillTapped { [self scrollToFirstPermission]; }
+- (void)todosPillTapped { [self showTodos]; }
+- (void)changesPillTapped { [self showChanges]; }
+
+// Todos and diff counts drive the pills. Refreshed when the
+// thread loads and after a turn finishes, not on every poll.
+- (void)refreshPills {
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] fetchTodosForSession:self.sessionID completion:^(NSArray *todos, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || error) return;
+        strongSelf.todosTotal = (todos ?: @[]).count;
+        NSInteger done = 0;
+        for (NSDictionary *todo in todos ?: @[]) {
+            if ([todo[@"status"] isEqualToString:@"completed"]) done++;
+        }
+        strongSelf.todosDone = done;
+        [[strongSelf serverClient] fetchDiffForSession:strongSelf.sessionID completion:^(NSArray *diff, NSError *error2) {
+            if (!strongSelf || error2) return;
+            strongSelf.diffFileCount = (diff ?: @[]).count;
+            [strongSelf updatePills];
+        }];
+    }];
+}
+
+- (void)updatePills {
+    BOOL needsYou = self.pendingPermissions.count > 0;
+    [self.needsYouPill setTitle:[NSString stringWithFormat:@"Needs you · %ld", (long)self.pendingPermissions.count] forState:UIControlStateNormal];
+    self.needsYouPill.hidden = !needsYou;
+    if (needsYou) {
+        // Amber, the reference's needs-you hint: tinted fill,
+        // amber text, amber border.
+        self.needsYouPill.backgroundColor = [[OCTheme warning] colorWithAlphaComponent:0.12];
+        self.needsYouPill.layer.borderColor = [[OCTheme warning] colorWithAlphaComponent:0.4].CGColor;
+        [self.needsYouPill setTitleColor:[OCTheme warning] forState:UIControlStateNormal];
+    }
+    BOOL hasTodos = self.todosTotal > 0;
+    [self.todosPill setTitle:[NSString stringWithFormat:@"Todos · %ld of %ld", (long)self.todosDone, (long)self.todosTotal] forState:UIControlStateNormal];
+    self.todosPill.hidden = !hasTodos;
+    BOOL hasChanges = self.diffFileCount > 0;
+    [self.changesPill setTitle:[NSString stringWithFormat:@"Review changes · %ld file%@", (long)self.diffFileCount, self.diffFileCount == 1 ? @"" : @"s"] forState:UIControlStateNormal];
+    self.changesPill.hidden = !hasChanges;
+    self.pillsHeightConstraint.constant = (needsYou || hasTodos || hasChanges) ? 36 : 0;
+    self.pillsContainer.hidden = !(needsYou || hasTodos || hasChanges);
+}
+
+- (void)scrollToFirstPermission {
+    for (NSInteger i = 0; i < (NSInteger)self.displayItems.count; i++) {
+        if ([self.displayItems[i][@"kind"] isEqualToString:@"permission"]) {
+            [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:i inSection:0] atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
+            return;
+        }
+    }
+}
+
+- (void)showTodos {
+    OCTodosViewController *vc = [[OCTodosViewController alloc] initWithSessionID:self.sessionID];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)showChanges {
+    OCChangesViewController *vc = [[OCChangesViewController alloc] initWithSessionID:self.sessionID];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)showFiles {
+    OCFilesViewController *vc = [[OCFilesViewController alloc] init];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)showTerminal {
+    OCTerminalViewController *vc = [[OCTerminalViewController alloc] initWithSessionID:self.sessionID];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)forkSession {
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] forkSession:self.sessionID completion:^(NSDictionary *session, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error || !session[@"id"]) { [strongSelf showError:error ?: [NSError errorWithDomain:@"OC" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Could not fork this session"}]]; return; }
+        OCChatViewController *chat = [[OCChatViewController alloc] initWithSession:session];
+        [strongSelf.navigationController pushViewController:chat animated:YES];
+    }];
+}
+
+- (void)revertSession {
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Revert changes?" message:@"This undoes everything this session changed. The files go back to how they were before it started." preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Revert" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [[strongSelf serverClient] revertSession:strongSelf.sessionID completion:^(NSError *error) {
+            if (error) { [strongSelf showError:error]; return; }
+            strongSelf.hasReverted = YES;
+            [strongSelf reloadMessages];
+            [strongSelf refreshPills];
+        }];
+    }]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
 - (NSString *)modelChipTitle {
     NSString *name = self.currentModelID.length ? self.currentModelID : @"Choose a model";
+    if (self.currentAgent.length) name = [name stringByAppendingFormat:@" · %@", self.currentAgent];
     return [name stringByAppendingString:@"  ⌄"];
 }
 
@@ -304,7 +433,7 @@ static UIColor *T3OnProminent(void) {
         icon = [UIImage systemImageNamed:@"arrow.up"];
     }
     [self.sendButton setImage:icon forState:UIControlStateNormal];
-    self.sendButton.tintColor = T3OnProminent();
+    self.sendButton.tintColor = [OCTheme onButtonPrimary];
 }
 
 - (void)keyboardWillChange:(NSNotification *)note {
@@ -541,6 +670,7 @@ static UIColor *T3OnProminent(void) {
     self.displayItems = items;
     [self.tableView reloadData];
     [self updateEmptyState];
+    [self updatePills];
     if (wasNearBottom) [self scrollToBottom];
 }
 
@@ -577,14 +707,14 @@ static UIColor *T3OnProminent(void) {
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = self.loadError ? @"Could not load this chat." : @"How can I help?";
     titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
-    titleLabel.textColor = T3Foreground();
+    titleLabel.textColor = [OCTheme textStrong];
     titleLabel.textAlignment = NSTextAlignmentCenter;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [wrap addSubview:titleLabel];
     UILabel *subLabel = [[UILabel alloc] init];
     subLabel.text = self.loadError ? @"Start the engine, then tap here to retry." : @"Ask anything — the agent runs on this device.";
     subLabel.font = [UIFont systemFontOfSize:15];
-    subLabel.textColor = T3Secondary();
+    subLabel.textColor = [OCTheme textBase];
     subLabel.textAlignment = NSTextAlignmentCenter;
     subLabel.numberOfLines = 0;
     subLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -633,7 +763,7 @@ static UIColor *T3OnProminent(void) {
     UILabel *label = [[UILabel alloc] init];
     label.text = @"Working…";
     label.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    label.textColor = T3Secondary();
+    label.textColor = [OCTheme textBase];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:label];
     [NSLayoutConstraint activateConstraints:@[
@@ -664,6 +794,7 @@ static UIColor *T3OnProminent(void) {
     self.waitingForReply = NO;
     [self updateSendButton];
     [self updateActivityFooter];
+    [self refreshPills];
 }
 
 // The server marks a session idle when the agent finishes (time.idle >=
@@ -742,30 +873,24 @@ static UIColor *T3OnProminent(void) {
 
 #pragma mark - Model picker
 
+// The model/agent picker sheet: an Agent section first, then one
+// section per provider. The chip shows the model and the agent.
 - (void)pickModel {
-    [[self serverClient] listModelsWithCompletion:^(NSArray *models, NSError *error) {
-        if (error || !models.count) { [self showError:error ?: [NSError errorWithDomain:@"OC" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"No models returned by the server"}]]; return; }
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Model" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-        for (NSDictionary *model in models) {
-            NSString *modelID = model[@"modelID"] ?: model[@"id"];
-            NSString *providerID = model[@"providerID"];
-            NSString *name = model[@"name"] ?: modelID;
-            if (![modelID isKindOfClass:[NSString class]]) continue;
-            [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-                (void)action;
-                [[self serverClient] setModel:modelID providerID:providerID forSession:self.sessionID completion:^(NSError *error) {
-                    if (error) [self showError:error];
-                    else {
-                        self.currentModelID = modelID;
-                        self.currentProviderID = providerID;
-                        [self.modelChipButton setTitle:[self modelChipTitle] forState:UIControlStateNormal];
-                    }
-                }];
-            }]];
-        }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:sheet animated:YES completion:nil];
-    }];
+    OCModelPickerViewController *picker = [[OCModelPickerViewController alloc] initWithSessionID:self.sessionID
+                                                                                   currentModelID:self.currentModelID
+                                                                                 currentProviderID:self.currentProviderID
+                                                                                     currentAgent:self.currentAgent];
+    __weak typeof(self) weakSelf = self;
+    picker.selectionChanged = ^(NSString *modelID, NSString *providerID, NSString *agent) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.currentModelID = modelID;
+        strongSelf.currentProviderID = providerID;
+        strongSelf.currentAgent = agent;
+        [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 #pragma mark - Permissions
@@ -856,8 +981,9 @@ static UIColor *T3OnProminent(void) {
     return cell;
 }
 
-// User message, t3code's way: a right-aligned bubble in the
-// grouped colour, 18px radius, at most 82% wide, plain text.
+// User message, OpenCode Mobile's way: a right-aligned bubble
+// in the raised surface with a border, 8px radius, at most 82%
+// wide, plain text.
 // A faint sent-time sits under the bubble. Past 12 lines it
 // folds to the first 8 with a Read more toggle.
 - (void)configureUserCell:(UITableViewCell *)cell item:(NSDictionary *)item {
@@ -871,13 +997,15 @@ static UIColor *T3OnProminent(void) {
         shownText = [[lines subarrayWithRange:NSMakeRange(0, 8)] componentsJoinedByString:@"\n"];
     }
     UIView *bubble = [[UIView alloc] init];
-    bubble.backgroundColor = T3Grouped();
-    bubble.layer.cornerRadius = 18;
+    bubble.backgroundColor = [OCTheme surfaceBase];
+    bubble.layer.cornerRadius = OCThemeRadiusSmall;
+    bubble.layer.borderColor = [OCTheme borderWeak].CGColor;
+    bubble.layer.borderWidth = 1;
     bubble.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *label = [[UILabel alloc] init];
     label.text = shownText;
     label.font = [UIFont systemFontOfSize:16];
-    label.textColor = T3Foreground();
+    label.textColor = [OCTheme textStrong];
     label.numberOfLines = 0;
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [bubble addSubview:label];
@@ -898,7 +1026,7 @@ static UIColor *T3OnProminent(void) {
         UIButton *foldButton = [UIButton buttonWithType:UIButtonTypeSystem];
         [foldButton setTitle:(folded ? @"Read more" : @"Show less") forState:UIControlStateNormal];
         foldButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-        [foldButton setTitleColor:T3Primary() forState:UIControlStateNormal];
+        [foldButton setTitleColor:[OCTheme textInteractive] forState:UIControlStateNormal];
         foldButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
         foldButton.translatesAutoresizingMaskIntoConstraints = NO;
         [foldButton addTarget:self action:@selector(foldButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -915,7 +1043,7 @@ static UIColor *T3OnProminent(void) {
         UILabel *meta = [[UILabel alloc] init];
         meta.text = sentTime;
         meta.font = [UIFont systemFontOfSize:12];
-        meta.textColor = T3Secondary();
+        meta.textColor = [OCTheme textBase];
         meta.textAlignment = NSTextAlignmentRight;
         meta.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:meta];
@@ -940,14 +1068,14 @@ static UIColor *T3OnProminent(void) {
     [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row inSection:0]] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
-// Assistant text, t3code's way: no bubble, no avatar, plain
-// flowing markdown at 16px with 150% line-height. A faint footer
+// Assistant text, OpenCode Mobile's way: no bubble, no avatar,
+// plain flowing text at 16px with 4pt line spacing. A faint footer
 // carries a copy button plus the model and duration.
 - (void)configureAssistantCell:(UITableViewCell *)cell item:(NSDictionary *)item {
     UILabel *label = [[UILabel alloc] init];
     NSMutableAttributedString *body = [[OCUtil attributedFromMarkdown:item[@"text"] baseFont:[UIFont systemFontOfSize:16]] mutableCopy];
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-    para.lineHeightMultiple = 1.5;
+    para.lineSpacing = 4;
     [body addAttribute:NSParagraphStyleAttributeName value:para range:NSMakeRange(0, body.length)];
     label.attributedText = body;
     label.numberOfLines = 0;
@@ -968,7 +1096,7 @@ static UIColor *T3OnProminent(void) {
     UIButton *copyButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [copyButton setTitle:@"Copy" forState:UIControlStateNormal];
     copyButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    [copyButton setTitleColor:T3Secondary() forState:UIControlStateNormal];
+    [copyButton setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
     copyButton.translatesAutoresizingMaskIntoConstraints = NO;
     [copyButton addTarget:self action:@selector(copyButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     copyButton.tag = [self.displayItems indexOfObject:item];
@@ -977,7 +1105,7 @@ static UIColor *T3OnProminent(void) {
     UILabel *metaLabel = [[UILabel alloc] init];
     metaLabel.text = metaText;
     metaLabel.font = [UIFont systemFontOfSize:12];
-    metaLabel.textColor = T3Secondary();
+    metaLabel.textColor = [OCTheme textBase];
     metaLabel.numberOfLines = 0;
     metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:metaLabel];
@@ -1010,7 +1138,7 @@ static UIColor *T3OnProminent(void) {
     }
 }
 
-// A tool call, t3code's way: one compact row — a status mark,
+// A tool call: one compact row — a status mark,
 // the tool name, and its main argument — that opens to show the
 // output. Streaming or running gets a spinner; completed gets a
 // green check; error gets a red cross.
@@ -1033,7 +1161,7 @@ static UIColor *T3OnProminent(void) {
         statusView = spinner;
     } else {
         UIImageView *mark = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:failed ? @"xmark.circle.fill" : @"checkmark.circle.fill"]];
-        mark.tintColor = failed ? [UIColor systemRedColor] : [UIColor systemGreenColor];
+        mark.tintColor = failed ? [OCTheme error] : [OCTheme success];
         mark.translatesAutoresizingMaskIntoConstraints = NO;
         [mark.widthAnchor constraintEqualToConstant:20].active = YES;
         [mark.heightAnchor constraintEqualToConstant:20].active = YES;
@@ -1044,7 +1172,7 @@ static UIColor *T3OnProminent(void) {
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = item[@"text"];
     titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    titleLabel.textColor = T3Foreground();
+    titleLabel.textColor = [OCTheme textStrong];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:titleLabel];
 
@@ -1052,7 +1180,7 @@ static UIColor *T3OnProminent(void) {
     NSString *detail = item[@"detail"];
     detailLabel.text = ([detail isKindOfClass:[NSString class]] && detail.length) ? detail : @"";
     detailLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
-    detailLabel.textColor = T3Secondary();
+    detailLabel.textColor = [OCTheme textBase];
     detailLabel.numberOfLines = 1;
     detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1080,14 +1208,16 @@ static UIColor *T3OnProminent(void) {
         // not grow to the full 64 KiB the parser keeps.
         NSString *shown = output.length > 4000 ? [[output substringToIndex:4000] stringByAppendingString:@"\n…"] : output;
         UIView *card = [[UIView alloc] init];
-        card.backgroundColor = T3Grouped();
+        card.backgroundColor = [OCTheme surfaceRaised];
+        card.layer.borderColor = [OCTheme borderWeak].CGColor;
+        card.layer.borderWidth = 1;
         card.layer.cornerRadius = 12;
         card.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:card];
         UILabel *outputLabel = [[UILabel alloc] init];
         outputLabel.text = shown;
         outputLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
-        outputLabel.textColor = T3Foreground();
+        outputLabel.textColor = [OCTheme textStrong];
         outputLabel.numberOfLines = 0;
         outputLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [card addSubview:outputLabel];
@@ -1106,7 +1236,7 @@ static UIColor *T3OnProminent(void) {
     [NSLayoutConstraint activateConstraints:constraints];
 }
 
-// Thinking, t3code's way: a compact bare row, no card.
+// Thinking: a compact bare row, no card.
 // "Thinking" while the agent is still on it, "Thought" + the
 // elapsed time once done. Opening shows the reasoning text.
 - (void)configureReasoningCell:(UITableViewCell *)cell item:(NSDictionary *)item {
@@ -1119,7 +1249,7 @@ static UIColor *T3OnProminent(void) {
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = expanded ? @"Thought" : @"Thinking";
     titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    titleLabel.textColor = T3Foreground();
+    titleLabel.textColor = [OCTheme textStrong];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:titleLabel];
 
@@ -1127,7 +1257,7 @@ static UIColor *T3OnProminent(void) {
     NSString *duration = item[@"duration"];
     subtitleLabel.text = ([duration isKindOfClass:[NSString class]] && duration.length) ? duration : @"";
     subtitleLabel.font = [UIFont systemFontOfSize:14];
-    subtitleLabel.textColor = T3Secondary();
+    subtitleLabel.textColor = [OCTheme textBase];
     subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:subtitleLabel];
 
@@ -1148,7 +1278,7 @@ static UIColor *T3OnProminent(void) {
         NSMutableAttributedString *body = [[OCUtil attributedFromMarkdown:item[@"text"] baseFont:[UIFont systemFontOfSize:14]] mutableCopy];
         bodyLabel.attributedText = body;
         bodyLabel.numberOfLines = 0;
-        bodyLabel.textColor = T3Secondary();
+        bodyLabel.textColor = [OCTheme textBase];
         bodyLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:bodyLabel];
         [constraints addObjectsFromArray:@[
@@ -1162,30 +1292,30 @@ static UIColor *T3OnProminent(void) {
     [NSLayoutConstraint activateConstraints:constraints];
 }
 
-// A permission request, t3code's way: an inline Approval card in
-// the thread (PendingApprovalCard: rounded 20, bordered, eyebrow
+// A permission request: an inline Approval card in the thread
+// (rounded 12, bordered, eyebrow
 // "APPROVAL NEEDED", bold title, three actions). Not a modal
 // alert: the user answers in place and the thread keeps working.
 - (void)configurePermissionCell:(UITableViewCell *)cell item:(NSDictionary *)item row:(NSInteger)row {
     UIView *card = [[UIView alloc] init];
-    card.backgroundColor = T3Card();
-    card.layer.borderColor = T3Border().CGColor;
+    card.backgroundColor = [OCTheme surfaceRaised];
+    card.layer.borderColor = [OCTheme borderWeak].CGColor;
     card.layer.borderWidth = 1;
-    card.layer.cornerRadius = 20;
+    card.layer.cornerRadius = OCThemeRadiusMedium;
     card.translatesAutoresizingMaskIntoConstraints = NO;
     [cell.contentView addSubview:card];
 
     UILabel *eyebrow = [[UILabel alloc] init];
     eyebrow.text = @"APPROVAL NEEDED";
     eyebrow.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
-    eyebrow.textColor = T3Secondary();
+    eyebrow.textColor = [OCTheme textBase];
     eyebrow.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:eyebrow];
 
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = [NSString stringWithFormat:@"Allow %@?", item[@"text"]];
     titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
-    titleLabel.textColor = T3Foreground();
+    titleLabel.textColor = [OCTheme textStrong];
     titleLabel.numberOfLines = 0;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:titleLabel];
@@ -1193,7 +1323,7 @@ static UIColor *T3OnProminent(void) {
     UILabel *messageLabel = [[UILabel alloc] init];
     messageLabel.text = item[@"detail"];
     messageLabel.font = [UIFont systemFontOfSize:14];
-    messageLabel.textColor = T3Secondary();
+    messageLabel.textColor = [OCTheme textBase];
     messageLabel.numberOfLines = 0;
     messageLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:messageLabel];
@@ -1203,7 +1333,7 @@ static UIColor *T3OnProminent(void) {
     UIButton *denyButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [denyButton setTitle:@"Deny" forState:UIControlStateNormal];
     denyButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    [denyButton setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+    [denyButton setTitleColor:[OCTheme error] forState:UIControlStateNormal];
     denyButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
     denyButton.translatesAutoresizingMaskIntoConstraints = NO;
     [denyButton addTarget:self action:@selector(permissionDeny:) forControlEvents:UIControlEventTouchUpInside];
@@ -1249,13 +1379,13 @@ static UIColor *T3OnProminent(void) {
     button.layer.cornerRadius = 12;
     button.translatesAutoresizingMaskIntoConstraints = NO;
     if (filled) {
-        button.backgroundColor = T3Prominent();
-        [button setTitleColor:T3OnProminent() forState:UIControlStateNormal];
+        button.backgroundColor = [OCTheme buttonPrimary];
+        [button setTitleColor:[OCTheme onButtonPrimary] forState:UIControlStateNormal];
     } else {
         button.backgroundColor = [UIColor clearColor];
-        button.layer.borderColor = T3Border().CGColor;
+        button.layer.borderColor = [OCTheme borderWeak].CGColor;
         button.layer.borderWidth = 1;
-        [button setTitleColor:T3Foreground() forState:UIControlStateNormal];
+        [button setTitleColor:[OCTheme textStrong] forState:UIControlStateNormal];
     }
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     button.tag = row;

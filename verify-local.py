@@ -372,6 +372,26 @@ for m in ["OCChatViewController",
           "tap here to retry",
           "Choose a model"]:
     check(f"new string present: {m}", m in blob)
+# The OpenCode Mobile UI adapt (2026-12-01): Porcelain theme,
+# Todos sheet, Changes review, model/agent picker, Terminal,
+# session menu (Fork/Revert) and the pills above the composer.
+# The reference's screens were rebuilt natively; no OpenCode
+# Mobile code is in the binary.
+for m in ["OCTheme",
+          "OCTodosViewController",
+          "OCChangesViewController",
+          "OCModelPickerViewController",
+          "OCTerminalViewController",
+          "Review changes",
+          "Fork session",
+          "Needs you",
+          "of %ld completed",
+          "No todos yet",
+          "No changes yet",
+          "Run a command",
+          "Revert changes?",
+          "Unrevert"]:
+    check(f"new string present: {m}", m in blob)
 for m in ["OCT3WebViewController",
           "Could not load the t3 UI",
           "t3-pairing-url",

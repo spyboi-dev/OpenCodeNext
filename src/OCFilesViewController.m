@@ -3,6 +3,7 @@
 #import "OCServerClient.h"
 #import "OCSettings.h"
 #import "OCCodeViewController.h"
+#import "OCTheme.h"
 
 @interface OCFilesViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
@@ -28,8 +29,9 @@
     // folder shows as a small line at the top of the list instead,
     // so the tab never reads "/" the way it did on device.
     self.title = @"Files";
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.view.backgroundColor = [OCTheme backgroundBase];
     self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
+    self.tableView.backgroundColor = [OCTheme backgroundBase];
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
@@ -45,7 +47,7 @@
     UIView *pathHeader = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 30)];
     self.pathLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 6, pathHeader.bounds.size.width - 32, 18)];
     self.pathLabel.font = [UIFont systemFontOfSize:13];
-    self.pathLabel.textColor = [UIColor secondaryLabelColor];
+    self.pathLabel.textColor = [OCTheme textBase];
     self.pathLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [pathHeader addSubview:self.pathLabel];
     self.tableView.tableHeaderView = pathHeader;
@@ -60,7 +62,7 @@
 
     self.emptyTitleLabel = [[UILabel alloc] init];
     self.emptyTitleLabel.font = [UIFont boldSystemFontOfSize:17];
-    self.emptyTitleLabel.textColor = [UIColor labelColor];
+    self.emptyTitleLabel.textColor = [OCTheme textStrong];
     self.emptyTitleLabel.textAlignment = NSTextAlignmentCenter;
     self.emptyTitleLabel.numberOfLines = 0;
     self.emptyTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -68,7 +70,7 @@
 
     self.emptyDetailLabel = [[UILabel alloc] init];
     self.emptyDetailLabel.font = [UIFont systemFontOfSize:14];
-    self.emptyDetailLabel.textColor = [UIColor secondaryLabelColor];
+    self.emptyDetailLabel.textColor = [OCTheme textBase];
     self.emptyDetailLabel.textAlignment = NSTextAlignmentCenter;
     self.emptyDetailLabel.numberOfLines = 0;
     self.emptyDetailLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -77,7 +79,7 @@
     self.emptyRetryButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.emptyRetryButton setTitle:@"Retry" forState:UIControlStateNormal];
     self.emptyRetryButton.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    self.emptyRetryButton.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.emptyRetryButton.backgroundColor = [OCTheme surfaceRaised];
     self.emptyRetryButton.layer.cornerRadius = 10;
     self.emptyRetryButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.emptyRetryButton addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
@@ -179,7 +181,12 @@
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellID];
     NSDictionary *entry = self.entries[indexPath.row];
     cell.textLabel.text = [OCFilesViewController displayNameForEntry:entry];
+    cell.textLabel.textColor = [OCTheme textStrong];
+    cell.backgroundColor = [OCTheme backgroundBase];
     NSString *type = entry[@"type"];
+    BOOL isDir = [type isEqualToString:@"directory"];
+    cell.imageView.image = [UIImage systemImageNamed:isDir ? @"folder" : @"doc"];
+    cell.imageView.tintColor = isDir ? [OCTheme textInteractive] : [OCTheme textWeak];
     cell.accessoryType = [type isEqualToString:@"directory"] ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     return cell;
 }

@@ -33,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)interruptSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable error))completion;
 - (void)listModelsWithCompletion:(void (^)(NSArray * _Nullable models, NSError * _Nullable error))completion;
 - (void)listProvidersWithCompletion:(void (^)(NSArray * _Nullable providers, NSError * _Nullable error))completion;
+- (void)listAgentsWithCompletion:(void (^)(NSArray * _Nullable agents, NSError * _Nullable error))completion;
+- (void)setAgent:(NSString *)agentID forSession:(NSString *)sessionID
+      completion:(void (^)(NSError * _Nullable error))completion;
 - (void)setModel:(NSString *)modelID providerID:(NSString *)providerID forSession:(NSString *)sessionID
       completion:(void (^)(NSError * _Nullable error))completion;
 - (void)fetchContextForSession:(NSString *)sessionID
@@ -40,6 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)fetchDiffForSession:(NSString *)sessionID
                  completion:(void (^)(NSArray * _Nullable diff, NSError * _Nullable error))completion;
 - (void)revertSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable error))completion;
+- (void)unrevertSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable error))completion;
+- (void)fetchTodosForSession:(NSString *)sessionID
+                  completion:(void (^)(NSArray * _Nullable todos, NSError * _Nullable error))completion;
 - (void)fetchPermissionsForSession:(NSString *)sessionID
                         completion:(void (^)(NSArray * _Nullable requests, NSError * _Nullable error))completion;
 - (void)replyPermission:(NSString *)requestID sessionID:(NSString *)sessionID

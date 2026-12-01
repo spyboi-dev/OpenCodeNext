@@ -1,39 +1,47 @@
-// OCChatViewController - the chat UI: a NATIVE t3code-style chat
-// for one OpenCode session. t3code (pingdotgg/t3code, MIT) is the
-// design reference only — its mobile app (apps/mobile) and web UI
-// (apps/web) were read for screens, layout and tokens; no t3code
-// code runs here, there is no WebView, no React Native, and no t3
-// server anywhere in this app (removed 2026-11-27: the user said
-// "use our opencode cli server and native t3code ui").
+// OCChatViewController - the chat UI: OpenCode Mobile's session
+// chat, rebuilt natively.
 //
-// What it takes from t3code's mobile design:
+// OpenCode Mobile (opencode-mobile/opencode-mobile, GPL-3.0) is
+// the design reference — its session chat, todos sheet, changes
+// review, model/agent picker, terminal and files screens were
+// read for screens, layout and tokens; no OpenCode Mobile code
+// runs here, there is no WebView, no React Native, and no pairing
+// flow anywhere in this app.
+//
+// What it takes from OpenCode Mobile's design:
+// - Theme: the default Porcelain preset (OCTheme): screen
+//   #F8F8F8 / #121212, raised surfaces #FFFFFF / #1C1C1C, strong
+//   text #171717 / #EDEDED, interactive #1456F7 / #8BA8FF,
+//   success green, warning amber, error red, radii 8 / 12 / 18.
 // - Thread: plain assistant text (no bubble), user messages as
-//   right-aligned rounded bubbles that fold past 12 lines,
-//   compact tool rows with a status dot (spinner while running,
-//   check when done), collapsible Thinking rows, shell command +
-//   output cards, and an inline Approval card ("APPROVAL NEEDED",
-//   Allow once / Always allow / Deny) instead of a modal alert.
-// - Composer: a floating glass pill (radius 27, bordered) with
-//   the editor on top and a toolbar row under it: model chip on
-//   the left, a circular send/stop button on the right.
-// - Colours are t3code's own tokens (apps/mobile generated theme):
-//   screen #fcfcfc / #0a0a0a, card #ffffff / #111111, grouped
-//   #f4f4f5 / #1a1b1b, composer surface, border #e4e4e7 /
-//   #191919, foreground #27272a / #f5f5f5, secondary #6f6f79 /
-//   #838383, primary #1b4ed8 / #346bf1, prominent action
-//   #27272a / #f5f5f5.
-// - Thread list (OCSessionsViewController): rows with title,
-//   relative time and model, a Working mark on busy sessions,
-//   grouped Today / Earlier, + starts a new thread.
+//   right-aligned rounded bubbles (radius 8, raised surface with
+//   a border) that fold past 12 lines, compact tool rows with a
+//   status mark (spinner while running, check when done),
+//   collapsible Thinking rows, shell command + output cards, and
+//   an inline Approval card instead of a modal alert.
+// - Composer: a floating pill (radius 18, bordered) with the
+//   editor on top and a toolbar row under it: model chip on the
+//   left, a circular send/stop button on the right.
+// - Pills above the composer: "Needs you" (amber) while a
+//   permission waits, "Todos" with the done count, "Review
+//   changes" with the changed-file count — the reference's pill
+//   slots, opening the matching screen.
+// - Menu: Review changes, Todos, Files, Terminal, Fork session,
+//   Revert — the reference's session actions, in the top bar.
+// - Model picker: a sheet with an Agent section first, then one
+//   section per provider with its models.
 //
 // What it talks to: our OpenCode CLI server (opencode serve on
 // 127.0.0.1:4096) directly, through OCServerClient — HTTP Basic
 // auth (user opencode, password from the Keychain) on every call,
 // the same 2.3.0 API the old native chat used (GET/POST
 // /api/session, GET /api/session/:id/message, POST
-// /api/session/:id/prompt, GET /api/model, POST
-// /api/session/:id/model, GET /api/event SSE, permission fetch +
-// reply). No pairing, no connect screen, no QR, no sign-in.
+// /api/session/:id/prompt, GET /api/model, GET /api/agent, POST
+// /api/session/:id/model, POST /api/session/:id/agent,
+// GET /api/session/:id/todo, GET /api/session/:id/diff, POST
+// /api/session/:id/fork, POST /api/session/:id/revert,
+// GET /api/session/:id/permission, GET /api/event SSE).
+// No pairing, no connect screen, no QR, no sign-in.
 // Streaming is the SSE event stream plus a 2 s poll while the
 // agent is busy, stopping when the session goes idle.
 #import <UIKit/UIKit.h>
