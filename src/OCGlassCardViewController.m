@@ -9,13 +9,16 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 @interface OCGlassCardPresentationController : UIPresentationController
 @property (nonatomic, strong) UIView *dimmingView;
 @property (nonatomic, assign) CGFloat widthFraction;
-@property (nonatomic, assign) CGFloat bottomOffset;
+@property (nonatomic, weak) UIView *anchorView;
+@property (nonatomic, assign) CGFloat anchorSpacing;
+@property (nonatomic, assign) CGFloat anchorTopInWindow;
 @end
 
 @interface OCGlassCardViewController () <UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning>
 @property (nonatomic, strong) UIViewController *contentViewController;
 @property (nonatomic, assign) CGFloat widthFraction;
-@property (nonatomic, assign) CGFloat bottomOffset;
+@property (nonatomic, weak) UIView *anchorView;
+@property (nonatomic, assign) CGFloat anchorSpacing;
 @property (nonatomic, strong) UIVisualEffectView *effectView;
 @property (nonatomic, assign) BOOL presentingCard;
 @end
@@ -24,11 +27,13 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 
 - (instancetype)initWithContentViewController:(UIViewController *)content
                               widthFraction:(CGFloat)widthFraction
-                               bottomOffset:(CGFloat)bottomOffset {
+                                 anchorView:(UIView *)anchorView
+                              anchorSpacing:(CGFloat)anchorSpacing {
     if ((self = [super init])) {
         _contentViewController = content;
         _widthFraction = widthFraction;
-        _bottomOffset = bottomOffset;
+        _anchorView = anchorView;
+        _anchorSpacing = anchorSpacing;
         self.modalPresentationStyle = UIModalPresentationCustom;
         self.transitioningDelegate = self;
     }
@@ -84,7 +89,14 @@ static const CGFloat OCGlassCardLeftMargin = 12;
                                                           sourceViewController:(UIViewController *)source {
     OCGlassCardPresentationController *pc = [[OCGlassCardPresentationController alloc] initWithPresentedViewController:presented presentingViewController:presenting];
     pc.widthFraction = self.widthFraction;
-    pc.bottomOffset = self.bottomOffset;
+    pc.anchorView = self.anchorView;
+    pc.anchorSpacing = self.anchorSpacing;
+    // Seed the window-space fallback from the anchor's current
+    // position; the live conversion below takes over as soon as
+    // both views are in a window.
+    pc.anchorTopInWindow = self.anchorView.window
+        ? CGRectGetMinY([self.anchorView convertRect:self.anchorView.bounds toView:nil])
+        : NAN;
     return pc;
 }
 
@@ -138,7 +150,26 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 
 @implementation OCGlassCardPresentationController
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+// The composer rides the keyboard, so the card must re-anchor
+// when the keyboard moves. The presenting view moves the
+// composer in its own keyboard handler; relayout is deferred a
+// runloop pass so the anchor has its new frame first.
+- (void)keyboardFrameChanged:(NSNotification *)note {
+    (void)note;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf containerViewWillLayoutSubviews];
+    });
+}
+
 - (void)presentationTransitionWillBegin {
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(keyboardFrameChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [center addObserver:self selector:@selector(keyboardFrameChanged:) name:UIKeyboardDidChangeFrameNotification object:nil];
     self.dimmingView = [[UIView alloc] initWithFrame:self.containerView.bounds];
     self.dimmingView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
     self.dimmingView.alpha = 0;
@@ -162,6 +193,7 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 }
 
 - (void)dismissalTransitionDidEnd:(BOOL)completed {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (completed) [self.dimmingView removeFromSuperview];
 }
 
@@ -170,22 +202,43 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 }
 
 - (CGRect)frameOfPresentedViewInContainerView {
-    CGSize container = self.containerView.bounds.size;
-    CGFloat width = container.width * self.widthFraction;
+    CGRect bounds = self.containerView.bounds;
+    CGFloat width = bounds.size.width * self.widthFraction;
     // The card sizes from the hosted content's preferredContentSize.
     CGFloat contentHeight = 320;
     if ([self.presentedViewController isKindOfClass:[OCGlassCardViewController class]]) {
         contentHeight = ((OCGlassCardViewController *)self.presentedViewController).contentViewController.preferredContentSize.height;
     }
     if (contentHeight <= 0) contentHeight = 320;
-    CGFloat height = MIN(contentHeight, container.height * OCGlassCardMaxHeightFraction);
+    CGFloat height = MIN(contentHeight, bounds.size.height * OCGlassCardMaxHeightFraction);
     // Narrow cards anchor bottom-left; wide ones (the model picker)
     // centre with 16 pt margins each side.
-    CGFloat x = self.widthFraction > 0.85 ? (container.width - width) / 2 : OCGlassCardLeftMargin;
-    CGFloat y = container.height - self.bottomOffset - height;
-    CGFloat topLimit = self.containerView.safeAreaInsets.top + 8;
+    CGFloat x = self.widthFraction > 0.85
+        ? bounds.origin.x + (bounds.size.width - width) / 2
+        : bounds.origin.x + OCGlassCardLeftMargin;
+    // Bottom-anchor to the composer: convert the anchor's top
+    // edge into container coordinates fresh on every layout, so
+    // the card sits anchorSpacing above the composer whether the
+    // keyboard is up or down. A precomputed offset from the
+    // presenting view's height put the cards far too high when
+    // the container's bounds differed from that view's. If the
+    // anchor is not in a window yet, fall back to its last
+    // window-space top edge, then to the container's bottom.
+    CGFloat anchorTop;
+    if (self.anchorView.window) {
+        CGRect anchorFrame = [self.containerView convertRect:self.anchorView.bounds fromView:self.anchorView];
+        anchorTop = CGRectGetMinY(anchorFrame);
+        self.anchorTopInWindow = CGRectGetMinY([self.anchorView convertRect:self.anchorView.bounds toView:nil]);
+    } else if (!isnan(self.anchorTopInWindow)) {
+        anchorTop = [self.containerView convertPoint:CGPointMake(0, self.anchorTopInWindow) fromView:nil].y;
+    } else {
+        anchorTop = bounds.origin.y + bounds.size.height;
+    }
+    CGFloat bottom = anchorTop - self.anchorSpacing;
+    CGFloat y = bottom - height;
+    CGFloat topLimit = bounds.origin.y + self.containerView.safeAreaInsets.top + 8;
     if (y < topLimit) {
-        height -= (topLimit - y);
+        height = MAX(0, bottom - topLimit);
         y = topLimit;
     }
     return CGRectMake(x, y, width, height);

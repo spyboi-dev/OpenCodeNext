@@ -47,6 +47,9 @@ static const CGFloat OCModelPickerRowHeight = 48;
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.backgroundColor = [UIColor clearColor];
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    // No scroll line on the card; the list still scrolls.
+    self.tableView.showsVerticalScrollIndicator = NO;
+    self.tableView.showsHorizontalScrollIndicator = NO;
     self.tableView.rowHeight = OCModelPickerRowHeight;
     // The card insets the table itself; no extra safe-area inset
     // on top of that.
@@ -55,8 +58,8 @@ static const CGFloat OCModelPickerRowHeight = 48;
     self.tableView.delegate = self;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.tableView];
-    // A 12 pt inset top and bottom keeps the first header and
-    // the last row clear of the card's rounded corners.
+    // A 12 pt inset top and bottom keeps the first and last
+    // rows clear of the card's rounded corners.
     [NSLayoutConstraint activateConstraints:@[
         [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:12],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
@@ -66,14 +69,14 @@ static const CGFloat OCModelPickerRowHeight = 48;
     [self reload];
 }
 
-// The card sizes from this: one 48 pt row per model, one 30 pt
-// header per provider, plus the table's 12+12 inset. With no
-// models yet (loading, failed, or empty) it is a single status
-// row, with a 120 pt floor so the card does not collapse.
+// The card sizes from this: one 48 pt row per model plus the
+// table's 12+12 inset. With no models yet (loading, failed, or
+// empty) it is a single status row, with a 120 pt floor so the
+// card does not collapse.
 - (void)updatePreferredContentSize {
     NSInteger rows = 0;
     for (NSString *providerID in self.providerIDs) rows += [(NSArray *)self.modelsByProvider[providerID] count];
-    CGFloat height = rows * OCModelPickerRowHeight + self.providerIDs.count * 30 + 24;
+    CGFloat height = rows * OCModelPickerRowHeight + 24;
     if (!self.providerIDs.count) height = 120;
     self.preferredContentSize = CGSizeMake(0, height);
 }
@@ -110,19 +113,20 @@ static const CGFloat OCModelPickerRowHeight = 48;
         [strongSelf updatePreferredContentSize];
         [strongSelf.tableView reloadData];
         // Start at the very top: the card just grew to fit, and
-        // a kept scroll offset would leave the first provider
-        // header half cut under the card's top corner.
+        // a kept scroll offset would leave the first model row
+        // half cut under the card's top corner.
         [strongSelf.tableView setContentOffset:CGPointZero animated:NO];
     }];
 }
 
 #pragma mark - Table
 
-// One section per provider, in server order. With no models
-// yet the picker shows one status row instead of a blank body:
-// "Loading models…" while the request runs, "Could not load
-// models." after a failure, "No models available." after a
-// successful but empty answer.
+// Models are grouped by provider internally, in server order,
+// but the card shows no provider heading — just the model rows.
+// With no models yet the picker shows one status row instead of
+// a blank body: "Loading models…" while the request runs,
+// "Could not load models." after a failure, "No models
+// available." after a successful but empty answer.
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
     return self.providerIDs.count ? self.providerIDs.count : 1;
@@ -130,28 +134,12 @@ static const CGFloat OCModelPickerRowHeight = 48;
 
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     (void)tableView; (void)section;
-    return self.providerIDs.count ? 30 : 0;
+    return 0;
 }
 
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
-    (void)tableView;
-    if (!self.providerIDs.count) return nil;
-    NSString *providerID = self.providerIDs[section];
-    NSString *title = providerID.length ? providerID : @"Models";
-    UILabel *label = [[UILabel alloc] init];
-    label.text = [title uppercaseString];
-    label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    label.textColor = [OCTheme textWeak];
-    UIView *wrap = [[UIView alloc] init];
-    wrap.backgroundColor = [UIColor clearColor];
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    [wrap addSubview:label];
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [label.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
-        [label.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor],
-    ]];
-    return wrap;
+    (void)tableView; (void)section;
+    return nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {

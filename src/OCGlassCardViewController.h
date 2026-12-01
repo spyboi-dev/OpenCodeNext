@@ -11,10 +11,12 @@
 // the reference. On older iOS there is no glass; the card falls
 // back to an opaque raised surface.
 //
-// The presenter passes the bottom offset: the distance from the
-// composer's top edge to the bottom of the screen, plus 8, so the
-// card's bottom sits 8 pt above the composer pill (the composer
-// may be above the keyboard when the card opens).
+// The presenter passes the composer as the anchor view. The
+// presentation controller converts the anchor's top edge into
+// the presentation container's coordinates on every layout, so
+// the card's bottom sits the requested spacing above the
+// composer whether the keyboard is up or down and whatever the
+// container's own bounds are.
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -23,7 +25,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithContentViewController:(UIViewController *)content
                               widthFraction:(CGFloat)widthFraction
-                               bottomOffset:(CGFloat)bottomOffset;
+                                 anchorView:(UIView *)anchorView
+                              anchorSpacing:(CGFloat)anchorSpacing;
 
 /// The hosted content view controller.
 @property (nonatomic, strong, readonly) UIViewController *contentViewController;

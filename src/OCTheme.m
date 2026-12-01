@@ -11,6 +11,17 @@ static UIColor *OCThemeColor(uint32_t light, uint32_t dark) {
     }];
 }
 
+static UIColor *OCThemeColorAlpha(uint32_t light, uint32_t dark, CGFloat lightAlpha, CGFloat darkAlpha) {
+    return [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traits) {
+        BOOL darkMode = traits.userInterfaceStyle == UIUserInterfaceStyleDark;
+        uint32_t v = darkMode ? dark : light;
+        return [UIColor colorWithRed:((v >> 16) & 0xFF) / 255.0
+                               green:((v >> 8) & 0xFF) / 255.0
+                                blue:(v & 0xFF) / 255.0
+                               alpha:darkMode ? darkAlpha : lightAlpha];
+    }];
+}
+
 @implementation OCTheme
 + (UIColor *)backgroundBase { return OCThemeColor(0xF8F8F8, 0x121212); }
 + (UIColor *)surfaceBase { return OCThemeColor(0xF8F8F8, 0x121212); }
@@ -26,6 +37,7 @@ static UIColor *OCThemeColor(uint32_t light, uint32_t dark) {
 + (UIColor *)borderWeaker { return OCThemeColor(0xF0F0F0, 0x232323); }
 + (UIColor *)buttonPrimary { return OCThemeColor(0x171717, 0xEDEDED); }
 + (UIColor *)onButtonPrimary { return OCThemeColor(0xFFFFFF, 0x121212); }
++ (UIColor *)composerControlBackground { return OCThemeColorAlpha(0x000000, 0xFFFFFF, 0.06, 0.12); }
 + (UIColor *)interactive { return OCThemeColor(0x1456F7, 0x8BA8FF); }
 + (UIColor *)success { return OCThemeColor(0x089B00, 0x4EC97A); }
 + (UIColor *)warning { return OCThemeColor(0xC78B05, 0xE0B04A); }

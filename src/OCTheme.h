@@ -39,6 +39,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (UIColor *)borderWeaker;
 + (UIColor *)buttonPrimary;
 + (UIColor *)onButtonPrimary;
++ (UIColor *)composerControlBackground;
 + (UIColor *)interactive;
 + (UIColor *)success;
 + (UIColor *)warning;

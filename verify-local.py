@@ -514,11 +514,14 @@ print(f"'Start engine' present: {'Start engine' in blob} "
 # Source checks (this script lives in the repo root): the Model
 # picker rows carry no letter-avatar circle and the picker is a
 # compact glass card (preferredContentSize sizing, a loading
-# state, no navigation sheet); the composer chip carries no
-# bolt icon; the send button shows the up arrow with no
-# waveform state and there is no microphone button; the +
-# button matches the send button's filled circle; the glass
-# surfaces use UIGlassEffect.
+# state, no navigation sheet, no provider heading, no scroll
+# line); the composer chip carries no bolt icon; the send
+# button shows the up arrow with no waveform state and there is
+# no microphone button; the +, model chip, and send controls are
+# Liquid Glass surfaces, not solid fills; both glass cards
+# anchor to the composer instead of a precomputed offset; the
+# working indicator is the pulsing app mark, not a spinner; the
+# glass surfaces use UIGlassEffect.
 import os
 _root = os.path.dirname(os.path.abspath(__file__))
 
@@ -540,11 +543,26 @@ check("chat: no bolt icon", "bolt.fill" not in _chat_src)
 check("chat: no waveform icon", "waveform" not in _chat_src)
 check("chat: send shows arrow.up", "arrow.up" in _chat_src)
 check("chat: no mic button", "micButton" not in _chat_src and '"mic"' not in _chat_src)
-check("chat: plus matches send", "attachButton.backgroundColor = [OCTheme buttonPrimary]" in _chat_src)
+check("chat: glass attach button", "attachGlassEffectView = [self addGlassBackgroundToButton:self.attachButton" in _chat_src)
+check("chat: glass model chip", "modelChipGlassEffectView = [self addGlassBackgroundToButton:self.modelChipButton" in _chat_src)
+check("chat: glass send button", "sendGlassEffectView = [self addGlassBackgroundToButton:self.sendButton" in _chat_src)
+check("chat: no solid button fill", "attachButton.backgroundColor = [OCTheme buttonPrimary]" not in _chat_src
+      and "sendButton.backgroundColor = [OCTheme buttonPrimary]" not in _chat_src)
+check("chat: chip pill insets", "contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12)" in _chat_src)
 check("chat: glass composer", "liquidGlassEffectView" in _chat_src)
 check("chat: no blur", "UIBlurEffect" not in _chat_src)
 check("chat: picker as card", "initWithContentViewController:picker" in _chat_src)
+check("chat: cards anchor to composer", _chat_src.count("anchorView:self.composerPill") == 2
+      and "bottomOffset" not in _chat_src)
 check("card: glass, not blur", "liquidGlassEffectView" in _card_src and "UIBlurEffect" not in _card_src)
+check("card: dynamic anchor conversion", "convertRect:self.anchorView.bounds fromView:self.anchorView" in _card_src
+      and "bottomOffset" not in _card_src)
+check("card: keyboard relayout", "UIKeyboardWillChangeFrameNotification" in _card_src)
+check("picker: no scroll line", "showsVerticalScrollIndicator = NO" in _picker_src)
+check("picker: no provider heading", "uppercaseString" not in _picker_src
+      and "heightForHeaderInSection" in _picker_src)
+check("chat: working mark indicator", "ocMarkBreathe" in _chat_src and "pulsingDotsViewWithDotSize" in _chat_src)
+check("chat: no asterisk spinner", "UIActivityIndicatorView" not in _chat_src)
 check("theme: glass helper", "UIGlassEffect" in _theme_src)
 print()
 print("RESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")

@@ -26,6 +26,9 @@
 @property (nonatomic, strong) UIButton *attachButton;
 @property (nonatomic, strong) UIButton *modelChipButton;
 @property (nonatomic, strong) UIButton *sendButton;
+@property (nonatomic, strong) UIVisualEffectView *attachGlassEffectView;
+@property (nonatomic, strong) UIVisualEffectView *modelChipGlassEffectView;
+@property (nonatomic, strong) UIVisualEffectView *sendGlassEffectView;
 @property (nonatomic, strong) UIView *attachmentsContainer;
 @property (nonatomic, strong) UIStackView *attachmentsStack;
 @property (nonatomic, strong) NSLayoutConstraint *attachmentsHeightConstraint;
@@ -179,16 +182,39 @@
     [self stopPolling];
 }
 
+// One Liquid Glass surface behind a composer button's icon or
+// label. The button itself stays clear; the glass view fills it
+// and takes no touches, so the button keeps its normal target,
+// highlight, and accessibility behaviour. Older iOS has no glass
+// effect, so the surface falls back to a translucent theme fill.
+- (UIVisualEffectView *)addGlassBackgroundToButton:(UIButton *)button cornerRadius:(CGFloat)cornerRadius {
+    UIVisualEffectView *glass = [OCTheme liquidGlassEffectView];
+    if (!glass.effect) glass.backgroundColor = [OCTheme composerControlBackground];
+    glass.layer.cornerRadius = cornerRadius;
+    glass.clipsToBounds = YES;
+    glass.userInteractionEnabled = NO;
+    [button addSubview:glass];
+    [button sendSubviewToBack:glass];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.topAnchor constraintEqualToAnchor:button.topAnchor],
+        [glass.leadingAnchor constraintEqualToAnchor:button.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:button.trailingAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:button.bottomAnchor],
+    ]];
+    return glass;
+}
+
 // The composer, like the reference's: a rounded glass pill
 // (radius 28) with the editor on top and a toolbar row under it —
-// a circular + button, the model chip (model name and chevron,
-// no icon), a mic button, and the circular voice/send button on
-// the right. The pill is real Liquid Glass (UIGlassEffect, iOS
-// 26+), not a blur: chat content scrolling behind shows through
-// it like the reference video. The content views sit on top of
-// the glass effect view, never under it. On older iOS there is no
-// glass; the pill falls back to an opaque raised surface so the
-// text stays readable.
+// a glass + button, a glass model chip (model name and chevron,
+// no icon), and the glass send button on the right. The pill and
+// its controls are real Liquid Glass (UIGlassEffect, iOS 26+),
+// not a blur: chat content scrolling behind shows through them
+// like the reference video. The content views sit on top of
+// the glass effect views, never under them. On older iOS there
+// is no glass; the pill falls back to an opaque raised surface
+// and the controls to translucent theme fills so the text stays
+// readable.
 - (void)buildComposer {
     self.composerPill = [[UIView alloc] init];
     self.composerPill.backgroundColor = [UIColor clearColor];
@@ -227,34 +253,52 @@
     self.composerPlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.composerPlaceholder];
 
-    // The + button matches the send button: the same filled
-    // circle (buttonPrimary with an onButtonPrimary glyph), so
-    // the two ends of the composer read as a pair.
+    // Grok's + is a glass circle with a small white + on top,
+    // not a solid filled disc.
     self.attachButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.attachButton setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
-    self.attachButton.tintColor = [OCTheme onButtonPrimary];
-    self.attachButton.backgroundColor = [OCTheme buttonPrimary];
+    UIImageSymbolConfiguration *plusConfig = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightMedium];
+    [self.attachButton setImage:[UIImage systemImageNamed:@"plus" withConfiguration:plusConfig] forState:UIControlStateNormal];
+    self.attachButton.tintColor = [OCTheme textStrong];
+    self.attachButton.backgroundColor = [UIColor clearColor];
     self.attachButton.layer.cornerRadius = 16;
+    self.attachButton.clipsToBounds = YES;
+    self.attachButton.accessibilityLabel = @"Attach";
     [self.attachButton addTarget:self action:@selector(attachButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     self.attachButton.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.attachButton];
+    self.attachGlassEffectView = [self addGlassBackgroundToButton:self.attachButton cornerRadius:16];
 
+    // The model chip is a glass pill, like Grok's mode chip:
+    // the model name and chevron sit inside a capsule surface.
     self.modelChipButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.modelChipButton setTitle:[self modelChipTitle] forState:UIControlStateNormal];
-    self.modelChipButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    [self.modelChipButton setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
-    self.modelChipButton.tintColor = [OCTheme textBase];
-    self.modelChipButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    self.modelChipButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.modelChipButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.modelChipButton setTitleColor:[OCTheme textStrong] forState:UIControlStateNormal];
+    self.modelChipButton.tintColor = [OCTheme textStrong];
+    self.modelChipButton.backgroundColor = [UIColor clearColor];
+    self.modelChipButton.layer.cornerRadius = 16;
+    self.modelChipButton.clipsToBounds = YES;
+    self.modelChipButton.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+    self.modelChipButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+    self.modelChipButton.accessibilityLabel = @"Choose model";
     [self.modelChipButton addTarget:self action:@selector(pickModel) forControlEvents:UIControlEventTouchUpInside];
     self.modelChipButton.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.modelChipButton];
+    self.modelChipGlassEffectView = [self addGlassBackgroundToButton:self.modelChipButton cornerRadius:16];
 
+    // The send control is a glass circle too. Its icon stays the
+    // regular up arrow; updateSendButton only dims the whole
+    // control when there is nothing to send.
     self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.sendButton.backgroundColor = [OCTheme buttonPrimary];
+    self.sendButton.backgroundColor = [UIColor clearColor];
     self.sendButton.layer.cornerRadius = 16;
+    self.sendButton.clipsToBounds = YES;
+    self.sendButton.accessibilityLabel = @"Send";
     self.sendButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:self.sendButton];
+    self.sendGlassEffectView = [self addGlassBackgroundToButton:self.sendButton cornerRadius:16];
     [self updateSendButton];
 
     // One line tall to start; grows with the text to four lines.
@@ -276,7 +320,7 @@
         [self.attachButton.widthAnchor constraintEqualToConstant:32],
         [self.attachButton.heightAnchor constraintEqualToConstant:32],
         [self.modelChipButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
-        [self.modelChipButton.leadingAnchor constraintEqualToAnchor:self.attachButton.trailingAnchor constant:4],
+        [self.modelChipButton.leadingAnchor constraintEqualToAnchor:self.attachButton.trailingAnchor constant:8],
         [self.modelChipButton.trailingAnchor constraintLessThanOrEqualToAnchor:self.sendButton.leadingAnchor constant:-8],
         [self.modelChipButton.heightAnchor constraintEqualToConstant:32],
         [self.sendButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
@@ -549,15 +593,18 @@
     return [name stringByAppendingString:@"  ⌄"];
 }
 
-// The send button: a filled circle with the regular send icon
+// The send button: a glass circle with the regular send icon
 // (an up arrow). While a reply is in flight it shows a stop
-// square instead; with no text it is dimmed and disabled, but
-// the up arrow stays — there is no voice state.
+// square instead; with no text the glass and arrow are dimmed
+// and disabled, but the up arrow stays — there is no voice state.
 - (void)updateSendButton {
     BOOL hasText = [self.composer.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
-    UIImage *icon = [UIImage systemImageNamed:self.waitingForReply ? @"stop.fill" : @"arrow.up"];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:self.waitingForReply ? 13 : 15
+                                                                                        weight:UIImageSymbolWeightSemibold];
+    UIImage *icon = [UIImage systemImageNamed:self.waitingForReply ? @"stop.fill" : @"arrow.up" withConfiguration:config];
     [self.sendButton setImage:icon forState:UIControlStateNormal];
-    self.sendButton.tintColor = [OCTheme onButtonPrimary];
+    self.sendButton.tintColor = [OCTheme textStrong];
+    self.sendButton.accessibilityLabel = self.waitingForReply ? @"Stop" : @"Send";
     BOOL active = self.waitingForReply || hasText;
     self.sendButton.enabled = active;
     self.sendButton.alpha = active ? 1.0 : 0.4;
@@ -898,30 +945,140 @@
     [self.tableView scrollToRowAtIndexPath:last atScrollPosition:UITableViewScrollPositionBottom animated:YES];
 }
 
+// Three dots pulsing in sequence — the smooth, continuous
+// loading motion shared by the working row and running tool
+// rows. Core Animation drives it, so it never steps or stalls
+// while the thread reloads around it.
+- (UIView *)pulsingDotsViewWithDotSize:(CGFloat)dotSize spacing:(CGFloat)spacing {
+    UIView *dots = [[UIView alloc] init];
+    dots.translatesAutoresizingMaskIntoConstraints = NO;
+    [dots.widthAnchor constraintEqualToConstant:dotSize * 3 + spacing * 2].active = YES;
+    [dots.heightAnchor constraintEqualToConstant:dotSize].active = YES;
+    for (NSInteger i = 0; i < 3; i++) {
+        UIView *dot = [[UIView alloc] init];
+        dot.backgroundColor = [OCTheme interactive];
+        dot.layer.cornerRadius = dotSize / 2;
+        dot.translatesAutoresizingMaskIntoConstraints = NO;
+        [dots addSubview:dot];
+        [NSLayoutConstraint activateConstraints:@[
+            [dot.leadingAnchor constraintEqualToAnchor:dots.leadingAnchor constant:i * (dotSize + spacing)],
+            [dot.centerYAnchor constraintEqualToAnchor:dots.centerYAnchor],
+            [dot.widthAnchor constraintEqualToConstant:dotSize],
+            [dot.heightAnchor constraintEqualToConstant:dotSize],
+        ]];
+        CFTimeInterval begin = CACurrentMediaTime() + i * 0.18;
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @0.25;
+        fade.toValue = @1.0;
+        fade.duration = 0.55;
+        fade.autoreverses = YES;
+        fade.repeatCount = HUGE_VALF;
+        fade.beginTime = begin;
+        fade.fillMode = kCAFillModeBackwards;
+        fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        fade.removedOnCompletion = NO;
+        [dot.layer addAnimation:fade forKey:@"ocDotFade"];
+        CABasicAnimation *grow = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        grow.fromValue = @0.75;
+        grow.toValue = @1.15;
+        grow.duration = 0.55;
+        grow.autoreverses = YES;
+        grow.repeatCount = HUGE_VALF;
+        grow.beginTime = begin;
+        grow.fillMode = kCAFillModeBackwards;
+        grow.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        grow.removedOnCompletion = NO;
+        [dot.layer addAnimation:grow forKey:@"ocDotGrow"];
+    }
+    return dots;
+}
+
 // While the agent is working, a footer row at the bottom of the
-// thread shows a spinner and "Working…". It is the thread's table
-// footer, so it sits under the last message and scrolls with it.
+// thread shows the app mark with a "Working" label and pulsing
+// dots, in the style of a chat app's working indicator: the
+// mark breathes inside a soft expanding ring, so the wait reads
+// as alive from the moment the prompt is sent until the first
+// token or tool row arrives. It is the thread's table footer,
+// so it sits under the last message and scrolls with it.
 - (void)updateActivityFooter {
     if (!self.waitingForReply) {
         self.tableView.tableFooterView = nil;
         return;
     }
-    UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 44)];
-    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [spinner startAnimating];
-    [footer addSubview:spinner];
+    UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 52)];
+
+    UIView *markWrap = [[UIView alloc] init];
+    markWrap.translatesAutoresizingMaskIntoConstraints = NO;
+    [footer addSubview:markWrap];
+
+    UIView *ring = [[UIView alloc] init];
+    ring.layer.cornerRadius = 16;
+    ring.layer.borderWidth = 1.5;
+    ring.layer.borderColor = [[OCTheme interactive] colorWithAlphaComponent:0.55].CGColor;
+    ring.translatesAutoresizingMaskIntoConstraints = NO;
+    [markWrap addSubview:ring];
+    CABasicAnimation *ringGrow = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    ringGrow.fromValue = @1.0;
+    ringGrow.toValue = @1.28;
+    ringGrow.duration = 1.6;
+    ringGrow.repeatCount = HUGE_VALF;
+    ringGrow.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    ringGrow.removedOnCompletion = NO;
+    [ring.layer addAnimation:ringGrow forKey:@"ocRingGrow"];
+    CABasicAnimation *ringFade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    ringFade.fromValue = @0.55;
+    ringFade.toValue = @0.0;
+    ringFade.duration = 1.6;
+    ringFade.repeatCount = HUGE_VALF;
+    ringFade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    ringFade.removedOnCompletion = NO;
+    [ring.layer addAnimation:ringFade forKey:@"ocRingFade"];
+
+    UIImageView *mark = [[UIImageView alloc] init];
+    NSString *logoPath = [[NSBundle mainBundle] pathForResource:@"OpenCodeLogo" ofType:@"png"];
+    mark.image = logoPath ? [UIImage imageWithContentsOfFile:logoPath] : [UIImage imageNamed:@"OpenCodeLogo"];
+    mark.contentMode = UIViewContentModeScaleAspectFill;
+    mark.layer.cornerRadius = 14;
+    mark.clipsToBounds = YES;
+    mark.translatesAutoresizingMaskIntoConstraints = NO;
+    [markWrap addSubview:mark];
+    CABasicAnimation *breathe = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    breathe.fromValue = @1.0;
+    breathe.toValue = @1.07;
+    breathe.duration = 0.9;
+    breathe.autoreverses = YES;
+    breathe.repeatCount = HUGE_VALF;
+    breathe.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    breathe.removedOnCompletion = NO;
+    [mark.layer addAnimation:breathe forKey:@"ocMarkBreathe"];
+
     UILabel *label = [[UILabel alloc] init];
-    label.text = @"Working…";
-    label.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    label.textColor = [OCTheme textBase];
+    label.text = @"Working";
+    label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    label.textColor = [OCTheme textStrong];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:label];
+
+    UIView *dots = [self pulsingDotsViewWithDotSize:5 spacing:4];
+    [footer addSubview:dots];
+
     [NSLayoutConstraint activateConstraints:@[
-        [spinner.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16],
-        [spinner.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
-        [label.leadingAnchor constraintEqualToAnchor:spinner.trailingAnchor constant:8],
+        [markWrap.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16],
+        [markWrap.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
+        [markWrap.widthAnchor constraintEqualToConstant:32],
+        [markWrap.heightAnchor constraintEqualToConstant:32],
+        [ring.centerXAnchor constraintEqualToAnchor:markWrap.centerXAnchor],
+        [ring.centerYAnchor constraintEqualToAnchor:markWrap.centerYAnchor],
+        [ring.widthAnchor constraintEqualToConstant:32],
+        [ring.heightAnchor constraintEqualToConstant:32],
+        [mark.centerXAnchor constraintEqualToAnchor:markWrap.centerXAnchor],
+        [mark.centerYAnchor constraintEqualToAnchor:markWrap.centerYAnchor],
+        [mark.widthAnchor constraintEqualToConstant:28],
+        [mark.heightAnchor constraintEqualToConstant:28],
+        [label.leadingAnchor constraintEqualToAnchor:markWrap.trailingAnchor constant:10],
         [label.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
+        [dots.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:6],
+        [dots.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
     ]];
     self.tableView.tableFooterView = footer;
 }
@@ -1034,13 +1191,11 @@
 
 #pragma mark - Model picker
 
-// The model picker as a proper sheet, like the real OpenCode app:
-// a navigation sheet titled Model with a Done checkmark, one
-// section per provider with its models, no Agent section — the
-// agent stays the server default. Rows are the model name only,
-// the selected one checkmarked. The chip shows the model only.
-// The sheet's background is Liquid Glass; the list scrolls cleanly
-// with the header fully visible, nothing clipped at the top.
+// The model picker: a compact Liquid Glass card above the
+// composer, models only — no Agent section, the agent stays the
+// server default. Rows are the model name only, the selected
+// one checkmarked, with no provider heading and no scroll line.
+// The chip shows the model only.
 - (void)pickModel {
     OCModelPickerViewController *picker = [[OCModelPickerViewController alloc] initWithSessionID:self.sessionID
                                                                                    currentModelID:self.currentModelID
@@ -1058,13 +1213,14 @@
     };
     // A compact glass card above the composer, like the + attach
     // card — not a full-screen sheet. Slightly wider than the +
-    // card (0.85 vs 0.7) so model names fit; still anchored
-    // bottom-left, height capped by the card, models scrolling
-    // inside.
-    CGFloat bottomOffset = self.view.bounds.size.height - self.composerPill.frame.origin.y + 8;
+    // card (0.85 vs 0.7) so model names fit; its bottom sits
+    // 8 pt above the composer, height capped by the card, models
+    // scrolling inside.
+    [self.view layoutIfNeeded];
     OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:picker
                                                                                          widthFraction:0.85
-                                                                                          bottomOffset:bottomOffset];
+                                                                                            anchorView:self.composerPill
+                                                                                         anchorSpacing:8];
     [self presentViewController:card animated:YES completion:nil];
 }
 
@@ -1083,10 +1239,11 @@
             [strongSelf handleAttachAction:action];
         }];
     };
-    CGFloat bottomOffset = self.view.bounds.size.height - self.composerPill.frame.origin.y + 8;
+    [self.view layoutIfNeeded];
     OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:attach
                                                                                          widthFraction:0.7
-                                                                                          bottomOffset:bottomOffset];
+                                                                                            anchorView:self.composerPill
+                                                                                         anchorSpacing:8];
     [self presentViewController:card animated:YES completion:nil];
 }
 
@@ -1487,8 +1644,8 @@
 
 // A tool call: one compact row — a status mark,
 // the tool name, and its main argument — that opens to show the
-// output. Streaming or running gets a spinner; completed gets a
-// green check; error gets a red cross.
+// output. Streaming or running gets pulsing dots; completed
+// gets a green check; error gets a red cross.
 - (void)configureToolCell:(UITableViewCell *)cell item:(NSDictionary *)item {
     NSString *key = item[@"key"];
     BOOL expanded = [self.expandedKeys containsObject:key];
@@ -1502,10 +1659,7 @@
 
     UIView *statusView = nil;
     if (running) {
-        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-        [spinner startAnimating];
-        spinner.translatesAutoresizingMaskIntoConstraints = NO;
-        statusView = spinner;
+        statusView = [self pulsingDotsViewWithDotSize:4 spacing:3];
     } else {
         UIImageView *mark = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:failed ? @"xmark.circle.fill" : @"checkmark.circle.fill"]];
         mark.tintColor = failed ? [OCTheme error] : [OCTheme success];
