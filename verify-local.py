@@ -402,24 +402,31 @@ for m in ["/api/agent",
           "listAgentsWithCompletion",
           "setAgent:forSession:"]:
     check(f"no picker agent leftover: {m}", m not in blob)
-# The Grok glass card build (2026-12-01): a reusable dark glass
-# card hosting the model picker (models by provider only, no Agent
-# section) and the + button's attach menu; the composer is a glass
-# pill with + / bolt model chip / mic / voice-send buttons, and the
-# thread's bottom inset keeps the latest row above the composer.
+# The Grok glass build (2026-12-01), corrected to real Liquid Glass
+# (2026-12-01, user direction: "use glass", Apple Liquid Glass
+# docs): the composer pill and the + button's attach menu are
+# UIGlassEffect (Liquid Glass, iOS 26+), not a UIVisualEffectView
+# blur and not TermX's custom blur. The Model picker is a proper
+# sheet now, not a glass card; the chip shows the model name only,
+# no bolt icon. The thread's bottom inset keeps the latest row
+# above the composer.
 for m in ["OCGlassCardViewController",
           "OCAttachCardViewController",
+          "UIGlassEffect",
+          "liquidGlassEffect",
           "Camera",
           "Photo or Video",
           "Project file",
           "Paste",
           "updateChatInsets",
           "UIVisualEffectView",
-          "bolt.fill",
           "waveform",
           "/tmp/attachments",
           "sendPrompt:files:toSession:completion:"]:
     check(f"new string present: {m}", m in blob)
+for m in ["UIBlurEffect",
+          "bolt.fill"]:
+    check(f"no blur/bolt leftover: {m}", m not in blob)
 # Attach needs camera + photo usage descriptions in Info.plist.
 check("NSCameraUsageDescription present", bool(info.get('NSCameraUsageDescription')))
 check("NSPhotoLibraryUsageDescription present", bool(info.get('NSPhotoLibraryUsageDescription')))
@@ -500,6 +507,33 @@ check("no 'Linux engine' in location prompts", "Linux engine" not in usage)
 print(f"'Start engine' present: {'Start engine' in blob} "
       f"(expected absent; stateDescription uses other wording)")
 
+# Source checks (this script lives in the repo root): the Model
+# picker rows carry no letter-avatar circle and the picker is a
+# sheet, not a card; the composer chip carries no bolt icon; the
+# glass surfaces use UIGlassEffect.
+import os
+_root = os.path.dirname(os.path.abspath(__file__))
+
+
+def _src(name):
+    with open(os.path.join(_root, name)) as _f:
+        return _f.read()
+
+
+_picker_src = _src("src/OCModelPickerViewController.m")
+_chat_src = _src("src/OCChatViewController.m")
+_card_src = _src("src/OCGlassCardViewController.m")
+_theme_src = _src("src/OCTheme.m")
+check("picker: no avatar circle", "iconCircle" not in _picker_src)
+check("picker: no card sizing", "preferredContentSize" not in _picker_src)
+check("picker: glass background", "liquidGlassEffect" in _picker_src)
+check("picker: sheet title", '"Model"' in _picker_src)
+check("chat: no bolt icon", "bolt.fill" not in _chat_src)
+check("chat: glass composer", "liquidGlassEffect" in _chat_src)
+check("chat: no blur", "UIBlurEffect" not in _chat_src)
+check("chat: picker as sheet", "initWithRootViewController:picker" in _chat_src)
+check("card: glass, not blur", "liquidGlassEffect" in _card_src and "UIBlurEffect" not in _card_src)
+check("theme: glass helper", "UIGlassEffect" in _theme_src)
 print()
 print("RESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

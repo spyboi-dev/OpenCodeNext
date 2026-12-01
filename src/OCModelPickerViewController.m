@@ -2,8 +2,9 @@
 #import "OCModelPickerViewController.h"
 #import "OCServerClient.h"
 #import "OCSettings.h"
+#import "OCTheme.h"
 
-static const CGFloat OCModelPickerRowHeight = 56;
+static const CGFloat OCModelPickerRowHeight = 48;
 
 @interface OCModelPickerViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, copy) NSString *sessionID;
@@ -26,17 +27,40 @@ static const CGFloat OCModelPickerRowHeight = 56;
         _currentProviderID = [providerID copy];
         _providerIDs = @[];
         _modelsByProvider = @{};
-        // A sane card height before the models load; reload
-        // replaces it with the real one.
-        self.preferredContentSize = CGSizeMake(0, 320);
     }
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // Transparent: the glass card behind shows through.
-    self.view.backgroundColor = [UIColor clearColor];
+    self.title = @"Model";
+    // Done is the blue checkmark, like the real OpenCode app.
+    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark.circle.fill"]
+                                                             style:UIBarButtonItemStylePlain
+                                                            target:self
+                                                            action:@selector(doneTapped)];
+    done.tintColor = [UIColor systemBlueColor];
+    self.navigationItem.rightBarButtonItem = done;
+
+    // The sheet's background is Liquid Glass (iOS 26+), not a blur:
+    // the chat behind shows through it. On older iOS there is no
+    // glass; the sheet falls back to the plain screen background.
+    UIVisualEffect *glass = [OCTheme liquidGlassEffect];
+    if (glass) {
+        self.view.backgroundColor = [UIColor clearColor];
+        UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glass];
+        glassView.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:glassView];
+        [NSLayoutConstraint activateConstraints:@[
+            [glassView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+            [glassView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [glassView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [glassView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        ]];
+    } else {
+        self.view.backgroundColor = [OCTheme backgroundBase];
+    }
+
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.backgroundColor = [UIColor clearColor];
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
@@ -46,25 +70,21 @@ static const CGFloat OCModelPickerRowHeight = 56;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.tableView];
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8],
+        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-8],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
     [self reload];
+}
+
+- (void)doneTapped {
+    if (self.dismissHandler) self.dismissHandler();
 }
 
 - (OCServerClient *)client {
     OCSettings *s = [OCSettings shared];
     return [[OCServerClient alloc] initWithServerURL:s.serverURL password:[s serverPassword]];
-}
-
-- (void)updatePreferredContentSize {
-    NSInteger rows = 0;
-    for (NSString *providerID in self.providerIDs) rows += [(NSArray *)self.modelsByProvider[providerID] count];
-    if (!self.providerIDs.count) rows = 1;
-    CGFloat height = rows * OCModelPickerRowHeight + self.providerIDs.count * 30 + 16;
-    self.preferredContentSize = CGSizeMake(0, height);
 }
 
 - (void)reload {
@@ -90,7 +110,6 @@ static const CGFloat OCModelPickerRowHeight = 56;
             strongSelf.modelsByProvider = byProvider;
             strongSelf.providerIDs = order;
         }
-        [strongSelf updatePreferredContentSize];
         [strongSelf.tableView reloadData];
     }];
 }
@@ -120,7 +139,7 @@ static const CGFloat OCModelPickerRowHeight = 56;
     UILabel *label = [[UILabel alloc] init];
     label.text = [title uppercaseString];
     label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    label.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.55];
+    label.textColor = [OCTheme textWeak];
     UIView *wrap = [[UIView alloc] init];
     wrap.backgroundColor = [UIColor clearColor];
     label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -152,8 +171,8 @@ static const CGFloat OCModelPickerRowHeight = 56;
     if (!self.providerIDs.count) {
         UILabel *label = [[UILabel alloc] init];
         label.text = @"Could not load models.";
-        label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
-        label.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+        label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        label.textColor = [OCTheme textWeak];
         label.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:label];
         [NSLayoutConstraint activateConstraints:@[
@@ -171,24 +190,12 @@ static const CGFloat OCModelPickerRowHeight = 56;
     if (![name isKindOfClass:[NSString class]] || !name.length) name = modelID;
     if (![name isKindOfClass:[NSString class]]) name = @"?";
 
-    // Gray circular icon with the model's initial.
-    UIView *iconCircle = [[UIView alloc] init];
-    iconCircle.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.14];
-    iconCircle.layer.cornerRadius = 20;
-    iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
-    [cell.contentView addSubview:iconCircle];
-    UILabel *initial = [[UILabel alloc] init];
-    initial.text = [[name substringToIndex:1] uppercaseString];
-    initial.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
-    initial.textColor = [UIColor whiteColor];
-    initial.textAlignment = NSTextAlignmentCenter;
-    initial.translatesAutoresizingMaskIntoConstraints = NO;
-    [iconCircle addSubview:initial];
-
+    // The row is the model name only — no avatar circle, like the
+    // real OpenCode app. A blue checkmark marks the selected model.
     UILabel *label = [[UILabel alloc] init];
     label.text = name;
-    label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
-    label.textColor = [UIColor whiteColor];
+    label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+    label.textColor = [OCTheme textStrong];
     label.numberOfLines = 1;
     label.lineBreakMode = NSLineBreakByTruncatingTail;
     label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -205,13 +212,7 @@ static const CGFloat OCModelPickerRowHeight = 56;
     }
 
     NSMutableArray *constraints = [NSMutableArray arrayWithArray:@[
-        [iconCircle.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
-        [iconCircle.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [iconCircle.widthAnchor constraintEqualToConstant:40],
-        [iconCircle.heightAnchor constraintEqualToConstant:40],
-        [initial.centerXAnchor constraintEqualToAnchor:iconCircle.centerXAnchor],
-        [initial.centerYAnchor constraintEqualToAnchor:iconCircle.centerYAnchor],
-        [label.leadingAnchor constraintEqualToAnchor:iconCircle.trailingAnchor constant:14],
+        [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
         [label.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
     ]];
     if (check) {
@@ -246,8 +247,8 @@ static const CGFloat OCModelPickerRowHeight = 56;
         [strongSelf.tableView reloadData];
         if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID);
     }];
-    // Tapping a row selects the model and dismisses the card at once;
-    // the switch above still lands through selectionChanged.
+    // Tapping a row selects the model and dismisses the sheet at
+    // once; the switch above still lands through selectionChanged.
     if (self.dismissHandler) self.dismissHandler();
 }
 

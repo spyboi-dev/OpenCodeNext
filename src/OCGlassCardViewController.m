@@ -1,5 +1,6 @@
-// OCGlassCardViewController - a reusable dark glass popup card (see the header).
+// OCGlassCardViewController - a reusable Liquid Glass popup card (see the header).
 #import "OCGlassCardViewController.h"
+#import "OCTheme.h"
 
 static const CGFloat OCGlassCardCornerRadius = 30;
 static const CGFloat OCGlassCardMaxHeightFraction = 0.60;
@@ -38,9 +39,12 @@ static const CGFloat OCGlassCardLeftMargin = 12;
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
 
-    // Dark glass in both light and dark mode, like the reference.
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
-    self.effectView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    // Liquid Glass (iOS 26+): real system glass, not a blur.
+    // On older iOS there is no glass; the card falls back to an
+    // opaque raised surface so the rows stay readable.
+    UIVisualEffect *glass = [OCTheme liquidGlassEffect];
+    self.effectView = [[UIVisualEffectView alloc] initWithEffect:glass];
+    if (!glass) self.effectView.backgroundColor = [OCTheme surfaceRaised];
     self.effectView.layer.cornerRadius = OCGlassCardCornerRadius;
     self.effectView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12].CGColor;
     self.effectView.layer.borderWidth = 1;

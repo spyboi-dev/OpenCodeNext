@@ -7,12 +7,13 @@
 // Models come from GET /api/model [{id, providerID, name}]. The
 // agent stays the server default; it is not picked here.
 //
-// The picker is hosted in the glass card, not a navigation sheet:
-// no nav bar, no Done button — tapping a row dismisses the card
-// (dismissHandler) and the dimming view dismisses it too. Rows are
-// the card's gray circular icon (the model's initial) + bold white
-// name, provider headers as small gray caps labels, a blue
-// checkmark on the selected model.
+// The picker is a proper navigation sheet, not a popup card: a
+// "Model" title with a Done checkmark, provider headers as small
+// gray caps labels, rows are the model name only (no avatar) with
+// a blue checkmark on the selected model. The sheet's background
+// is Liquid Glass (UIGlassEffect, iOS 26+); the list scrolls
+// cleanly with the header fully visible, nothing clipped at the
+// top. Tapping a row or Done dismisses the sheet (dismissHandler).
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN

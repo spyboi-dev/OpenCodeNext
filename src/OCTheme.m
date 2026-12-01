@@ -32,4 +32,10 @@ static UIColor *OCThemeColor(uint32_t light, uint32_t dark) {
 + (UIColor *)error { return OCThemeColor(0xCB321C, 0xE85A5A); }
 + (UIColor *)diffAdd { return OCThemeColor(0x089B00, 0x7AE0A0); }
 + (UIColor *)diffDelete { return OCThemeColor(0xCB321C, 0xE85A5A); }
++ (UIVisualEffect *)liquidGlassEffect {
+    if (@available(iOS 26.0, *)) {
+        return [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+    }
+    return nil;
+}
 @end

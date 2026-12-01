@@ -182,12 +182,14 @@
 
 // The composer, like the reference's: a rounded glass pill
 // (radius 28) with the editor on top and a toolbar row under it —
-// a circular + button, the model chip with a bolt icon, a mic
-// button, and the circular voice/send button on the right. The
-// pill is glass, not opaque: a systemMaterial blur fills it and
-// chat content scrolling behind shows through it blurred, exactly
-// like the reference video. The content views sit on top of the
-// blur effect view, never under it.
+// a circular + button, the model chip (model name and chevron,
+// no icon), a mic button, and the circular voice/send button on
+// the right. The pill is real Liquid Glass (UIGlassEffect, iOS
+// 26+), not a blur: chat content scrolling behind shows through
+// it like the reference video. The content views sit on top of
+// the glass effect view, never under it. On older iOS there is no
+// glass; the pill falls back to an opaque raised surface so the
+// text stays readable.
 - (void)buildComposer {
     self.composerPill = [[UIView alloc] init];
     self.composerPill.backgroundColor = [UIColor clearColor];
@@ -198,7 +200,9 @@
     self.composerPill.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.composerPill];
 
-    self.composerEffectView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    UIVisualEffect *glass = [OCTheme liquidGlassEffect];
+    if (!glass) self.composerPill.backgroundColor = [OCTheme surfaceRaised];
+    self.composerEffectView = [[UIVisualEffectView alloc] initWithEffect:glass];
     self.composerEffectView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.composerPill addSubview:self.composerEffectView];
     [NSLayoutConstraint activateConstraints:@[
@@ -237,7 +241,6 @@
 
     self.modelChipButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.modelChipButton setTitle:[self modelChipTitle] forState:UIControlStateNormal];
-    [self.modelChipButton setImage:[UIImage systemImageNamed:@"bolt.fill"] forState:UIControlStateNormal];
     self.modelChipButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
     [self.modelChipButton setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
     self.modelChipButton.tintColor = [OCTheme textBase];
@@ -1042,11 +1045,13 @@
 
 #pragma mark - Model picker
 
-// The model picker as a glass card: one section per provider with
-// its models, like the real OpenCode app. No Agent section here —
-// the agent stays the server default. The chip shows the model
-// only. The card is screen width minus 32, its bottom 8 pt above
-// the composer pill.
+// The model picker as a proper sheet, like the real OpenCode app:
+// a navigation sheet titled Model with a Done checkmark, one
+// section per provider with its models, no Agent section — the
+// agent stays the server default. Rows are the model name only,
+// the selected one checkmarked. The chip shows the model only.
+// The sheet's background is Liquid Glass; the list scrolls cleanly
+// with the header fully visible, nothing clipped at the top.
 - (void)pickModel {
     OCModelPickerViewController *picker = [[OCModelPickerViewController alloc] initWithSessionID:self.sessionID
                                                                                    currentModelID:self.currentModelID
@@ -1062,12 +1067,8 @@
     picker.dismissHandler = ^{
         [weakSelf dismissViewControllerAnimated:YES completion:nil];
     };
-    CGFloat bottomOffset = self.view.bounds.size.height - self.composerPill.frame.origin.y + 8;
-    CGFloat widthFraction = (self.view.bounds.size.width - 32) / self.view.bounds.size.width;
-    OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:picker
-                                                                                         widthFraction:widthFraction
-                                                                                          bottomOffset:bottomOffset];
-    [self presentViewController:card animated:YES completion:nil];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 #pragma mark - Attach
