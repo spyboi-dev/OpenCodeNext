@@ -179,21 +179,6 @@
     }];
 }
 
-// Agents: GET /api/agent returns [{name, description, mode,
-// hidden}]. The agent is picked in the model picker alongside the
-// model; POST /api/session/:id/agent switches it.
-- (void)listAgentsWithCompletion:(void (^)(NSArray * _Nullable, NSError * _Nullable))completion {
-    [self get:@"/api/agent" completion:^(id json, NSError *error) {
-        completion(error ? nil : [OCServerClient dataArrayFromResponse:json], error);
-    }];
-}
-
-- (void)setAgent:(NSString *)agentID forSession:(NSString *)sessionID
-      completion:(void (^)(NSError * _Nullable))completion {
-    NSString *path = [NSString stringWithFormat:@"/api/session/%@/agent", sessionID];
-    [self post:path body:@{@"agent": agentID ?: @""} completion:^(id json, NSError *error) { (void)json; completion(error); }];
-}
-
 - (void)setModel:(NSString *)modelID providerID:(NSString *)providerID forSession:(NSString *)sessionID
       completion:(void (^)(NSError * _Nullable))completion {
     NSString *path = [NSString stringWithFormat:@"/api/session/%@/model", sessionID];

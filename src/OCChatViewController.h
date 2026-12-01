@@ -28,17 +28,16 @@
 //   slots, opening the matching screen.
 // - Menu: Review changes, Todos, Files, Terminal, Fork session,
 //   Revert — the reference's session actions, in the top bar.
-// - Model picker: a sheet with an Agent section first, then one
-//   section per provider with its models.
+// - Model picker: a sheet with one section per provider with its
+//   models, like the real OpenCode app — no Agent section here.
 //
 // What it talks to: our OpenCode CLI server (opencode serve on
 // 127.0.0.1:4096) directly, through OCServerClient — HTTP Basic
 // auth (user opencode, password from the Keychain) on every call,
 // the same 2.3.0 API the old native chat used (GET/POST
 // /api/session, GET /api/session/:id/message, POST
-// /api/session/:id/prompt, GET /api/model, GET /api/agent, POST
-// /api/session/:id/model, POST /api/session/:id/agent,
-// GET /api/session/:id/todo, GET /api/session/:id/diff, POST
+// /api/session/:id/prompt, GET /api/model, POST
+// /api/session/:id/model, GET /api/session/:id/todo, GET /api/session/:id/diff, POST
 // /api/session/:id/fork, POST /api/session/:id/revert,
 // GET /api/session/:id/permission, GET /api/event SSE).
 // No pairing, no connect screen, no QR, no sign-in.

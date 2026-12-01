@@ -1,4 +1,4 @@
-// OCModelPickerViewController - pick the model and the agent (see the header).
+// OCModelPickerViewController - pick the model, models only (see the header).
 #import "OCModelPickerViewController.h"
 #import "OCServerClient.h"
 #import "OCSettings.h"
@@ -8,9 +8,7 @@
 @property (nonatomic, copy) NSString *sessionID;
 @property (nonatomic, copy, nullable) NSString *currentModelID;
 @property (nonatomic, copy, nullable) NSString *currentProviderID;
-@property (nonatomic, copy, nullable) NSString *currentAgent;
 @property (nonatomic, strong) UITableView *tableView;
-@property (nonatomic, strong) NSArray *agents; // agent dicts
 @property (nonatomic, strong) NSArray *providerIDs; // ordered provider IDs
 @property (nonatomic, strong) NSDictionary *modelsByProvider; // providerID -> model dicts
 @property (nonatomic, assign) BOOL loadFailed;
@@ -20,14 +18,11 @@
 
 - (instancetype)initWithSessionID:(NSString *)sessionID
                   currentModelID:(NSString *)modelID
-                currentProviderID:(NSString *)providerID
-                    currentAgent:(NSString *)agent {
+                currentProviderID:(NSString *)providerID {
     if ((self = [super init])) {
         _sessionID = [sessionID copy];
         _currentModelID = [modelID copy];
         _currentProviderID = [providerID copy];
-        _currentAgent = [agent copy];
-        _agents = @[];
         _providerIDs = @[];
         _modelsByProvider = @{};
         self.title = @"Model";
@@ -67,53 +62,51 @@
 - (void)reload {
     __weak typeof(self) weakSelf = self;
     OCServerClient *client = [self client];
-    [client listAgentsWithCompletion:^(NSArray *agents, NSError *error) {
+    [client listModelsWithCompletion:^(NSArray *models, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (!error) strongSelf.agents = agents ?: @[];
-        [client listModelsWithCompletion:^(NSArray *models, NSError *error2) {
-            if (!strongSelf) return;
-            if (error2) { strongSelf.loadFailed = YES; }
-            else {
-                strongSelf.loadFailed = NO;
-                NSMutableDictionary *byProvider = [NSMutableDictionary dictionary];
-                NSMutableArray *order = [NSMutableArray array];
-                for (NSDictionary *model in models ?: @[]) {
-                    NSString *providerID = model[@"providerID"];
-                    if (![providerID isKindOfClass:[NSString class]]) providerID = @"";
-                    if (!byProvider[providerID]) {
-                        byProvider[providerID] = [NSMutableArray array];
-                        [order addObject:providerID];
-                    }
-                    [byProvider[providerID] addObject:model];
+        if (error) { strongSelf.loadFailed = YES; }
+        else {
+            strongSelf.loadFailed = NO;
+            NSMutableDictionary *byProvider = [NSMutableDictionary dictionary];
+            NSMutableArray *order = [NSMutableArray array];
+            for (NSDictionary *model in models ?: @[]) {
+                NSString *providerID = model[@"providerID"];
+                if (![providerID isKindOfClass:[NSString class]]) providerID = @"";
+                if (!byProvider[providerID]) {
+                    byProvider[providerID] = [NSMutableArray array];
+                    [order addObject:providerID];
                 }
-                strongSelf.modelsByProvider = byProvider;
-                strongSelf.providerIDs = order;
+                [byProvider[providerID] addObject:model];
             }
-            [strongSelf.tableView reloadData];
-        }];
+            strongSelf.modelsByProvider = byProvider;
+            strongSelf.providerIDs = order;
+        }
+        [strongSelf.tableView reloadData];
     }];
 }
 
 #pragma mark - Table
 
-// Section 0 is Agents; the rest are providers, in server order.
+// One section per provider, in server order. A failed load with no
+// models shows a single "Could not load models." row instead.
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return 1 + self.providerIDs.count;
+    if (!self.providerIDs.count && self.loadFailed) return 1;
+    return self.providerIDs.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return @"Agent";
-    NSString *providerID = self.providerIDs[section - 1];
+    if (!self.providerIDs.count) return @"Models";
+    NSString *providerID = self.providerIDs[section];
     return providerID.length ? providerID : @"Models";
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return MAX(1, (NSInteger)self.agents.count);
-    return [(NSArray *)self.modelsByProvider[self.providerIDs[section - 1]] count];
+    if (!self.providerIDs.count) return 1;
+    return [(NSArray *)self.modelsByProvider[self.providerIDs[section]] count];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -123,26 +116,14 @@
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellID];
         cell.backgroundColor = [OCTheme surfaceRaised];
     }
-    if (indexPath.section == 0) {
-        if (!self.agents.count) {
-            cell.textLabel.text = self.loadFailed ? @"Could not load agents." : @"No agents on this server.";
-            cell.textLabel.textColor = [OCTheme textWeak];
-            cell.detailTextLabel.text = nil;
-            cell.accessoryType = UITableViewCellAccessoryNone;
-            return cell;
-        }
-        NSDictionary *agent = self.agents[indexPath.row];
-        NSString *name = agent[@"name"];
-        if (![name isKindOfClass:[NSString class]]) name = @"?";
-        cell.textLabel.text = name;
-        cell.textLabel.textColor = [OCTheme textStrong];
-        NSString *desc = agent[@"description"];
-        cell.detailTextLabel.text = [desc isKindOfClass:[NSString class]] ? desc : nil;
-        cell.detailTextLabel.textColor = [OCTheme textBase];
-        cell.accessoryType = [name isEqualToString:self.currentAgent ?: @""] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    if (!self.providerIDs.count) {
+        cell.textLabel.text = @"Could not load models.";
+        cell.textLabel.textColor = [OCTheme textWeak];
+        cell.detailTextLabel.text = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    NSArray *models = self.modelsByProvider[self.providerIDs[indexPath.section - 1]];
+    NSArray *models = self.modelsByProvider[self.providerIDs[indexPath.section]];
     NSDictionary *model = models[indexPath.row];
     NSString *modelID = model[@"id"] ?: model[@"modelID"];
     NSString *providerID = model[@"providerID"];
@@ -159,22 +140,9 @@
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (!self.providerIDs.count) return;
     __weak typeof(self) weakSelf = self;
-    if (indexPath.section == 0) {
-        if (!self.agents.count) return;
-        NSDictionary *agent = self.agents[indexPath.row];
-        NSString *name = agent[@"name"];
-        if (![name isKindOfClass:[NSString class]]) return;
-        [[self client] setAgent:name forSession:self.sessionID completion:^(NSError *error) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || error) return;
-            strongSelf.currentAgent = name;
-            [strongSelf.tableView reloadData];
-            if (strongSelf.selectionChanged) strongSelf.selectionChanged(strongSelf.currentModelID, strongSelf.currentProviderID, name);
-        }];
-        return;
-    }
-    NSArray *models = self.modelsByProvider[self.providerIDs[indexPath.section - 1]];
+    NSArray *models = self.modelsByProvider[self.providerIDs[indexPath.section]];
     NSDictionary *model = models[indexPath.row];
     NSString *modelID = model[@"id"] ?: model[@"modelID"];
     NSString *providerID = model[@"providerID"];
@@ -185,7 +153,7 @@
         strongSelf.currentModelID = modelID;
         strongSelf.currentProviderID = providerID;
         [strongSelf.tableView reloadData];
-        if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID, strongSelf.currentAgent);
+        if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID);
     }];
 }
 

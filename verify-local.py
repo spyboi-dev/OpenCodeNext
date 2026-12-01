@@ -373,7 +373,7 @@ for m in ["OCChatViewController",
           "Choose a model"]:
     check(f"new string present: {m}", m in blob)
 # The OpenCode Mobile UI adapt (2026-12-01): Porcelain theme,
-# Todos sheet, Changes review, model/agent picker, Terminal,
+# Todos sheet, Changes review, model picker, Terminal,
 # session menu (Fork/Revert) and the pills above the composer.
 # The reference's screens were rebuilt natively; no OpenCode
 # Mobile code is in the binary.
@@ -392,6 +392,16 @@ for m in ["OCTheme",
           "Revert changes?",
           "Unrevert"]:
     check(f"new string present: {m}", m in blob)
+# The Model picker's Agent section is gone (2026-12-01, user
+# direction: the real OpenCode app's Model picker has no Agent
+# section — models by provider only, selected one checkmarked).
+# The picker no longer calls GET /api/agent or POST
+# /api/session/:id/agent; the agent stays the server default.
+for m in ["/api/agent",
+          "/api/session/%@/agent",
+          "listAgentsWithCompletion",
+          "setAgent:forSession:"]:
+    check(f"no picker agent leftover: {m}", m not in blob)
 for m in ["OCT3WebViewController",
           "Could not load the t3 UI",
           "t3-pairing-url",

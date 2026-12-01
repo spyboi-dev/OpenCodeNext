@@ -33,7 +33,6 @@
 @property (nonatomic, strong) NSMutableSet *expandedUserKeys; // keys of unfolded user bubbles
 @property (nonatomic, copy, nullable) NSString *currentModelID;
 @property (nonatomic, copy, nullable) NSString *currentProviderID;
-@property (nonatomic, copy, nullable) NSString *currentAgent;
 @property (nonatomic, assign) BOOL loadError;
 @property (nonatomic, strong) UIView *pillsContainer;
 @property (nonatomic, strong) UIStackView *pillsStack;
@@ -66,7 +65,6 @@
         } else if ([model isKindOfClass:[NSString class]]) {
             _currentModelID = model;
         }
-        if ([session[@"agent"] isKindOfClass:[NSString class]]) _currentAgent = session[@"agent"];
     }
     return self;
 }
@@ -150,18 +148,6 @@
 
     [self reloadMessages];
     [self refreshPills];
-    // The session dict from the list may not carry the agent; the
-    // session itself does. Refresh the chip once it answers.
-    __weak typeof(self) weakSelf = self;
-    [[self serverClient] fetchSession:self.sessionID completion:^(NSDictionary *session, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || error || !session) return;
-        NSString *agent = session[@"agent"];
-        if ([agent isKindOfClass:[NSString class]] && agent.length) {
-            strongSelf.currentAgent = agent;
-            [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
-        }
-    }];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -419,7 +405,6 @@
 
 - (NSString *)modelChipTitle {
     NSString *name = self.currentModelID.length ? self.currentModelID : @"Choose a model";
-    if (self.currentAgent.length) name = [name stringByAppendingFormat:@" · %@", self.currentAgent];
     return [name stringByAppendingString:@"  ⌄"];
 }
 
@@ -873,20 +858,19 @@
 
 #pragma mark - Model picker
 
-// The model/agent picker sheet: an Agent section first, then one
-// section per provider. The chip shows the model and the agent.
+// The model picker sheet: one section per provider with its
+// models, like the real OpenCode app. No Agent section here — the
+// agent stays the server default. The chip shows the model only.
 - (void)pickModel {
     OCModelPickerViewController *picker = [[OCModelPickerViewController alloc] initWithSessionID:self.sessionID
                                                                                    currentModelID:self.currentModelID
-                                                                                 currentProviderID:self.currentProviderID
-                                                                                     currentAgent:self.currentAgent];
+                                                                                 currentProviderID:self.currentProviderID];
     __weak typeof(self) weakSelf = self;
-    picker.selectionChanged = ^(NSString *modelID, NSString *providerID, NSString *agent) {
+    picker.selectionChanged = ^(NSString *modelID, NSString *providerID) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf.currentModelID = modelID;
         strongSelf.currentProviderID = providerID;
-        strongSelf.currentAgent = agent;
         [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
