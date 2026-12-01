@@ -33,9 +33,13 @@ static UIColor *OCThemeColor(uint32_t light, uint32_t dark) {
 + (UIColor *)diffAdd { return OCThemeColor(0x089B00, 0x7AE0A0); }
 + (UIColor *)diffDelete { return OCThemeColor(0xCB321C, 0xE85A5A); }
 + (UIVisualEffect *)liquidGlassEffect {
-    if (@available(iOS 26.0, *)) {
-        return [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
-    }
-    return nil;
+    // Runtime class check, not @available: @available needs the
+    // availability runtime symbol, which this link does not provide.
+    // On older iOS the class is missing and this returns nil.
+    if (!NSClassFromString(@"UIGlassEffect")) return nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+    return [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+#pragma clang diagnostic pop
 }
 @end
