@@ -152,8 +152,20 @@
 
 - (void)sendPrompt:(NSString *)text toSession:(NSString *)sessionID
         completion:(void (^)(NSDictionary * _Nullable, NSError * _Nullable))completion {
+    [self sendPrompt:text files:nil toSession:sessionID completion:completion];
+}
+
+// The prompt body accepts {text, files: [{uri, name}]} (verified
+// against pinned OpenCode 2.3.0): attached files ride along with
+// the message. Phone-local files are uploaded to the guest first
+// and referenced as file:// URIs; guest project files need no
+// upload, their guest path is the URI.
+- (void)sendPrompt:(NSString *)text files:(nullable NSArray<NSDictionary *> *)files toSession:(NSString *)sessionID
+        completion:(void (^)(NSDictionary * _Nullable, NSError * _Nullable))completion {
     NSString *path = [NSString stringWithFormat:@"/api/session/%@/prompt", sessionID];
-    [self post:path body:@{@"text": text ?: @""} completion:^(id json, NSError *error) {
+    NSMutableDictionary *body = [NSMutableDictionary dictionaryWithDictionary:@{@"text": text ?: @""}];
+    if (files.count) body[@"files"] = files;
+    [self post:path body:body completion:^(id json, NSError *error) {
         NSDictionary *message = nil;
         if ([json isKindOfClass:[NSDictionary class]] && [json[@"data"] isKindOfClass:[NSDictionary class]]) message = json[@"data"];
         completion(message, error);

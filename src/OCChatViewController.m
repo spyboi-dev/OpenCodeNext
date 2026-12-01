@@ -9,17 +9,28 @@
 #import "OCChangesViewController.h"
 #import "OCFilesViewController.h"
 #import "OCTerminalViewController.h"
+#import "OCGlassCardViewController.h"
+#import "OCAttachCardViewController.h"
+#import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-@interface OCChatViewController () <UITableViewDataSource, UITableViewDelegate, OCServerEventDelegate, UITextViewDelegate>
+@interface OCChatViewController () <UITableViewDataSource, UITableViewDelegate, OCServerEventDelegate, UITextViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) NSDictionary *session;
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UIView *composerPill;
+@property (nonatomic, strong) UIVisualEffectView *composerEffectView;
 @property (nonatomic, strong) UITextView *composer;
 @property (nonatomic, strong) UILabel *composerPlaceholder;
 @property (nonatomic, strong) NSLayoutConstraint *composerHeightConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *composerBottomConstraint;
+@property (nonatomic, strong) UIButton *attachButton;
 @property (nonatomic, strong) UIButton *modelChipButton;
+@property (nonatomic, strong) UIButton *micButton;
 @property (nonatomic, strong) UIButton *sendButton;
+@property (nonatomic, strong) UIView *attachmentsContainer;
+@property (nonatomic, strong) UIStackView *attachmentsStack;
+@property (nonatomic, strong) NSLayoutConstraint *attachmentsHeightConstraint;
+@property (nonatomic, strong) NSMutableArray *pendingAttachments; // @{@"uri", @"name"}
 @property (nonatomic, strong) UIView *errorBanner;
 @property (nonatomic, strong) UILabel *errorBannerLabel;
 @property (nonatomic, assign) NSInteger errorBannerToken;
@@ -53,6 +64,7 @@
         _session = session;
         _displayItems = @[];
         _pendingPermissions = @[];
+        _pendingAttachments = [NSMutableArray array];
         _expandedKeys = [NSMutableSet set];
         _expandedUserKeys = [NSMutableSet set];
         self.hidesBottomBarWhenPushed = YES;
@@ -97,7 +109,9 @@
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
-    // The list must not sit under the floating composer pill.
+    // The list runs to the bottom of the screen, under the floating
+    // glass composer: content passes behind the glass by design,
+    // and updateChatInsets keeps the latest row above the composer.
     self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 16, 0);
     [self.view addSubview:self.tableView];
 
@@ -128,16 +142,20 @@
 
     [self buildComposer];
     [self buildPills];
+    [self buildAttachmentsStrip];
     [self buildSessionMenu];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.tableView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.pillsContainer.topAnchor constant:-8],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [self.pillsContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.pillsContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.pillsContainer.bottomAnchor constraintEqualToAnchor:self.composerPill.topAnchor constant:-8],
+        [self.pillsContainer.bottomAnchor constraintEqualToAnchor:self.attachmentsContainer.topAnchor constant:-8],
+        [self.attachmentsContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.attachmentsContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.attachmentsContainer.bottomAnchor constraintEqualToAnchor:self.composerPill.topAnchor constant:-8],
         [self.errorBanner.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
         [self.errorBanner.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
         [self.errorBanner.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
@@ -162,17 +180,34 @@
     [self stopPolling];
 }
 
-// OpenCode Mobile's composer: a floating pill (radius 18,
-// bordered) with the editor on top and a toolbar row under it —
-// model chip on the left, circular send/stop button on the right.
+// The composer, like the reference's: a rounded glass pill
+// (radius 28) with the editor on top and a toolbar row under it —
+// a circular + button, the model chip with a bolt icon, a mic
+// button, and the circular voice/send button on the right. The
+// pill is glass, not opaque: a systemMaterial blur fills it and
+// chat content scrolling behind shows through it blurred, exactly
+// like the reference video. The content views sit on top of the
+// blur effect view, never under it.
 - (void)buildComposer {
     self.composerPill = [[UIView alloc] init];
-    self.composerPill.backgroundColor = [OCTheme surfaceRaised];
+    self.composerPill.backgroundColor = [UIColor clearColor];
     self.composerPill.layer.borderColor = [OCTheme borderWeak].CGColor;
     self.composerPill.layer.borderWidth = 1;
-    self.composerPill.layer.cornerRadius = OCThemeRadiusLarge;
+    self.composerPill.layer.cornerRadius = 28;
+    self.composerPill.clipsToBounds = YES;
     self.composerPill.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.composerPill];
+
+    self.composerEffectView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    self.composerEffectView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.composerPill addSubview:self.composerEffectView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.composerEffectView.topAnchor constraintEqualToAnchor:self.composerPill.topAnchor],
+        [self.composerEffectView.leadingAnchor constraintEqualToAnchor:self.composerPill.leadingAnchor],
+        [self.composerEffectView.trailingAnchor constraintEqualToAnchor:self.composerPill.trailingAnchor],
+        [self.composerEffectView.bottomAnchor constraintEqualToAnchor:self.composerPill.bottomAnchor],
+    ]];
+    UIView *content = self.composerEffectView.contentView;
 
     self.composer = [[UITextView alloc] init];
     self.composer.backgroundColor = [UIColor clearColor];
@@ -182,30 +217,47 @@
     self.composer.scrollEnabled = NO;
     self.composer.textContainerInset = UIEdgeInsetsMake(10, 6, 2, 6);
     self.composer.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.composerPill addSubview:self.composer];
+    [content addSubview:self.composer];
 
     self.composerPlaceholder = [[UILabel alloc] init];
     self.composerPlaceholder.text = @"Ask anything";
     self.composerPlaceholder.font = [UIFont systemFontOfSize:16];
     self.composerPlaceholder.textColor = [OCTheme textBase];
     self.composerPlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.composerPill addSubview:self.composerPlaceholder];
+    [content addSubview:self.composerPlaceholder];
+
+    self.attachButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.attachButton setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
+    self.attachButton.tintColor = [OCTheme textStrong];
+    self.attachButton.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+    self.attachButton.layer.cornerRadius = 16;
+    [self.attachButton addTarget:self action:@selector(attachButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.attachButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:self.attachButton];
 
     self.modelChipButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.modelChipButton setTitle:[self modelChipTitle] forState:UIControlStateNormal];
+    [self.modelChipButton setImage:[UIImage systemImageNamed:@"bolt.fill"] forState:UIControlStateNormal];
     self.modelChipButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
     [self.modelChipButton setTitleColor:[OCTheme textBase] forState:UIControlStateNormal];
+    self.modelChipButton.tintColor = [OCTheme textBase];
     self.modelChipButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
     [self.modelChipButton addTarget:self action:@selector(pickModel) forControlEvents:UIControlEventTouchUpInside];
     self.modelChipButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.composerPill addSubview:self.modelChipButton];
+    [content addSubview:self.modelChipButton];
+
+    self.micButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.micButton setImage:[UIImage systemImageNamed:@"mic"] forState:UIControlStateNormal];
+    self.micButton.tintColor = [OCTheme textBase];
+    self.micButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:self.micButton];
 
     self.sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.sendButton.backgroundColor = [OCTheme buttonPrimary];
     self.sendButton.layer.cornerRadius = 16;
     self.sendButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.sendButton addTarget:self action:@selector(sendTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.composerPill addSubview:self.sendButton];
+    [content addSubview:self.sendButton];
     [self updateSendButton];
 
     // One line tall to start; grows with the text to four lines.
@@ -215,22 +267,117 @@
         [self.composerPill.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
         [self.composerPill.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
         self.composerBottomConstraint,
-        [self.composer.topAnchor constraintEqualToAnchor:self.composerPill.topAnchor constant:6],
-        [self.composer.leadingAnchor constraintEqualToAnchor:self.composerPill.leadingAnchor constant:10],
-        [self.composer.trailingAnchor constraintEqualToAnchor:self.composerPill.trailingAnchor constant:-10],
+        [self.composer.topAnchor constraintEqualToAnchor:content.topAnchor constant:6],
+        [self.composer.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10],
+        [self.composer.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-10],
         self.composerHeightConstraint,
         [self.composerPlaceholder.leadingAnchor constraintEqualToAnchor:self.composer.leadingAnchor constant:11],
         [self.composerPlaceholder.centerYAnchor constraintEqualToAnchor:self.composer.centerYAnchor],
-        [self.modelChipButton.topAnchor constraintEqualToAnchor:self.composer.bottomAnchor constant:2],
-        [self.modelChipButton.leadingAnchor constraintEqualToAnchor:self.composerPill.leadingAnchor constant:20],
-        [self.modelChipButton.trailingAnchor constraintLessThanOrEqualToAnchor:self.sendButton.leadingAnchor constant:-8],
-        [self.modelChipButton.bottomAnchor constraintEqualToAnchor:self.composerPill.bottomAnchor constant:-10],
+        [self.attachButton.topAnchor constraintEqualToAnchor:self.composer.bottomAnchor constant:2],
+        [self.attachButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
+        [self.attachButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
+        [self.attachButton.widthAnchor constraintEqualToConstant:32],
+        [self.attachButton.heightAnchor constraintEqualToConstant:32],
+        [self.modelChipButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
+        [self.modelChipButton.leadingAnchor constraintEqualToAnchor:self.attachButton.trailingAnchor constant:4],
+        [self.modelChipButton.trailingAnchor constraintLessThanOrEqualToAnchor:self.micButton.leadingAnchor constant:-8],
         [self.modelChipButton.heightAnchor constraintEqualToConstant:32],
-        [self.sendButton.centerYAnchor constraintEqualToAnchor:self.modelChipButton.centerYAnchor],
-        [self.sendButton.trailingAnchor constraintEqualToAnchor:self.composerPill.trailingAnchor constant:-12],
+        [self.micButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
+        [self.micButton.trailingAnchor constraintEqualToAnchor:self.sendButton.leadingAnchor constant:-4],
+        [self.micButton.widthAnchor constraintEqualToConstant:32],
+        [self.micButton.heightAnchor constraintEqualToConstant:32],
+        [self.sendButton.centerYAnchor constraintEqualToAnchor:self.attachButton.centerYAnchor],
+        [self.sendButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
         [self.sendButton.widthAnchor constraintEqualToConstant:32],
         [self.sendButton.heightAnchor constraintEqualToConstant:32],
     ]];
+}
+
+// The pending-attachments strip: small chips with a remove (x),
+// above the composer pill and below the pills, only when there is
+// something attached. The inset measured to the pills' top already
+// covers it.
+- (void)buildAttachmentsStrip {
+    self.attachmentsContainer = [[UIView alloc] init];
+    self.attachmentsContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    self.attachmentsContainer.hidden = YES;
+    [self.view addSubview:self.attachmentsContainer];
+
+    self.attachmentsStack = [[UIStackView alloc] init];
+    self.attachmentsStack.axis = UILayoutConstraintAxisHorizontal;
+    self.attachmentsStack.spacing = 8;
+    self.attachmentsStack.alignment = UIStackViewAlignmentCenter;
+    self.attachmentsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.attachmentsContainer addSubview:self.attachmentsStack];
+
+    self.attachmentsHeightConstraint = [self.attachmentsContainer.heightAnchor constraintEqualToConstant:0];
+    [NSLayoutConstraint activateConstraints:@[
+        self.attachmentsHeightConstraint,
+        [self.attachmentsStack.leadingAnchor constraintEqualToAnchor:self.attachmentsContainer.leadingAnchor constant:16],
+        [self.attachmentsStack.trailingAnchor constraintLessThanOrEqualToAnchor:self.attachmentsContainer.trailingAnchor constant:-16],
+        [self.attachmentsStack.centerYAnchor constraintEqualToAnchor:self.attachmentsContainer.centerYAnchor],
+        [self.attachmentsStack.heightAnchor constraintEqualToConstant:28],
+    ]];
+}
+
+- (void)updateAttachmentsStrip {
+    for (UIView *v in self.attachmentsStack.arrangedSubviews) {
+        [self.attachmentsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    for (NSInteger i = 0; i < (NSInteger)self.pendingAttachments.count; i++) {
+        [self.attachmentsStack addArrangedSubview:[self attachmentChipWithName:self.pendingAttachments[i][@"name"] index:i]];
+    }
+    BOOL any = self.pendingAttachments.count > 0;
+    self.attachmentsHeightConstraint.constant = any ? 36 : 0;
+    self.attachmentsContainer.hidden = !any;
+    [self updateChatInsets];
+}
+
+- (UIView *)attachmentChipWithName:(NSString *)name index:(NSInteger)index {
+    UIView *chip = [[UIView alloc] init];
+    chip.backgroundColor = [OCTheme surfaceRaised];
+    chip.layer.borderColor = [OCTheme borderWeak].CGColor;
+    chip.layer.borderWidth = 1;
+    chip.layer.cornerRadius = 14;
+    chip.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *label = [[UILabel alloc] init];
+    label.text = name;
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    label.textColor = [OCTheme textStrong];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [chip addSubview:label];
+    UIButton *remove = [UIButton buttonWithType:UIButtonTypeSystem];
+    [remove setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    remove.tintColor = [OCTheme textBase];
+    remove.tag = index;
+    [remove addTarget:self action:@selector(removeAttachmentTapped:) forControlEvents:UIControlEventTouchUpInside];
+    remove.translatesAutoresizingMaskIntoConstraints = NO;
+    [chip addSubview:remove];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:chip.leadingAnchor constant:12],
+        [label.centerYAnchor constraintEqualToAnchor:chip.centerYAnchor],
+        [label.widthAnchor constraintLessThanOrEqualToConstant:180],
+        [remove.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:6],
+        [remove.trailingAnchor constraintEqualToAnchor:chip.trailingAnchor constant:-8],
+        [remove.centerYAnchor constraintEqualToAnchor:chip.centerYAnchor],
+        [remove.widthAnchor constraintEqualToConstant:16],
+        [remove.heightAnchor constraintEqualToConstant:16],
+        [chip.heightAnchor constraintEqualToConstant:28],
+    ]];
+    return chip;
+}
+
+- (void)removeAttachmentTapped:(UIButton *)sender {
+    NSInteger index = sender.tag;
+    if (index < 0 || index >= (NSInteger)self.pendingAttachments.count) return;
+    [self.pendingAttachments removeObjectAtIndex:index];
+    [self updateAttachmentsStrip];
+}
+
+- (void)addPendingAttachmentWithURI:(NSString *)uri name:(NSString *)name {
+    [self.pendingAttachments addObject:@{@"uri": uri ?: @"", @"name": name ?: @"file"}];
+    [self updateAttachmentsStrip];
 }
 
 // The session menu: Review changes, Todos, Files, Terminal,
@@ -342,6 +489,7 @@
     self.changesPill.hidden = !hasChanges;
     self.pillsHeightConstraint.constant = (needsYou || hasTodos || hasChanges) ? 36 : 0;
     self.pillsContainer.hidden = !(needsYou || hasTodos || hasChanges);
+    [self updateChatInsets];
 }
 
 - (void)scrollToFirstPermission {
@@ -408,12 +556,15 @@
     return [name stringByAppendingString:@"  ⌄"];
 }
 
-// The send button: a filled circle with an up arrow. While a
-// reply is in flight it shows a stop square instead.
+// The send button: a filled circle. While a reply is in flight
+// it shows a stop square; with text it shows an up arrow; empty
+// it shows a waveform glyph (layout only, like the reference).
 - (void)updateSendButton {
     UIImage *icon = nil;
     if (self.waitingForReply) {
         icon = [UIImage systemImageNamed:@"stop.fill"];
+    } else if (![self.composer.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length) {
+        icon = [UIImage systemImageNamed:@"waveform"];
     } else {
         icon = [UIImage systemImageNamed:@"arrow.up"];
     }
@@ -447,6 +598,30 @@
     wanted = MAX(wanted, 40);
     self.composerHeightConstraint.constant = wanted;
     textView.scrollEnabled = contentHeight > lineHeight * 4 + 12;
+    [self updateSendButton];
+    [self updateChatInsets];
+}
+
+// The thread runs under the floating glass composer, so its
+// bottom inset is the distance from the top of the pills container
+// to the bottom of the screen, plus 8. That covers the composer
+// height, the pills height, the attach strip, and the bottom safe
+// area — and it grows to include the keyboard when it is up,
+// because the composer and pills move up with it. Recomputed on
+// every layout pass and after anything above the composer changes
+// height, so the latest row always stays reachable above the
+// composer and a swipe up can reach the very latest content.
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateChatInsets];
+}
+
+- (void)updateChatInsets {
+    if (!self.pillsContainer || !self.pillsContainer.frame.origin.y) return;
+    CGFloat bottom = self.view.bounds.size.height - self.pillsContainer.frame.origin.y + 8;
+    UIEdgeInsets inset = UIEdgeInsetsMake(0, 0, bottom, 0);
+    self.tableView.contentInset = inset;
+    self.tableView.scrollIndicatorInsets = inset;
 }
 
 #pragma mark - Messages
@@ -803,14 +978,22 @@
 #pragma mark - Send / stop
 
 - (void)sendPromptText:(NSString *)text {
+    [self sendPromptText:text files:nil];
+}
+
+- (void)sendPromptText:(NSString *)text files:(nullable NSArray *)files {
     if (!text.length || self.waitingForReply) return;
     [self startPolling];
-    [[self serverClient] sendPrompt:text toSession:self.sessionID completion:^(NSDictionary *message, NSError *error) {
+    [[self serverClient] sendPrompt:text files:files.count ? files : nil toSession:self.sessionID completion:^(NSDictionary *message, NSError *error) {
         (void)message;
         if (error) {
             [self stopPolling];
             [self showError:error];
             return;
+        }
+        if (files.count) {
+            [self.pendingAttachments removeObjectsInArray:files];
+            [self updateAttachmentsStrip];
         }
         [self reloadMessages];
     }];
@@ -823,10 +1006,11 @@
     if (self.waitingForReply) { [self stopTapped]; return; }
     NSString *text = [self.composer.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!text.length) { [self.composer becomeFirstResponder]; return; }
+    NSArray *files = [self.pendingAttachments copy];
     self.composer.text = @"";
     [self textViewDidChange:self.composer];
     [self.composer resignFirstResponder];
-    [self sendPromptText:text];
+    [self sendPromptText:text files:files];
 }
 
 - (void)stopTapped {
@@ -858,9 +1042,11 @@
 
 #pragma mark - Model picker
 
-// The model picker sheet: one section per provider with its
-// models, like the real OpenCode app. No Agent section here — the
-// agent stays the server default. The chip shows the model only.
+// The model picker as a glass card: one section per provider with
+// its models, like the real OpenCode app. No Agent section here —
+// the agent stays the server default. The chip shows the model
+// only. The card is screen width minus 32, its bottom 8 pt above
+// the composer pill.
 - (void)pickModel {
     OCModelPickerViewController *picker = [[OCModelPickerViewController alloc] initWithSessionID:self.sessionID
                                                                                    currentModelID:self.currentModelID
@@ -873,8 +1059,187 @@
         strongSelf.currentProviderID = providerID;
         [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
-    [self presentViewController:nav animated:YES completion:nil];
+    picker.dismissHandler = ^{
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    };
+    CGFloat bottomOffset = self.view.bounds.size.height - self.composerPill.frame.origin.y + 8;
+    CGFloat widthFraction = (self.view.bounds.size.width - 32) / self.view.bounds.size.width;
+    OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:picker
+                                                                                         widthFraction:widthFraction
+                                                                                          bottomOffset:bottomOffset];
+    [self presentViewController:card animated:YES completion:nil];
+}
+
+#pragma mark - Attach
+
+// The + button's attach card: a glass card, ~70% wide, its bottom
+// 8 pt above the composer pill. The card picks the action; the
+// pickers run from here once the card is dismissed.
+- (void)attachButtonTapped {
+    OCAttachCardViewController *attach = [[OCAttachCardViewController alloc] init];
+    __weak typeof(self) weakSelf = self;
+    attach.selectionHandler = ^(NSString *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf dismissViewControllerAnimated:YES completion:^{
+            [strongSelf handleAttachAction:action];
+        }];
+    };
+    CGFloat bottomOffset = self.view.bounds.size.height - self.composerPill.frame.origin.y + 8;
+    OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:attach
+                                                                                         widthFraction:0.7
+                                                                                          bottomOffset:bottomOffset];
+    [self presentViewController:card animated:YES completion:nil];
+}
+
+- (void)handleAttachAction:(NSString *)action {
+    if ([action isEqualToString:@"Camera"]) {
+        [self presentCameraPicker];
+    } else if ([action isEqualToString:@"Photo or Video"]) {
+        [self presentPhotoPicker];
+    } else if ([action isEqualToString:@"Files"]) {
+        [self presentDocumentPicker];
+    } else if ([action isEqualToString:@"Project file"]) {
+        [self presentProjectFilePicker];
+    } else if ([action isEqualToString:@"Paste"]) {
+        [self pasteIntoComposer];
+    }
+}
+
+// Phone-local files are uploaded to the guest first, then
+// referenced as file:// URIs; guest project files need no upload.
+- (void)uploadAttachmentData:(NSData *)data name:(NSString *)name {
+    if (!data.length) return;
+    NSString *safeName = [name stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    if (!safeName.length) safeName = @"file";
+    NSString *guestPath = [@"/tmp/attachments" stringByAppendingPathComponent:safeName];
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] writeFileAtPath:guestPath content:data completion:^(NSString *resolvedPath, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error || !resolvedPath.length) {
+            [strongSelf showError:error ?: [NSError errorWithDomain:@"OC" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Could not attach that file"}]];
+            return;
+        }
+        [strongSelf addPendingAttachmentWithURI:[@"file://" stringByAppendingString:resolvedPath] name:name];
+    }];
+}
+
+- (void)presentCameraPicker {
+    if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeCamera]) {
+        [self showError:[NSError errorWithDomain:@"OC" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Camera is not available on this device"}]];
+        return;
+    }
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypeCamera;
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
+    UIImage *image = info[UIImagePickerControllerOriginalImage];
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (!image) return;
+    NSData *jpeg = UIImageJPEGRepresentation(image, 0.85);
+    if (!jpeg.length) return;
+    NSString *name = [NSString stringWithFormat:@"IMG-%lld.jpg", (long long)[[NSDate date] timeIntervalSince1970]];
+    [self uploadAttachmentData:jpeg name:name];
+}
+
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)presentPhotoPicker {
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.selectionLimit = 1;
+    config.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[[PHPickerFilter imagesFilter], [PHPickerFilter videosFilter]]];
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *result = results.firstObject;
+    if (!result) return;
+    NSItemProvider *provider = result.itemProvider;
+    NSString *name = provider.suggestedName;
+    if (![name isKindOfClass:[NSString class]] || !name.length) {
+        name = [NSString stringWithFormat:@"photo-%lld", (long long)[[NSDate date] timeIntervalSince1970]];
+    }
+    if ([provider canLoadObjectOfClass:[UIImage class]]) {
+        [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
+            if (error || ![object isKindOfClass:[UIImage class]]) return;
+            NSData *jpeg = UIImageJPEGRepresentation((UIImage *)object, 0.85);
+            if (!jpeg.length) return;
+            NSString *fileName = name;
+            if (!fileName.pathExtension.length) fileName = [fileName stringByAppendingPathExtension:@"jpg"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self uploadAttachmentData:jpeg name:fileName];
+            });
+        }];
+    } else if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+        [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier completionHandler:^(NSURL *url, NSError *error) {
+            if (error || !url) return;
+            NSData *data = [NSData dataWithContentsOfURL:url];
+            if (!data.length) return;
+            NSString *fileName = name;
+            if (!fileName.pathExtension.length) fileName = [fileName stringByAppendingPathExtension:@"mov"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self uploadAttachmentData:data name:fileName];
+            });
+        }];
+    }
+}
+
+- (void)presentDocumentPicker {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    BOOL access = [url startAccessingSecurityScopedResource];
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (access) [url stopAccessingSecurityScopedResource];
+    if (!data.length) return;
+    [self uploadAttachmentData:data name:url.lastPathComponent ?: @"file"];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
+}
+
+- (void)presentProjectFilePicker {
+    OCFilesViewController *files = [[OCFilesViewController alloc] init];
+    files.pickMode = YES;
+    __weak typeof(self) weakSelf = self;
+    files.selectionHandler = ^(NSString *guestPath) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf.navigationController popToViewController:strongSelf animated:YES];
+        [strongSelf addPendingAttachmentWithURI:[@"file://" stringByAppendingString:guestPath]
+                                           name:guestPath.lastPathComponent ?: @"file"];
+    };
+    [self.navigationController pushViewController:files animated:YES];
+}
+
+- (void)pasteIntoComposer {
+    NSString *text = [UIPasteboard generalPasteboard].string;
+    if (!text.length) return;
+    NSRange selected = self.composer.selectedRange;
+    NSString *current = self.composer.text ?: @"";
+    NSUInteger loc = MIN(selected.location, current.length);
+    NSUInteger len = MIN(selected.length, current.length - loc);
+    self.composer.text = [current stringByReplacingCharactersInRange:NSMakeRange(loc, len) withString:text];
+    self.composer.selectedRange = NSMakeRange(loc + text.length, 0);
+    [self textViewDidChange:self.composer];
+    [self.composer becomeFirstResponder];
 }
 
 #pragma mark - Permissions

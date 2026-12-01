@@ -2,7 +2,8 @@
 #import "OCModelPickerViewController.h"
 #import "OCServerClient.h"
 #import "OCSettings.h"
-#import "OCTheme.h"
+
+static const CGFloat OCModelPickerRowHeight = 56;
 
 @interface OCModelPickerViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, copy) NSString *sessionID;
@@ -25,38 +26,45 @@
         _currentProviderID = [providerID copy];
         _providerIDs = @[];
         _modelsByProvider = @{};
-        self.title = @"Model";
+        // A sane card height before the models load; reload
+        // replaces it with the real one.
+        self.preferredContentSize = CGSizeMake(0, 320);
     }
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [OCTheme backgroundBase];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(doneTapped)];
-
-    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
-    self.tableView.backgroundColor = [OCTheme backgroundBase];
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 52;
+    // Transparent: the glass card behind shows through.
+    self.view.backgroundColor = [UIColor clearColor];
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.tableView.backgroundColor = [UIColor clearColor];
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.rowHeight = OCModelPickerRowHeight;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.tableView];
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-8],
     ]];
     [self reload];
 }
 
-- (void)doneTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
-
 - (OCServerClient *)client {
     OCSettings *s = [OCSettings shared];
     return [[OCServerClient alloc] initWithServerURL:s.serverURL password:[s serverPassword]];
+}
+
+- (void)updatePreferredContentSize {
+    NSInteger rows = 0;
+    for (NSString *providerID in self.providerIDs) rows += [(NSArray *)self.modelsByProvider[providerID] count];
+    if (!self.providerIDs.count) rows = 1;
+    CGFloat height = rows * OCModelPickerRowHeight + self.providerIDs.count * 30 + 16;
+    self.preferredContentSize = CGSizeMake(0, height);
 }
 
 - (void)reload {
@@ -82,6 +90,7 @@
             strongSelf.modelsByProvider = byProvider;
             strongSelf.providerIDs = order;
         }
+        [strongSelf updatePreferredContentSize];
         [strongSelf.tableView reloadData];
     }];
 }
@@ -96,11 +105,32 @@
     return self.providerIDs.count;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    if (!self.providerIDs.count) return @"Models";
-    NSString *providerID = self.providerIDs[section];
-    return providerID.length ? providerID : @"Models";
+    return 30;
+}
+
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    NSString *title = @"Models";
+    if (self.providerIDs.count) {
+        NSString *providerID = self.providerIDs[section];
+        title = providerID.length ? providerID : @"Models";
+    }
+    UILabel *label = [[UILabel alloc] init];
+    label.text = [title uppercaseString];
+    label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    label.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.55];
+    UIView *wrap = [[UIView alloc] init];
+    wrap.backgroundColor = [UIColor clearColor];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [wrap addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
+        [label.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [label.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor],
+    ]];
+    return wrap;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -113,14 +143,24 @@
     static NSString *cellID = @"PickerCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellID];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellID];
-        cell.backgroundColor = [OCTheme surfaceRaised];
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellID];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
+    for (UIView *v in cell.contentView.subviews) [v removeFromSuperview];
+
     if (!self.providerIDs.count) {
-        cell.textLabel.text = @"Could not load models.";
-        cell.textLabel.textColor = [OCTheme textWeak];
-        cell.detailTextLabel.text = nil;
-        cell.accessoryType = UITableViewCellAccessoryNone;
+        UILabel *label = [[UILabel alloc] init];
+        label.text = @"Could not load models.";
+        label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
+        label.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:label];
+        [NSLayoutConstraint activateConstraints:@[
+            [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+            [label.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+        ]];
         return cell;
     }
     NSArray *models = self.modelsByProvider[self.providerIDs[indexPath.section]];
@@ -129,12 +169,63 @@
     NSString *providerID = model[@"providerID"];
     NSString *name = model[@"name"];
     if (![name isKindOfClass:[NSString class]] || !name.length) name = modelID;
-    cell.textLabel.text = [name isKindOfClass:[NSString class]] ? name : @"?";
-    cell.textLabel.textColor = [OCTheme textStrong];
-    cell.detailTextLabel.text = nil;
+    if (![name isKindOfClass:[NSString class]]) name = @"?";
+
+    // Gray circular icon with the model's initial.
+    UIView *iconCircle = [[UIView alloc] init];
+    iconCircle.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.14];
+    iconCircle.layer.cornerRadius = 20;
+    iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:iconCircle];
+    UILabel *initial = [[UILabel alloc] init];
+    initial.text = [[name substringToIndex:1] uppercaseString];
+    initial.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    initial.textColor = [UIColor whiteColor];
+    initial.textAlignment = NSTextAlignmentCenter;
+    initial.translatesAutoresizingMaskIntoConstraints = NO;
+    [iconCircle addSubview:initial];
+
+    UILabel *label = [[UILabel alloc] init];
+    label.text = name;
+    label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    label.textColor = [UIColor whiteColor];
+    label.numberOfLines = 1;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:label];
+
     BOOL current = [modelID isKindOfClass:[NSString class]] && [modelID isEqualToString:self.currentModelID ?: @""]
         && [providerID isKindOfClass:[NSString class]] && [providerID isEqualToString:self.currentProviderID ?: @""];
-    cell.accessoryType = current ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    UIImageView *check = nil;
+    if (current) {
+        check = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark"]];
+        check.tintColor = [UIColor systemBlueColor];
+        check.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:check];
+    }
+
+    NSMutableArray *constraints = [NSMutableArray arrayWithArray:@[
+        [iconCircle.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
+        [iconCircle.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [iconCircle.widthAnchor constraintEqualToConstant:40],
+        [iconCircle.heightAnchor constraintEqualToConstant:40],
+        [initial.centerXAnchor constraintEqualToAnchor:iconCircle.centerXAnchor],
+        [initial.centerYAnchor constraintEqualToAnchor:iconCircle.centerYAnchor],
+        [label.leadingAnchor constraintEqualToAnchor:iconCircle.trailingAnchor constant:14],
+        [label.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+    ]];
+    if (check) {
+        [constraints addObjectsFromArray:@[
+            [label.trailingAnchor constraintLessThanOrEqualToAnchor:check.leadingAnchor constant:-12],
+            [check.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20],
+            [check.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [check.widthAnchor constraintEqualToConstant:20],
+            [check.heightAnchor constraintEqualToConstant:20],
+        ]];
+    } else {
+        [constraints addObject:[label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-20]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
     return cell;
 }
 
@@ -155,6 +246,9 @@
         [strongSelf.tableView reloadData];
         if (strongSelf.selectionChanged) strongSelf.selectionChanged(modelID, providerID);
     }];
+    // Tapping a row selects the model and dismisses the card at once;
+    // the switch above still lands through selectionChanged.
+    if (self.dismissHandler) self.dismissHandler();
 }
 
 @end

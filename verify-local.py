@@ -402,6 +402,27 @@ for m in ["/api/agent",
           "listAgentsWithCompletion",
           "setAgent:forSession:"]:
     check(f"no picker agent leftover: {m}", m not in blob)
+# The Grok glass card build (2026-12-01): a reusable dark glass
+# card hosting the model picker (models by provider only, no Agent
+# section) and the + button's attach menu; the composer is a glass
+# pill with + / bolt model chip / mic / voice-send buttons, and the
+# thread's bottom inset keeps the latest row above the composer.
+for m in ["OCGlassCardViewController",
+          "OCAttachCardViewController",
+          "Camera",
+          "Photo or Video",
+          "Project file",
+          "Paste",
+          "updateChatInsets",
+          "UIVisualEffectView",
+          "bolt.fill",
+          "waveform",
+          "/tmp/attachments",
+          "sendPrompt:files:toSession:completion:"]:
+    check(f"new string present: {m}", m in blob)
+# Attach needs camera + photo usage descriptions in Info.plist.
+check("NSCameraUsageDescription present", bool(info.get('NSCameraUsageDescription')))
+check("NSPhotoLibraryUsageDescription present", bool(info.get('NSPhotoLibraryUsageDescription')))
 for m in ["OCT3WebViewController",
           "Could not load the t3 UI",
           "t3-pairing-url",

@@ -30,6 +30,8 @@ NS_ASSUME_NONNULL_BEGIN
                      completion:(void (^)(NSArray * _Nullable messages, NSError * _Nullable error))completion;
 - (void)sendPrompt:(NSString *)text toSession:(NSString *)sessionID
         completion:(void (^)(NSDictionary * _Nullable message, NSError * _Nullable error))completion;
+- (void)sendPrompt:(NSString *)text files:(nullable NSArray<NSDictionary *> *)files toSession:(NSString *)sessionID
+        completion:(void (^)(NSDictionary * _Nullable message, NSError * _Nullable error))completion;
 - (void)interruptSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable error))completion;
 - (void)listModelsWithCompletion:(void (^)(NSArray * _Nullable models, NSError * _Nullable error))completion;
 - (void)listProvidersWithCompletion:(void (^)(NSArray * _Nullable providers, NSError * _Nullable error))completion;

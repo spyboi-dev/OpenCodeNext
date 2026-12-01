@@ -19,17 +19,22 @@
 //   status mark (spinner while running, check when done),
 //   collapsible Thinking rows, shell command + output cards, and
 //   an inline Approval card instead of a modal alert.
-// - Composer: a floating pill (radius 18, bordered) with the
-//   editor on top and a toolbar row under it: model chip on the
-//   left, a circular send/stop button on the right.
+// - Composer: a floating glass pill (radius 28, blurred) with
+//   the editor on top and a toolbar row under it: a circular +
+//   button, the model chip with a bolt icon, a mic button, and a
+//   circular voice/send button on the right. Chat content scrolls
+//   behind the glass and shows through it blurred. The + button
+//   opens a glass attach card (Camera, Photo or Video, Files,
+//   Project file, Paste); attached files ride in a chip strip
+//   above the pill.
 // - Pills above the composer: "Needs you" (amber) while a
 //   permission waits, "Todos" with the done count, "Review
 //   changes" with the changed-file count — the reference's pill
 //   slots, opening the matching screen.
 // - Menu: Review changes, Todos, Files, Terminal, Fork session,
 //   Revert — the reference's session actions, in the top bar.
-// - Model picker: a sheet with one section per provider with its
-//   models, like the real OpenCode app — no Agent section here.
+// - Model picker: a glass card with one section per provider with
+//   its models, like the real OpenCode app — no Agent section here.
 //
 // What it talks to: our OpenCode CLI server (opencode serve on
 // 127.0.0.1:4096) directly, through OCServerClient — HTTP Basic

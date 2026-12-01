@@ -60,6 +60,10 @@
 	<string>OpenCode keeps your coding session running while the app is in the background. Your location is only used to keep the app alive; it is never stored or sent anywhere.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>OpenCode keeps your coding session running while the app is in the background, even when you switch apps. Your location is only used to keep the app alive; it is never stored or sent anywhere.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Take a photo to attach to a message.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Choose a photo or video to attach to a message.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

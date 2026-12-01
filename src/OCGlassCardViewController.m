@@ -1,0 +1,196 @@
+// OCGlassCardViewController - a reusable dark glass popup card (see the header).
+#import "OCGlassCardViewController.h"
+
+static const CGFloat OCGlassCardCornerRadius = 30;
+static const CGFloat OCGlassCardMaxHeightFraction = 0.60;
+static const CGFloat OCGlassCardLeftMargin = 12;
+
+@interface OCGlassCardPresentationController : UIPresentationController
+@property (nonatomic, strong) UIView *dimmingView;
+@property (nonatomic, assign) CGFloat widthFraction;
+@property (nonatomic, assign) CGFloat bottomOffset;
+@end
+
+@interface OCGlassCardViewController () <UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning>
+@property (nonatomic, strong) UIViewController *contentViewController;
+@property (nonatomic, assign) CGFloat widthFraction;
+@property (nonatomic, assign) CGFloat bottomOffset;
+@property (nonatomic, strong) UIVisualEffectView *effectView;
+@property (nonatomic, assign) BOOL presentingCard;
+@end
+
+@implementation OCGlassCardViewController
+
+- (instancetype)initWithContentViewController:(UIViewController *)content
+                              widthFraction:(CGFloat)widthFraction
+                               bottomOffset:(CGFloat)bottomOffset {
+    if ((self = [super init])) {
+        _contentViewController = content;
+        _widthFraction = widthFraction;
+        _bottomOffset = bottomOffset;
+        self.modalPresentationStyle = UIModalPresentationCustom;
+        self.transitioningDelegate = self;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+
+    // Dark glass in both light and dark mode, like the reference.
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
+    self.effectView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    self.effectView.layer.cornerRadius = OCGlassCardCornerRadius;
+    self.effectView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12].CGColor;
+    self.effectView.layer.borderWidth = 1;
+    self.effectView.clipsToBounds = YES;
+    self.effectView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.effectView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.effectView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.effectView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.effectView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.effectView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+
+    [self addChildViewController:self.contentViewController];
+    self.contentViewController.view.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.effectView.contentView addSubview:self.contentViewController.view];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.contentViewController.view.topAnchor constraintEqualToAnchor:self.effectView.contentView.topAnchor],
+        [self.contentViewController.view.leadingAnchor constraintEqualToAnchor:self.effectView.contentView.leadingAnchor],
+        [self.contentViewController.view.trailingAnchor constraintEqualToAnchor:self.effectView.contentView.trailingAnchor],
+        [self.contentViewController.view.bottomAnchor constraintEqualToAnchor:self.effectView.contentView.bottomAnchor],
+    ]];
+    [self.contentViewController didMoveToParentViewController:self];
+}
+
+// A child content controller that grows (the model picker after its
+// models load) reports a new preferredContentSize; relay it so the
+// presentation controller re-lays the card out at the new height.
+- (void)preferredContentSizeDidChangeForChildContentContainer:(id<UIContentContainer>)container {
+    [super preferredContentSizeDidChangeForChildContentContainer:container];
+    [self.presentationController containerViewWillLayoutSubviews];
+}
+
+#pragma mark - Transitioning delegate
+
+- (UIPresentationController *)presentationControllerForPresentedViewController:(UIViewController *)presented
+                                                      presentingViewController:(UIViewController *)presenting
+                                                          sourceViewController:(UIViewController *)source {
+    OCGlassCardPresentationController *pc = [[OCGlassCardPresentationController alloc] initWithPresentedViewController:presented presentingViewController:presenting];
+    pc.widthFraction = self.widthFraction;
+    pc.bottomOffset = self.bottomOffset;
+    return pc;
+}
+
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForPresentedController:(UIViewController *)presented
+                                                                 presentingController:(UIViewController *)presenting
+                                                                     sourceController:(UIViewController *)source {
+    self.presentingCard = YES;
+    return self;
+}
+
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForDismissedController:(UIViewController *)dismissed {
+    self.presentingCard = NO;
+    return self;
+}
+
+#pragma mark - Animated transitioning (small spring pop)
+
+- (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)transitionContext {
+    return self.presentingCard ? 0.35 : 0.25;
+}
+
+- (void)animateTransition:(id<UIViewControllerContextTransitioning>)transitionContext {
+    UIView *container = transitionContext.containerView;
+    if (self.presentingCard) {
+        UIView *card = [transitionContext viewForKey:UITransitionContextToViewKey];
+        [container addSubview:card];
+        card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        card.alpha = 0;
+        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.6 options:0 animations:^{
+            card.transform = CGAffineTransformIdentity;
+            card.alpha = 1;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            [transitionContext completeTransition:YES];
+        }];
+    } else {
+        UIView *card = [transitionContext viewForKey:UITransitionContextFromViewKey];
+        [UIView animateWithDuration:0.25 animations:^{
+            card.transform = CGAffineTransformMakeScale(0.97, 0.97);
+            card.alpha = 0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            [transitionContext completeTransition:!transitionContext.transitionWasCancelled];
+        }];
+    }
+}
+
+@end
+
+#pragma mark - Presentation controller
+
+@implementation OCGlassCardPresentationController
+
+- (void)presentationTransitionWillBegin {
+    self.dimmingView = [[UIView alloc] initWithFrame:self.containerView.bounds];
+    self.dimmingView.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
+    self.dimmingView.alpha = 0;
+    self.dimmingView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dimmingTapped)];
+    [self.dimmingView addGestureRecognizer:tap];
+    [self.containerView insertSubview:self.dimmingView atIndex:0];
+    id<UIViewControllerTransitionCoordinator> coordinator = self.presentedViewController.transitionCoordinator;
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        (void)context;
+        self.dimmingView.alpha = 1;
+    } completion:nil];
+}
+
+- (void)dismissalTransitionWillBegin {
+    id<UIViewControllerTransitionCoordinator> coordinator = self.presentedViewController.transitionCoordinator;
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        (void)context;
+        self.dimmingView.alpha = 0;
+    } completion:nil];
+}
+
+- (void)dismissalTransitionDidEnd:(BOOL)completed {
+    if (completed) [self.dimmingView removeFromSuperview];
+}
+
+- (void)dimmingTapped {
+    [self.presentedViewController dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (CGRect)frameOfPresentedViewInContainerView {
+    CGSize container = self.containerView.bounds.size;
+    CGFloat width = container.width * self.widthFraction;
+    // The card sizes from the hosted content's preferredContentSize.
+    CGFloat contentHeight = 320;
+    if ([self.presentedViewController isKindOfClass:[OCGlassCardViewController class]]) {
+        contentHeight = ((OCGlassCardViewController *)self.presentedViewController).contentViewController.preferredContentSize.height;
+    }
+    if (contentHeight <= 0) contentHeight = 320;
+    CGFloat height = MIN(contentHeight, container.height * OCGlassCardMaxHeightFraction);
+    // Narrow cards anchor bottom-left; wide ones (the model picker)
+    // centre with 16 pt margins each side.
+    CGFloat x = self.widthFraction > 0.85 ? (container.width - width) / 2 : OCGlassCardLeftMargin;
+    CGFloat y = container.height - self.bottomOffset - height;
+    CGFloat topLimit = self.containerView.safeAreaInsets.top + 8;
+    if (y < topLimit) {
+        height -= (topLimit - y);
+        y = topLimit;
+    }
+    return CGRectMake(x, y, width, height);
+}
+
+- (void)containerViewWillLayoutSubviews {
+    [super containerViewWillLayoutSubviews];
+    self.presentedView.frame = [self frameOfPresentedViewInContainerView];
+}
+
+@end

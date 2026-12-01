@@ -199,7 +199,13 @@
     if ([entry[@"type"] isEqualToString:@"directory"]) {
         OCFilesViewController *vc = [[OCFilesViewController alloc] init];
         vc.path = child;
+        vc.pickMode = self.pickMode;
+        vc.selectionHandler = self.selectionHandler;
         [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+    if (self.pickMode) {
+        if (self.selectionHandler) self.selectionHandler(child);
         return;
     }
     __weak typeof(self) weakSelf = self;
