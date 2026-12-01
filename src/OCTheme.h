@@ -46,12 +46,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (UIColor *)diffAdd;
 + (UIColor *)diffDelete;
 
-/// Liquid Glass (iOS 26+, Apple Liquid Glass docs): the system glass
-/// effect for custom surfaces — the composer pill, the attach card,
-/// the Model picker sheet background. nil on older iOS; callers fall
-/// back to an opaque theme surface there. This is real glass, not a
-/// blur and not TermX's custom blur.
-+ (nullable UIVisualEffect *)liquidGlassEffect;
+/// Liquid Glass (iOS 26+): the system glass surface for custom
+/// elements — the composer pill, the attach card, the Model picker
+/// sheet background. The established pattern (TermX's
+/// TXLiquidGlassEffectView): a UIVisualEffectView hosting
+/// UIGlassEffectStyleRegular, one glass surface per control with
+/// the content plain on top. On older iOS the class is missing and
+/// the view comes back with no effect; callers check .effect and
+/// fall back to an opaque theme surface there. Real glass, not a
+/// blur.
++ (UIVisualEffectView *)liquidGlassEffectView;
 @end
 
 static const CGFloat OCThemeRadiusSmall = 8;

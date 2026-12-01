@@ -45,11 +45,9 @@ static const CGFloat OCModelPickerRowHeight = 48;
     // The sheet's background is Liquid Glass (iOS 26+), not a blur:
     // the chat behind shows through it. On older iOS there is no
     // glass; the sheet falls back to the plain screen background.
-    UIVisualEffect *glass = [OCTheme liquidGlassEffect];
-    if (glass) {
+    UIVisualEffectView *glassView = [OCTheme liquidGlassEffectView];
+    if (glassView.effect) {
         self.view.backgroundColor = [UIColor clearColor];
-        UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:glass];
-        glassView.translatesAutoresizingMaskIntoConstraints = NO;
         [self.view addSubview:glassView];
         [NSLayoutConstraint activateConstraints:@[
             [glassView.topAnchor constraintEqualToAnchor:self.view.topAnchor],

@@ -200,10 +200,8 @@
     self.composerPill.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.composerPill];
 
-    UIVisualEffect *glass = [OCTheme liquidGlassEffect];
-    if (!glass) self.composerPill.backgroundColor = [OCTheme surfaceRaised];
-    self.composerEffectView = [[UIVisualEffectView alloc] initWithEffect:glass];
-    self.composerEffectView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.composerEffectView = [OCTheme liquidGlassEffectView];
+    if (!self.composerEffectView.effect) self.composerPill.backgroundColor = [OCTheme surfaceRaised];
     [self.composerPill addSubview:self.composerEffectView];
     [NSLayoutConstraint activateConstraints:@[
         [self.composerEffectView.topAnchor constraintEqualToAnchor:self.composerPill.topAnchor],

@@ -413,7 +413,7 @@ for m in ["/api/agent",
 for m in ["OCGlassCardViewController",
           "OCAttachCardViewController",
           "UIGlassEffect",
-          "liquidGlassEffect",
+          "liquidGlassEffectView",
           "Camera",
           "Photo or Video",
           "Project file",
@@ -526,13 +526,13 @@ _card_src = _src("src/OCGlassCardViewController.m")
 _theme_src = _src("src/OCTheme.m")
 check("picker: no avatar circle", "iconCircle" not in _picker_src)
 check("picker: no card sizing", "preferredContentSize" not in _picker_src)
-check("picker: glass background", "liquidGlassEffect" in _picker_src)
+check("picker: glass background", "liquidGlassEffectView" in _picker_src)
 check("picker: sheet title", '"Model"' in _picker_src)
 check("chat: no bolt icon", "bolt.fill" not in _chat_src)
-check("chat: glass composer", "liquidGlassEffect" in _chat_src)
+check("chat: glass composer", "liquidGlassEffectView" in _chat_src)
 check("chat: no blur", "UIBlurEffect" not in _chat_src)
 check("chat: picker as sheet", "initWithRootViewController:picker" in _chat_src)
-check("card: glass, not blur", "liquidGlassEffect" in _card_src and "UIBlurEffect" not in _card_src)
+check("card: glass, not blur", "liquidGlassEffectView" in _card_src and "UIBlurEffect" not in _card_src)
 check("theme: glass helper", "UIGlassEffect" in _theme_src)
 print()
 print("RESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")

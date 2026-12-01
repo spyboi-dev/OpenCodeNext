@@ -42,9 +42,8 @@ static const CGFloat OCGlassCardLeftMargin = 12;
     // Liquid Glass (iOS 26+): real system glass, not a blur.
     // On older iOS there is no glass; the card falls back to an
     // opaque raised surface so the rows stay readable.
-    UIVisualEffect *glass = [OCTheme liquidGlassEffect];
-    self.effectView = [[UIVisualEffectView alloc] initWithEffect:glass];
-    if (!glass) self.effectView.backgroundColor = [OCTheme surfaceRaised];
+    self.effectView = [OCTheme liquidGlassEffectView];
+    if (!self.effectView.effect) self.effectView.backgroundColor = [OCTheme surfaceRaised];
     self.effectView.layer.cornerRadius = OCGlassCardCornerRadius;
     self.effectView.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12].CGColor;
     self.effectView.layer.borderWidth = 1;
