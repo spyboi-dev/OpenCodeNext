@@ -565,6 +565,12 @@ check("chat: top bar 3-dot glass circle, no pill, no call", '@"ellipsis"' in _ch
       and "glassCircleButtonWithSymbolName" in _chat_src
       and "hidesSharedBackground" in _chat_src
       and 'systemImageNamed:@"phone' not in _chat_src)
+check("chat: top bar icons above glass with tint", "[container addSubview:iconView]" in _chat_src
+      and "[container bringSubviewToFront:button]" in _chat_src
+      and "iconView.tintColor = [OCTheme textStrong]" in _chat_src
+      and "UIImageRenderingModeAlwaysTemplate" in _chat_src
+      and _chat_src.find("[container addSubview:glass]") < _chat_src.find("[container addSubview:iconView]"))
+check("chat: wrapped buttons use constraints", _chat_src.count("button.translatesAutoresizingMaskIntoConstraints = NO") >= 3)
 check("chat: glass pills", "wrapButtonInGlassContainer:self.needsYouPill" in _chat_src
       and "needsYouPillContainer.hidden" in _chat_src)
 check("picker: passes display name", "selectionChanged(modelID, providerID," in _picker_src)

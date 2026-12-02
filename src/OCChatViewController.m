@@ -270,6 +270,11 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 // behaviour. Older iOS has no glass effect, so the surface
 // falls back to a translucent theme fill.
 - (UIView *)wrapButtonInGlassContainer:(UIButton *)button cornerRadius:(CGFloat)cornerRadius {
+    // The button is pinned to the container by constraints, so
+    // its autoresizing mask must not generate constraints of its
+    // own. A button left with mask translation on keeps the
+    // zero frame it was created with and its icon never shows.
+    button.translatesAutoresizingMaskIntoConstraints = NO;
     OCHitView *container = [[OCHitView alloc] init];
     container.layer.cornerRadius = cornerRadius;
     container.clipsToBounds = YES;
@@ -515,23 +520,37 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [self updateAttachmentsStrip];
 }
 
-// A circular Liquid Glass button for the top bar, built like
-// the composer buttons: the glass sits behind the icon in a
-// shared container so the icon stays crisp on top. 40 pt
-// across, with the container's expanded touch target.
+// A circular Liquid Glass button for the top bar. The icon
+// is its own image view centred above the glass, and the
+// button is a clear overlay on top of both that takes the
+// taps. The icon does not ride on the button's image view:
+// a button manages that view itself during layout, and in a
+// bar button item's custom view the result was two blank
+// circles with no icon showing. 40 pt across, with the
+// container's expanded touch target.
 - (UIButton *)glassCircleButtonWithSymbolName:(NSString *)symbolName accessibilityLabel:(NSString *)accessibilityLabel {
     OCHitButton *button = [OCHitButton buttonWithType:UIButtonTypeSystem];
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
-    [button setImage:[UIImage systemImageNamed:symbolName withConfiguration:config] forState:UIControlStateNormal];
-    button.tintColor = [OCTheme textStrong];
     button.backgroundColor = [UIColor clearColor];
     button.layer.cornerRadius = 20;
     button.clipsToBounds = YES;
     button.accessibilityLabel = accessibilityLabel;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
     UIView *container = [self wrapButtonInGlassContainer:button cornerRadius:20];
+
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+    UIImage *symbol = [[UIImage systemImageNamed:symbolName withConfiguration:config] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    UIImageView *iconView = [[UIImageView alloc] initWithImage:symbol];
+    iconView.tintColor = [OCTheme textStrong];
+    iconView.contentMode = UIViewContentModeCenter;
+    iconView.userInteractionEnabled = NO;
+    iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:iconView];
+    [container bringSubviewToFront:button];
     [NSLayoutConstraint activateConstraints:@[
         [container.widthAnchor constraintEqualToConstant:40],
         [container.heightAnchor constraintEqualToConstant:40],
+        [iconView.centerXAnchor constraintEqualToAnchor:container.centerXAnchor],
+        [iconView.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
     ]];
     [self addPressFeedbackToButton:button scale:0.92];
     return button;
