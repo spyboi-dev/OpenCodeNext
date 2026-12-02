@@ -101,7 +101,17 @@ mkdir -p "$APP/Frameworks"
 # 07:57 log could not name its build, and wrong-build confusion has
 # bitten before). Falls back to "dev" when git is unavailable;
 # OCCrashLog.m defaults the macro the same way for local builds.
-BUILD_ID="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+# Marker = code commit: tracked source must be committed
+# first (OC_ALLOW_DIRTY=1 overrides for dev builds);
+# OC_BUILD_ID pins the marker explicitly.
+if [ "${OC_ALLOW_DIRTY:-0}" != "1" ]; then
+  if ! git diff --quiet HEAD -- src build-local-kernarium.sh build-kernarium.sh verify-local.py 2>/dev/null || \
+     ! git diff --cached --quiet -- src build-local-kernarium.sh build-kernarium.sh verify-local.py 2>/dev/null; then
+    echo "Tracked source is dirty: commit the code first so the build marker stamps the code commit (or set OC_ALLOW_DIRTY=1 for a dev build)." >&2
+    exit 1
+  fi
+fi
+BUILD_ID="${OC_BUILD_ID:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}"
 
 OCFLAGS="-target arm64-apple-ios$MIN -isysroot $SDK -miphoneos-version-min=$MIN -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations -DOC_KERNARIUM_LINKED=1 -DOC_BUILD_ID=\"${BUILD_ID}\" -I$SRC -F$SDK/System/Library/SubFrameworks -F$SDK/System/Library/PrivateFrameworks"
 

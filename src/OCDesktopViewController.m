@@ -69,6 +69,8 @@ static uint16_t KeyCodeForChar(unichar c, BOOL *shift) {
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) NSMutableDictionary<NSValue *, NSNumber *> *touchSlots;
 @property (nonatomic, assign) uint32_t nextSlot;
+@property (nonatomic, strong, nullable) NSTimer *terminalReadyTimer;
+@property (nonatomic, assign) NSUInteger terminalReadyChecks;
 @end
 
 @implementation OCDesktopViewController
@@ -114,12 +116,53 @@ static uint16_t KeyCodeForChar(unichar c, BOOL *shift) {
     // Move the guest framebuffer view into this screen. run() keeps
     // the same view the whole time; only its parent changes.
     [self attachGuestView];
+    self.hintLabel.hidden = NO;
     if (![OCKernGlue shared].booted) {
         self.hintLabel.text = @"Terminal is not up yet. Start the engine from the Engine tab.";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            self.hintLabel.hidden = YES;
+        });
+        return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        self.hintLabel.hidden = YES;
-    });
+    // Lazy TUI: opening Terminal is what starts it. Show the
+    // starting state until the guest reports it ready.
+    [[OCEngine shared] startTerminalIfNeeded];
+    if ([OCEngine shared].terminalReady) {
+        self.hintLabel.text = @"Use Keyboard to type.";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            self.hintLabel.hidden = YES;
+        });
+        return;
+    }
+    self.hintLabel.text = @"Starting terminal…";
+    [self startTerminalReadyPolling];
+}
+
+- (void)startTerminalReadyPolling {
+    [self.terminalReadyTimer invalidate];
+    self.terminalReadyChecks = 0;
+    __weak typeof(self) weakSelf = self;
+    self.terminalReadyTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        strongSelf.terminalReadyChecks++;
+        if ([OCEngine shared].terminalReady) {
+            [timer invalidate];
+            strongSelf.terminalReadyTimer = nil;
+            strongSelf.hintLabel.text = @"Use Keyboard to type.";
+            MTKView *gv = [OCKernGlue shared].guestView;
+            if (gv) [gv draw];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                strongSelf.hintLabel.hidden = YES;
+            });
+            return;
+        }
+        if (strongSelf.terminalReadyChecks >= 60) {
+            [timer invalidate];
+            strongSelf.terminalReadyTimer = nil;
+            strongSelf.hintLabel.text = @"Terminal did not start. Check the Engine log.";
+        }
+    }];
 }
 
 - (void)attachGuestView {
@@ -159,6 +202,8 @@ static uint16_t KeyCodeForChar(unichar c, BOOL *shift) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self.terminalReadyTimer invalidate];
+    self.terminalReadyTimer = nil;
     [self.keyField resignFirstResponder];
     // Park the framebuffer view behind the app again, so run() keeps
     // its view while this screen is gone.

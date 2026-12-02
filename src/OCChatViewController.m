@@ -118,6 +118,28 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 @property (nonatomic, assign) NSInteger todosDone;
 @property (nonatomic, assign) NSInteger diffFileCount;
 @property (nonatomic, assign) BOOL hasReverted;
+// Pending new chat: the screen opened on a placeholder and
+// the server session is still being created. A prompt sent
+// in this window queues and goes out when the ID lands.
+@property (nonatomic, assign) BOOL sessionCreationInFlight;
+@property (nonatomic, assign) NSUInteger sessionCreationAttempts;
+@property (nonatomic, assign) BOOL sessionCreationFailed;
+@property (nonatomic, copy, nullable) NSString *queuedPromptText;
+@property (nonatomic, strong, nullable) NSArray *queuedPromptFiles;
+@property (nonatomic, assign) BOOL desiredModelPending;
+// Request discipline: one fetch of each kind at a time, poll
+// ticks skip while a fetch runs, and timeouts back the poll
+// interval off instead of hammering a busy server.
+@property (nonatomic, assign) BOOL messagesFetchInFlight;
+@property (nonatomic, strong) NSMutableArray *pendingMessageCompletions;
+@property (nonatomic, assign) BOOL statusFetchInFlight;
+@property (nonatomic, assign) BOOL permissionsFetchInFlight;
+@property (nonatomic, assign) BOOL formsFetchInFlight;
+@property (nonatomic, assign) BOOL pillsFetchInFlight;
+@property (nonatomic, assign) NSTimeInterval pollInterval;
+@property (nonatomic, assign) BOOL eventReloadScheduled;
+@property (nonatomic, strong, nullable) NSDate *lastEventReloadAt;
+@property (nonatomic, assign) BOOL initialLoadDone;
 @end
 
 @implementation OCChatViewController
@@ -132,6 +154,8 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         _pendingAttachments = [NSMutableArray array];
         _expandedKeys = [NSMutableSet set];
         _expandedUserKeys = [NSMutableSet set];
+        _pendingMessageCompletions = [NSMutableArray array];
+        _pollInterval = 2.0;
         self.hidesBottomBarWhenPushed = YES;
         NSString *title = session[@"title"];
         self.title = ([title isKindOfClass:[NSString class]] && title.length) ? title : @"New thread";
@@ -155,12 +179,18 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     return _client;
 }
 
-- (NSString *)sessionID { return self.session[@"id"]; }
+- (NSString *)sessionID {
+    id value = self.session[@"id"];
+    return [value isKindOfClass:[NSString class]] ? value : @"";
+}
+
+- (BOOL)sessionCreationPending { return !self.sessionID.length; }
 
 - (void)dealloc {
     [self.pollTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self.client stopEventStream];
+    [OCServerClient setTurnActive:NO];
 }
 
 - (void)viewDidLoad {
@@ -236,12 +266,23 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillChange:) name:UIKeyboardWillShowNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillChange:) name:UIKeyboardWillHideNotification object:nil];
 
-    [self reloadMessages];
-    [self refreshPills];
+    // First paint never waits on the network: loads start in
+    // viewWillAppear, after the screen is up. The old code
+    // loaded here and again in viewWillAppear, doubling every
+    // fetch on open.
+    [self updateEmptyState];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if ([self sessionCreationPending]) {
+        // Placeholder chat: create the server session in the
+        // background; the composer already accepts typing and
+        // a send queues until the ID lands.
+        [self startSessionCreationIfNeeded];
+        [self updateEmptyState];
+        return;
+    }
     self.serverClient.eventDelegate = self;
     [self.serverClient startEventStream];
     // Coming back to a chat that is mid-turn (or that settled
@@ -250,12 +291,125 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     // still running this session.
     [self reloadMessages];
     [self pollSessionStatus];
+    if (!self.initialLoadDone) {
+        self.initialLoadDone = YES;
+        // Pills (todos + diff) load after the first paint, not
+        // in front of it.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf refreshPills];
+        });
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self.serverClient stopEventStream];
     [self stopPollingWithReason:@"view-hidden"];
+}
+
+#pragma mark - Pending session creation
+
+- (void)startSessionCreationIfNeeded {
+    if (![self sessionCreationPending] || self.sessionCreationInFlight) return;
+    self.sessionCreationInFlight = YES;
+    self.sessionCreationAttempts++;
+    NSUInteger attempt = self.sessionCreationAttempts;
+    [self logChat:[NSString stringWithFormat:@"session create start attempt=%lu", (unsigned long)attempt]];
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] createSessionWithTitle:nil agent:nil completion:^(NSDictionary *session, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.sessionCreationInFlight = NO;
+        NSString *newID = [session[@"id"] isKindOfClass:[NSString class]] ? session[@"id"] : nil;
+        if (error || !newID.length) {
+            [strongSelf logChat:[NSString stringWithFormat:@"session create failed attempt=%lu error=%@", (unsigned long)attempt, error.localizedDescription ?: @"no session returned"]];
+            if (attempt < 4) {
+                NSTimeInterval delay = attempt == 1 ? 2.0 : (attempt == 2 ? 5.0 : 10.0);
+                [strongSelf showErrorMessage:@"Could not start a chat. Retrying…"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) retrySelf = weakSelf;
+                    if (!retrySelf) return;
+                    if (![retrySelf sessionCreationPending]) return;
+                    [retrySelf startSessionCreationIfNeeded];
+                });
+                return;
+            }
+            // Retries exhausted: keep the screen, give the
+            // queued words back, and let a fresh send restart
+            // creation. Nothing the user typed is lost.
+            strongSelf.sessionCreationFailed = YES;
+            strongSelf.sessionCreationAttempts = 0;
+            if (strongSelf.queuedPromptText.length) {
+                strongSelf.composer.text = strongSelf.queuedPromptText;
+                [strongSelf textViewDidChange:strongSelf.composer];
+                strongSelf.queuedPromptText = nil;
+                strongSelf.queuedPromptFiles = nil;
+            }
+            strongSelf.waitingForReply = NO;
+            [strongSelf updateSendButton];
+            [strongSelf updateActivityFooter];
+            [strongSelf rebuildDisplayItemsPreservingScroll:NO];
+            [strongSelf showErrorMessage:@"Could not start a chat. Try again."];
+            return;
+        }
+        strongSelf.sessionCreationFailed = NO;
+        strongSelf.session = session;
+        [strongSelf logChat:[NSString stringWithFormat:@"session created id=%@", newID]];
+        NSString *title = session[@"title"];
+        if ([title isKindOfClass:[NSString class]] && title.length) strongSelf.title = title;
+        if (!strongSelf.desiredModelPending) {
+            id model = session[@"model"];
+            if ([model isKindOfClass:[NSDictionary class]]) {
+                if ([model[@"id"] isKindOfClass:[NSString class]]) strongSelf.currentModelID = model[@"id"];
+                if ([model[@"name"] isKindOfClass:[NSString class]]) strongSelf.currentModelName = model[@"name"];
+                if ([model[@"providerID"] isKindOfClass:[NSString class]]) strongSelf.currentProviderID = model[@"providerID"];
+                [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
+            }
+        }
+        strongSelf.serverClient.eventDelegate = strongSelf;
+        [strongSelf.serverClient startEventStream];
+        strongSelf.initialLoadDone = YES;
+        [strongSelf reloadMessages];
+        [strongSelf pollSessionStatus];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) pillSelf = weakSelf;
+            [pillSelf refreshPills];
+        });
+        [strongSelf applyDesiredModelThenFlushQueue];
+    }];
+}
+
+- (void)applyDesiredModelThenFlushQueue {
+    if (!self.desiredModelPending || !self.currentModelID.length) {
+        [self flushQueuedPrompt];
+        return;
+    }
+    self.desiredModelPending = NO;
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] setModel:self.currentModelID providerID:self.currentProviderID ?: @"" forSession:self.sessionID completion:^(NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error) {
+            [strongSelf logChat:[NSString stringWithFormat:@"desired model apply failed: %@", error.localizedDescription ?: @"unknown"]];
+            [strongSelf showErrorMessage:@"Could not switch model."];
+        } else {
+            [strongSelf logChat:@"desired model applied"];
+        }
+        [strongSelf flushQueuedPrompt];
+    }];
+}
+
+- (void)flushQueuedPrompt {
+    if (!self.queuedPromptText.length) return;
+    NSString *text = self.queuedPromptText;
+    NSArray *files = self.queuedPromptFiles;
+    self.queuedPromptText = nil;
+    self.queuedPromptFiles = nil;
+    // sendPromptText owns the waiting state from here.
+    self.waitingForReply = NO;
+    [self logChat:@"queued prompt sending (session ready)"];
+    [self sendPromptText:text files:files];
 }
 
 // Press feedback the moment a finger lands: a quick ease-out
@@ -696,21 +850,37 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 // Todos and diff counts drive the pills. Refreshed when the
 // thread loads and after a turn finishes, not on every poll.
 - (void)refreshPills {
+    if ([self sessionCreationPending] || self.pillsFetchInFlight) return;
+    self.pillsFetchInFlight = YES;
+    // Todos and diff are independent: fetch in parallel, each
+    // updates its own count as it lands.
+    __block NSInteger remaining = 2;
     __weak typeof(self) weakSelf = self;
+    void (^done)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        remaining--;
+        if (remaining <= 0) strongSelf.pillsFetchInFlight = NO;
+        [strongSelf updatePills];
+    };
     [[self serverClient] fetchTodosForSession:self.sessionID completion:^(NSArray *todos, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || error) return;
-        strongSelf.todosTotal = (todos ?: @[]).count;
-        NSInteger done = 0;
-        for (NSDictionary *todo in todos ?: @[]) {
-            if ([todo[@"status"] isEqualToString:@"completed"]) done++;
+        if (!strongSelf) return;
+        if (!error) {
+            strongSelf.todosTotal = (todos ?: @[]).count;
+            NSInteger doneCount = 0;
+            for (NSDictionary *todo in todos ?: @[]) {
+                if ([todo[@"status"] isEqualToString:@"completed"]) doneCount++;
+            }
+            strongSelf.todosDone = doneCount;
         }
-        strongSelf.todosDone = done;
-        [[strongSelf serverClient] fetchDiffForSession:strongSelf.sessionID completion:^(NSArray *diff, NSError *error2) {
-            if (!strongSelf || error2) return;
-            strongSelf.diffFileCount = (diff ?: @[]).count;
-            [strongSelf updatePills];
-        }];
+        done();
+    }];
+    [[self serverClient] fetchDiffForSession:self.sessionID completion:^(NSArray *diff, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (!error) strongSelf.diffFileCount = (diff ?: @[]).count;
+        done();
     }];
 }
 
@@ -747,13 +917,22 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     }
 }
 
+- (BOOL)guardSessionReady {
+    if (![self sessionCreationPending]) return YES;
+    [self showErrorMessage:@"Still starting this chat."];
+    [self startSessionCreationIfNeeded];
+    return NO;
+}
+
 - (void)showTodos {
+    if (![self guardSessionReady]) return;
     OCTodosViewController *vc = [[OCTodosViewController alloc] initWithSessionID:self.sessionID];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)showChanges {
+    if (![self guardSessionReady]) return;
     OCChangesViewController *vc = [[OCChangesViewController alloc] initWithSessionID:self.sessionID];
     [self.navigationController pushViewController:vc animated:YES];
 }
@@ -764,11 +943,13 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)showTerminal {
+    if (![self guardSessionReady]) return;
     OCTerminalViewController *vc = [[OCTerminalViewController alloc] initWithSessionID:self.sessionID];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (void)forkSession {
+    if (![self guardSessionReady]) return;
     __weak typeof(self) weakSelf = self;
     [[self serverClient] forkSession:self.sessionID completion:^(NSDictionary *session, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -780,6 +961,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)revertSession {
+    if (![self guardSessionReady]) return;
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Revert changes?" message:@"This undoes everything this session changed. The files go back to how they were before it started." preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [confirm addAction:[UIAlertAction actionWithTitle:@"Revert" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
@@ -1504,6 +1686,20 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)reloadMessagesWithCompletion:(nullable void (^)(NSError * _Nullable error))completion {
+    if ([self sessionCreationPending]) {
+        if (completion) completion([NSError errorWithDomain:@"OCChat" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"Session still starting"}]);
+        return;
+    }
+    // One message fetch at a time: a poll tick, an SSE event
+    // and the final-fetch path share the running request and
+    // every completion fires when it lands. The old code
+    // stacked messages + permissions + forms + status on
+    // every 2 s tick while the server was already behind.
+    if (self.messagesFetchInFlight) {
+        if (completion) [self.pendingMessageCompletions addObject:[completion copy]];
+        return;
+    }
+    self.messagesFetchInFlight = YES;
     __weak typeof(self) weakSelf = self;
     // Only stick to the bottom if the user is already there: the
     // 2-second poll used to yank the thread back down on every
@@ -1512,6 +1708,9 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [[self serverClient] fetchMessagesForSession:self.sessionID completion:^(NSArray *messages, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { if (completion) completion(error); return; }
+        strongSelf.messagesFetchInFlight = NO;
+        NSArray *pending = [strongSelf.pendingMessageCompletions copy];
+        [strongSelf.pendingMessageCompletions removeAllObjects];
         if (error || !messages) {
             // A failed refresh is a normal state (engine down).
             // Keep the messages already on screen; the empty
@@ -1522,23 +1721,61 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
                 strongSelf.messagesFetchFailing = YES;
                 [strongSelf logChat:[NSString stringWithFormat:@"message fetch failed: %@", error.localizedDescription ?: @"no messages returned"]];
             }
+            [strongSelf notePollFailure];
             [strongSelf updateEmptyState];
-            if (completion) completion(error ?: [NSError errorWithDomain:@"OCChat" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"No messages returned"}]);
+            NSError *resultError = error ?: [NSError errorWithDomain:@"OCChat" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"No messages returned"}];
+            if (completion) completion(resultError);
+            for (id block in pending) { void (^cb)(NSError *) = block; cb(resultError); }
             return;
         }
         if (strongSelf.messagesFetchFailing) {
             strongSelf.messagesFetchFailing = NO;
             [strongSelf logChat:@"message fetch recovered"];
         }
+        [strongSelf notePollSuccess];
         strongSelf.loadError = NO;
         // The server returns messages newest first; the thread reads oldest first.
         strongSelf.lastMessages = messages;
         [strongSelf rebuildDisplayItemsPreservingScroll:wasNearBottom];
         [strongSelf noteAssistantStateFromMessages];
+        // Permissions and forms follow a successful message
+        // fetch instead of racing it on every tick.
+        [strongSelf checkPermissions];
+        [strongSelf checkForms];
         if (completion) completion(nil);
+        for (id block in pending) { void (^cb)(NSError *) = block; cb(nil); }
     }];
-    [self checkPermissions];
-    [self checkForms];
+}
+
+- (void)notePollFailure {
+    NSTimeInterval next = MIN(16.0, MAX(2.0, self.pollInterval * 2.0));
+    if (next == self.pollInterval) return;
+    self.pollInterval = next;
+    [self logChat:[NSString stringWithFormat:@"poll backoff interval=%.0fs", next]];
+    if (self.pollTimer) [self reschedulePollTimer];
+}
+
+- (void)notePollSuccess {
+    if (self.pollInterval == 2.0) return;
+    self.pollInterval = 2.0;
+    if (self.pollTimer) [self reschedulePollTimer];
+}
+
+- (void)reschedulePollTimer {
+    [self.pollTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:self.pollInterval repeats:YES block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        [weakSelf pollTick];
+    }];
+}
+
+- (void)pollTick {
+    // Skip the tick while a fetch is still running: a slow
+    // server gets one request at a time, not a pile.
+    if (self.messagesFetchInFlight || self.statusFetchInFlight) return;
+    [self reloadMessages];
+    [self pollSessionStatus];
 }
 
 - (void)logChat:(NSString *)line {
@@ -1686,6 +1923,12 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 - (void)rebuildDisplayItemsPreservingScroll:(BOOL)wasNearBottom {
     NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
     NSMutableArray *items = [[OCChatViewController displayItemsFromMessages:chronological] mutableCopy];
+    if (self.queuedPromptText.length) {
+        // The queued send shows as the user's bubble right
+        // away; the server copy replaces it when the prompt
+        // actually goes out.
+        [items addObject:@{@"kind": @"text", @"role": @"user", @"text": self.queuedPromptText, @"detail": @"", @"output": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": @"queued:prompt"}];
+    }
     [self appendTurnOutcomeItemIfNeeded:items chronological:chronological];
     [items addObjectsFromArray:[OCChatViewController permissionItemsFromRequests:self.pendingPermissions]];
     [items addObjectsFromArray:[OCChatViewController formItemsFromForms:self.pendingForms]];
@@ -1701,10 +1944,14 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)checkPermissions {
+    if ([self sessionCreationPending] || self.permissionsFetchInFlight) return;
+    self.permissionsFetchInFlight = YES;
     __weak typeof(self) weakSelf = self;
     [[self serverClient] fetchPermissionsForSession:self.sessionID completion:^(NSArray *requests, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || error) return;
+        if (!strongSelf) return;
+        strongSelf.permissionsFetchInFlight = NO;
+        if (error) return;
         // Replace, don't accumulate: the server lists what is still
         // pending, so a replied request drops out on its own.
         // Rebuild only when the pending set changed, or every
@@ -1720,10 +1967,14 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 // Pending question forms, same replace-don't-accumulate rule
 // as permissions: the server lists what is still unanswered.
 - (void)checkForms {
+    if ([self sessionCreationPending] || self.formsFetchInFlight) return;
+    self.formsFetchInFlight = YES;
     __weak typeof(self) weakSelf = self;
     [[self serverClient] fetchFormsForSession:self.sessionID completion:^(NSArray *forms, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || error) return;
+        if (!strongSelf) return;
+        strongSelf.formsFetchInFlight = NO;
+        if (error) return;
         NSArray *oldIDs = [strongSelf.pendingForms valueForKey:@"id"];
         NSArray *newIDs = [(forms ?: @[]) valueForKey:@"id"];
         if ([oldIDs isEqualToArray:newIDs]) return;
@@ -1746,14 +1997,14 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     UIView *wrap = [[UIView alloc] initWithFrame:self.tableView.bounds];
     wrap.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.text = self.loadError ? @"Could not load this chat." : @"How can I help?";
+    titleLabel.text = self.sessionCreationFailed ? @"Could not start this chat." : (self.loadError ? @"Could not load this chat." : @"How can I help?");
     titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
     titleLabel.textColor = [OCTheme textStrong];
     titleLabel.textAlignment = NSTextAlignmentCenter;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [wrap addSubview:titleLabel];
     UILabel *subLabel = [[UILabel alloc] init];
-    subLabel.text = self.loadError ? @"Start the engine, then tap here to retry." : @"Ask anything — the agent runs on this device.";
+    subLabel.text = self.sessionCreationFailed ? @"Tap here to retry." : (self.loadError ? @"Start the engine, then tap here to retry." : @"Ask anything — the agent runs on this device.");
     subLabel.font = [UIFont systemFontOfSize:15];
     subLabel.textColor = [OCTheme textBase];
     subLabel.textAlignment = NSTextAlignmentCenter;
@@ -1769,7 +2020,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         [subLabel.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:32],
         [subLabel.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-32],
     ]];
-    if (self.loadError) {
+    if (self.loadError || self.sessionCreationFailed) {
         wrap.userInteractionEnabled = YES;
         UITapGestureRecognizer *retryTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(retryLoadTapped)];
         [wrap addGestureRecognizer:retryTap];
@@ -1778,6 +2029,13 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)retryLoadTapped {
+    if ([self sessionCreationPending]) {
+        self.sessionCreationFailed = NO;
+        self.sessionCreationAttempts = 0;
+        [self updateEmptyState];
+        [self startSessionCreationIfNeeded];
+        return;
+    }
     [self reloadMessages];
 }
 
@@ -1952,15 +2210,11 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     }
     [self.pollTimer invalidate];
     self.waitingForReply = YES;
+    [OCServerClient setTurnActive:YES];
     [self updateSendButton];
     [self updateActivityFooter];
     [self logChat:[NSString stringWithFormat:@"poll started reason=%@", reason]];
-    __weak typeof(self) weakSelf = self;
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
-        (void)timer;
-        [weakSelf reloadMessages];
-        [weakSelf pollSessionStatus];
-    }];
+    [self reschedulePollTimer];
 }
 
 - (void)stopPolling {
@@ -1972,6 +2226,8 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
     self.waitingForReply = NO;
+    [OCServerClient setTurnActive:NO];
+    self.pollInterval = 2.0;
     [self updateSendButton];
     [self updateActivityFooter];
     [self refreshPills];
@@ -2020,21 +2276,26 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 // this turn's execution had started, which is how a turn
 // could end with no Working row, no reply and no error.
 - (void)pollSessionStatus {
+    if ([self sessionCreationPending] || self.statusFetchInFlight) return;
+    self.statusFetchInFlight = YES;
     __weak typeof(self) weakSelf = self;
     [[self serverClient] fetchSession:self.sessionID completion:^(NSDictionary *session, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        strongSelf.statusFetchInFlight = NO;
         if (error || !session) {
             if (!strongSelf.statusFetchFailing) {
                 strongSelf.statusFetchFailing = YES;
                 [strongSelf logChat:[NSString stringWithFormat:@"session status fetch failed: %@", error.localizedDescription ?: @"no session returned"]];
             }
+            [strongSelf notePollFailure];
             return;
         }
         if (strongSelf.statusFetchFailing) {
             strongSelf.statusFetchFailing = NO;
             [strongSelf logChat:@"session status fetch recovered"];
         }
+        [strongSelf notePollSuccess];
         NSDictionary *time = session[@"time"];
         if (![time isKindOfClass:[NSDictionary class]]) return;
         NSNumber *busyNum = time[@"busy"];
@@ -2096,6 +2357,34 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 
 - (void)sendPromptText:(NSString *)text files:(nullable NSArray *)files {
     if (!text.length) return;
+    if ([self sessionCreationPending]) {
+        // The session ID has not landed yet: queue the prompt,
+        // show the bubble and the Working state, and send on
+        // arrival. A second send while queued keeps its text
+        // in the composer (sendTapped routes here only when
+        // not waiting; the queue sets waiting, so the next
+        // tap is Stop, which cancels the queue).
+        if (self.queuedPromptText.length) {
+            [self showErrorMessage:@"Still starting this chat."];
+            return;
+        }
+        self.queuedPromptText = text;
+        self.queuedPromptFiles = files;
+        self.lastPromptText = text;
+        self.lastPromptFiles = files;
+        self.waitingForReply = YES;
+        [OCServerClient setTurnActive:YES];
+        [self updateSendButton];
+        [self updateActivityFooter];
+        [self rebuildDisplayItemsPreservingScroll:YES];
+        [self logChat:[NSString stringWithFormat:@"prompt queued (session creating) chars=%lu files=%lu", (unsigned long)text.length, (unsigned long)files.count]];
+        if (self.sessionCreationFailed) {
+            self.sessionCreationFailed = NO;
+            self.sessionCreationAttempts = 0;
+        }
+        [self startSessionCreationIfNeeded];
+        return;
+    }
     if (self.waitingForReply) {
         // Never stack a prompt silently behind a running
         // turn: the stop square and the Working row already
@@ -2125,15 +2414,16 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         if (error) {
-            [strongSelf logChat:[NSString stringWithFormat:@"prompt failed http=%ld error=%@", (long)status, error.localizedDescription ?: @"unknown"]];
-            [strongSelf stopPollingWithReason:@"prompt-http-error"];
-            [strongSelf showError:error];
-            // The prompt never landed: put the words back
-            // instead of losing them with the cleared composer.
-            if (!strongSelf.composer.text.length) {
-                strongSelf.composer.text = text;
-                [strongSelf textViewDidChange:strongSelf.composer];
-            }
+            // 2.3.0's prompt endpoint admits the input and
+            // schedules execution; it does not wait for the
+            // turn. A client timeout therefore does not mean
+            // the turn failed: on 2026-12-02 the session hit
+            // idle outcome=failed at 14:34:32 while the POST
+            // itself timed out at 14:34:55, and the old code
+            // stopped polling on the HTTP error. Reconcile
+            // from session status/messages first.
+            [strongSelf logChat:[NSString stringWithFormat:@"prompt transport uncertain http=%ld error=%@; reconciling", (long)status, error.localizedDescription ?: @"unknown"]];
+            [strongSelf reconcilePromptTransportWithText:text files:files status:status error:error attempt:1];
             return;
         }
         NSString *messageID = [message[@"id"] isKindOfClass:[NSString class]] ? message[@"id"] : @"-";
@@ -2145,6 +2435,56 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         [strongSelf reloadMessages];
         [strongSelf pollSessionStatus];
     }];
+}
+
+// After a prompt POST error, decide from the server's own
+// state whether the prompt landed: the user message is in
+// the thread, or the busy clock shows this turn executed.
+// Only when neither holds after a few checks is the send
+// treated as failed.
+- (void)reconcilePromptTransportWithText:(NSString *)text files:(nullable NSArray *)files status:(NSInteger)status error:(NSError *)error attempt:(NSUInteger)attempt {
+    __weak typeof(self) weakSelf = self;
+    [self reloadMessagesWithCompletion:^(NSError * _Nullable fetchError) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        (void)fetchError;
+        [strongSelf pollSessionStatus];
+        BOOL admitted = [strongSelf promptAppearsAdmittedForText:text];
+        if (admitted) {
+            [strongSelf logChat:[NSString stringWithFormat:@"prompt reconciled as accepted http=%ld attempt=%lu", (long)status, (unsigned long)attempt]];
+            if (files.count) {
+                [strongSelf.pendingAttachments removeObjectsInArray:files];
+                [strongSelf updateAttachmentsStrip];
+            }
+            if (!strongSelf.pollTimer) [strongSelf startPollingWithReason:@"prompt-reconciled"];
+            return;
+        }
+        if (attempt < 3) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) retrySelf = weakSelf;
+                if (!retrySelf) return;
+                [retrySelf reconcilePromptTransportWithText:text files:files status:status error:error attempt:attempt + 1];
+            });
+            return;
+        }
+        [strongSelf logChat:[NSString stringWithFormat:@"prompt not admitted after reconciliation http=%ld", (long)status]];
+        [strongSelf stopPollingWithReason:@"prompt-not-admitted"];
+        [strongSelf showError:error];
+        if (!strongSelf.composer.text.length) {
+            strongSelf.composer.text = text;
+            [strongSelf textViewDidChange:strongSelf.composer];
+        }
+    }];
+}
+
+- (BOOL)promptAppearsAdmittedForText:(NSString *)text {
+    NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
+    NSString *latestUser = [self latestUserTextFromMessages:chronological];
+    if (latestUser.length && [latestUser isEqualToString:text]) return YES;
+    if (self.sawBusyForTurn) return YES;
+    if (self.turnStartedAtMs > 0 && (self.lastSessionBusyMs >= self.turnStartedAtMs || self.lastSessionIdleMs > self.turnStartedAtMs)) return YES;
+    if ([self hasTerminalAssistantAfterLastUser]) return YES;
+    return NO;
 }
 
 - (void)retryLastPrompt:(UIButton *)sender {
@@ -2178,6 +2518,23 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)stopTapped {
+    if ([self sessionCreationPending]) {
+        // Stop while the session is still starting cancels
+        // the queued prompt and gives the words back.
+        if (self.queuedPromptText.length) {
+            self.composer.text = self.queuedPromptText;
+            [self textViewDidChange:self.composer];
+            self.queuedPromptText = nil;
+            self.queuedPromptFiles = nil;
+            self.waitingForReply = NO;
+            [OCServerClient setTurnActive:NO];
+            [self updateSendButton];
+            [self updateActivityFooter];
+            [self rebuildDisplayItemsPreservingScroll:NO];
+            [self logChat:@"queued prompt cancelled"];
+        }
+        return;
+    }
     self.userInterruptedTurn = YES;
     [self logChat:@"stop requested"];
     __weak typeof(self) weakSelf = self;
@@ -2250,6 +2607,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         strongSelf.currentModelID = modelID;
         strongSelf.currentProviderID = providerID;
         strongSelf.currentModelName = modelName;
+        if ([strongSelf sessionCreationPending]) strongSelf.desiredModelPending = YES;
         [strongSelf.modelChipButton setTitle:[strongSelf modelChipTitle] forState:UIControlStateNormal];
     };
     picker.dismissHandler = ^{
@@ -2498,7 +2856,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         self.sawBusyForTurn = YES;
         self.turnEndedIdle = NO;
         if (!self.waitingForReply && self.turnStartedAtMs > 0) [self startPollingWithReason:@"event-busy"];
-        [self reloadMessages];
+        [self scheduleEventReload];
         return;
     }
     if ([type isEqualToString:@"session.retry.scheduled"]) {
@@ -2510,14 +2868,14 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         self.sawBusyForTurn = YES;
         self.turnEndedIdle = NO;
         if (!self.waitingForReply) [self startPollingWithReason:@"retry"];
-        [self reloadMessages];
+        [self scheduleEventReload];
         return;
     }
     if ([type isEqualToString:@"session.step.failed"]) {
         [self logChat:[NSString stringWithFormat:@"step failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
         NSString *text = [OCChatViewController errorTextFromErrorValue:data[@"error"] fallback:@"The model did not finish the reply."];
         [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:data[@"error"]]];
-        [self reloadMessages];
+        [self scheduleEventReload];
         return;
     }
     if ([type isEqualToString:@"session.execution.failed"]) {
@@ -2537,7 +2895,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
             // A steered prompt replaced the running step; the
             // turn continues, so Working stays up.
             [self logChat:@"execution superseded; turn continues"];
-            [self reloadMessages];
+            [self scheduleEventReload];
             return;
         }
         [self finishTurnWithReason:@"execution-interrupted"];
@@ -2547,12 +2905,12 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         [self logChat:[NSString stringWithFormat:@"compaction failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
         NSString *text = [OCChatViewController errorTextFromErrorValue:data[@"error"] fallback:@"The chat could not be compacted."];
         [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:data[@"error"]]];
-        [self reloadMessages];
+        [self scheduleEventReload];
         return;
     }
     if ([type isEqualToString:@"session.tool.failed"]) {
         [self logChat:[NSString stringWithFormat:@"tool failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
-        [self reloadMessages];
+        [self scheduleEventReload];
         return;
     }
     if ([type isEqualToString:@"session.error"]) {
@@ -2571,7 +2929,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
             self.sawBusyForTurn = YES;
             self.turnEndedIdle = NO;
             if (!self.waitingForReply) [self startPollingWithReason:@"status-busy"];
-            [self reloadMessages];
+            [self scheduleEventReload];
         } else if ([statusType isEqualToString:@"idle"]) {
             [self finishTurnWithReason:@"status-idle"];
         }
@@ -2585,8 +2943,30 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     if ([type containsString:@"message"] || [type containsString:@"session"] ||
         [type containsString:@"permission"] || [type containsString:@"tool"] ||
         [type containsString:@"form"] || [type containsString:@"question"]) {
-        [self reloadMessages];
+        [self scheduleEventReload];
     }
+}
+
+// SSE can fire many events per second while text streams.
+// Coalesce them into at most one reload per 0.5 s; the poll
+// and the final fetch still guarantee the settled state.
+- (void)scheduleEventReload {
+    if (self.eventReloadScheduled) return;
+    NSTimeInterval since = self.lastEventReloadAt ? -[self.lastEventReloadAt timeIntervalSinceNow] : 1e9;
+    if (since >= 0.5) {
+        self.lastEventReloadAt = [NSDate date];
+        [self reloadMessages];
+        return;
+    }
+    self.eventReloadScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.5 - since) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.eventReloadScheduled = NO;
+        strongSelf.lastEventReloadAt = [NSDate date];
+        [strongSelf reloadMessages];
+    });
 }
 
 - (void)serverClientEventStreamDidFail:(NSError *)error {

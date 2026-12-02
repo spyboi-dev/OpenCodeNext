@@ -1,6 +1,48 @@
 // OCServerClient - talks to the real OpenCode server over HTTP + SSE.
 #import "OCServerClient.h"
 #import "OCUtil.h"
+#import "OCEngine.h"
+
+// One in-flight GET and every completion waiting on it. Duplicate
+// GETs (Threads refresh + warm-up, chat poll + SSE reload, picker
+// + Settings) share a single request instead of piling onto the
+// vsock bridge while the guest server is busy.
+@interface OCInFlightRequest : NSObject
+@property (nonatomic, strong) NSURLSessionDataTask *task;
+@property (nonatomic, strong) NSMutableArray *completions; // status completions
+@property (nonatomic, strong) NSDate *startedAt;
+@property (nonatomic, copy) NSString *tag;
+@property (nonatomic, assign) BOOL interactive;
+@end
+
+@implementation OCInFlightRequest
+@end
+
+static NSMutableDictionary<NSString *, OCInFlightRequest *> *OCInFlightRequests(void) {
+    static NSMutableDictionary *requests;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ requests = [NSMutableDictionary dictionary]; });
+    return requests;
+}
+
+static NSLock *OCClientStateLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+
+static NSInteger OCInteractiveInFlightCount = 0;
+static NSDate *OCLastInteractiveAt = nil;
+static BOOL OCTurnActive = NO;
+
+static void OCLogNet(NSString *line) {
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Net: %@", line]];
+}
+
+static long long OCMillisecondsSince(NSDate *date) {
+    return (long long)llround(-[date timeIntervalSinceNow] * 1000.0);
+}
 
 @interface OCServerClient ()
 @property (nonatomic, copy) NSString *serverURL;
@@ -9,6 +51,11 @@
 @property (nonatomic, strong, nullable) NSURLSessionDataTask *eventTask;
 @property (nonatomic, strong) NSMutableData *eventBuffer;
 @property (nonatomic, assign) BOOL eventStreamWanted;
+- (void)runRequest:(NSMutableURLRequest *)req tag:(nullable NSString *)tag coalesce:(BOOL)coalesce interactive:(BOOL)interactive
+    statusCompletion:(void (^)(id _Nullable json, NSInteger status, NSError * _Nullable error))completion;
+- (void)get:(NSString *)path tag:(nullable NSString *)tag timeout:(NSTimeInterval)timeout completion:(void (^)(id _Nullable, NSError * _Nullable))completion;
+- (void)post:(NSString *)path body:(nullable NSDictionary *)body tag:(nullable NSString *)tag timeout:(NSTimeInterval)timeout
+    statusCompletion:(void (^)(id _Nullable, NSInteger, NSError * _Nullable))completion;
 @end
 
 @implementation OCServerClient
@@ -45,6 +92,140 @@
     return req;
 }
 
++ (BOOL)hasInteractiveRequestInFlight {
+    [OCClientStateLock() lock];
+    BOOL busy = OCInteractiveInFlightCount > 0;
+    [OCClientStateLock() unlock];
+    return busy;
+}
+
++ (NSTimeInterval)secondsSinceInteractiveRequest {
+    [OCClientStateLock() lock];
+    NSDate *last = OCLastInteractiveAt;
+    [OCClientStateLock() unlock];
+    if (!last) return 1e9;
+    return -[last timeIntervalSinceNow];
+}
+
++ (void)setTurnActive:(BOOL)active {
+    [OCClientStateLock() lock];
+    OCTurnActive = active;
+    if (active) OCLastInteractiveAt = [NSDate date];
+    [OCClientStateLock() unlock];
+}
+
++ (BOOL)diagnosticsShouldDefer {
+    [OCClientStateLock() lock];
+    BOOL defer = OCTurnActive || OCInteractiveInFlightCount > 0 ||
+        (OCLastInteractiveAt && -[OCLastInteractiveAt timeIntervalSinceNow] < 20.0);
+    [OCClientStateLock() unlock];
+    return defer;
+}
+
++ (void)noteInteractiveStarted {
+    [OCClientStateLock() lock];
+    OCInteractiveInFlightCount++;
+    OCLastInteractiveAt = [NSDate date];
+    [OCClientStateLock() unlock];
+}
+
++ (void)noteInteractiveFinished {
+    [OCClientStateLock() lock];
+    if (OCInteractiveInFlightCount > 0) OCInteractiveInFlightCount--;
+    OCLastInteractiveAt = [NSDate date];
+    [OCClientStateLock() unlock];
+}
+
+#pragma mark - Disk cache
+
++ (NSString *)cacheDirectory {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [[docs stringByAppendingPathComponent:@"Engine"] stringByAppendingPathComponent:@"cache"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
++ (NSString *)cachePathForName:(NSString *)name {
+    return [[self cacheDirectory] stringByAppendingPathComponent:name];
+}
+
++ (NSArray *)readCacheNamed:(NSString *)name label:(NSString *)label {
+    NSString *path = [self cachePathForName:name];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) {
+        OCLogNet([NSString stringWithFormat:@"cache miss %@", label]);
+        return nil;
+    }
+    id json = [OCUtil jsonObjectFromData:data];
+    if (![json isKindOfClass:[NSDictionary class]] || ![json[@"data"] isKindOfClass:[NSArray class]]) {
+        OCLogNet([NSString stringWithFormat:@"cache miss %@ (unreadable)", label]);
+        return nil;
+    }
+    NSArray *items = json[@"data"];
+    NSNumber *updatedAt = json[@"updatedAt"];
+    long long ageMs = 0;
+    if ([updatedAt isKindOfClass:[NSNumber class]]) {
+        ageMs = (long long)llround(([[NSDate date] timeIntervalSince1970] * 1000.0) - updatedAt.doubleValue);
+        if (ageMs < 0) ageMs = 0;
+    }
+    OCLogNet([NSString stringWithFormat:@"cache hit %@ ageMs=%lld count=%lu", label, ageMs, (unsigned long)items.count]);
+    return items;
+}
+
++ (void)writeCacheNamed:(NSString *)name label:(NSString *)label items:(NSArray *)items {
+    if (!items) return;
+    NSDictionary *payload = @{
+        @"updatedAt": @((long long)llround([[NSDate date] timeIntervalSince1970] * 1000.0)),
+        @"data": items,
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!data.length) return;
+    NSString *path = [self cachePathForName:name];
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    if ([data writeToFile:tmp atomically:NO]) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [[NSFileManager defaultManager] moveItemAtPath:tmp toPath:path error:nil];
+        OCLogNet([NSString stringWithFormat:@"cache write %@ count=%lu", label, (unsigned long)items.count]);
+    }
+}
+
++ (NSArray *)cachedSessions { return [self readCacheNamed:@"sessions.json" label:@"sessions"]; }
++ (NSArray *)cachedModels { return [self readCacheNamed:@"models.json" label:@"models"]; }
++ (void)cacheSessions:(NSArray *)sessions { [self writeCacheNamed:@"sessions.json" label:@"sessions" items:sessions]; }
++ (void)cacheModels:(NSArray *)models { [self writeCacheNamed:@"models.json" label:@"models" items:models]; }
+
++ (void)upsertCachedSession:(NSDictionary *)session {
+    NSString *sessionID = session[@"id"];
+    if (![sessionID isKindOfClass:[NSString class]] || !sessionID.length) return;
+    NSMutableArray *items = [[self readCacheNamed:@"sessions.json" label:@"sessions"] mutableCopy] ?: [NSMutableArray array];
+    NSUInteger found = NSNotFound;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        id item = items[i];
+        if ([item isKindOfClass:[NSDictionary class]] && [item[@"id"] isEqual:sessionID]) { found = i; break; }
+    }
+    if (found != NSNotFound) [items replaceObjectAtIndex:found withObject:session];
+    else [items insertObject:session atIndex:0];
+    [self cacheSessions:items];
+}
+
++ (void)removeCachedSessionWithID:(NSString *)sessionID {
+    if (!sessionID.length) return;
+    NSMutableArray *items = [[self readCacheNamed:@"sessions.json" label:@"sessions"] mutableCopy];
+    if (!items) return;
+    NSMutableArray *kept = [NSMutableArray array];
+    for (id item in items) {
+        if ([item isKindOfClass:[NSDictionary class]] && [item[@"id"] isEqual:sessionID]) continue;
+        [kept addObject:item];
+    }
+    [self cacheSessions:kept];
+}
+
+#pragma mark - Request execution
+
+- (NSString *)coalesceKeyForRequest:(NSURLRequest *)req {
+    return [NSString stringWithFormat:@"%@ %@ %@", req.HTTPMethod ?: @"GET", req.URL.absoluteString ?: @"", self.serverURL ?: @""];
+}
+
 - (void)runRequest:(NSMutableURLRequest *)req completion:(void (^)(id _Nullable json, NSError * _Nullable error))completion {
     [self runRequest:req statusCompletion:^(id _Nullable json, NSInteger status, NSError * _Nullable error) {
         (void)status;
@@ -53,44 +234,122 @@
 }
 
 - (void)runRequest:(NSMutableURLRequest *)req statusCompletion:(void (^)(id _Nullable json, NSInteger status, NSError * _Nullable error))completion {
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-        completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (error) { dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, 0, error); }); return; }
-        NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-        if (http.statusCode < 200 || http.statusCode >= 300) {
-            // Surface the server's own error message when it sent
-            // one (form validation, session busy, ...): "Server
-            // returned HTTP 400" alone gives the user nothing to
-            // act on.
-            NSString *msg = nil;
-            if (data.length) {
-                id json = [OCUtil jsonObjectFromData:data];
-                if ([json isKindOfClass:[NSDictionary class]] && [json[@"message"] isKindOfClass:[NSString class]])
-                    msg = json[@"message"];
-            }
-            if (!msg.length) msg = [NSString stringWithFormat:@"Server returned HTTP %ld", (long)http.statusCode];
-            NSError *e = [NSError errorWithDomain:@"OCServerClient" code:http.statusCode
-                                         userInfo:@{NSLocalizedDescriptionKey: msg}];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, http.statusCode, e); });
+    [self runRequest:req tag:nil coalesce:NO interactive:YES statusCompletion:completion];
+}
+
+- (void)runRequest:(NSMutableURLRequest *)req tag:(nullable NSString *)tag coalesce:(BOOL)coalesce interactive:(BOOL)interactive
+    statusCompletion:(void (^)(id _Nullable json, NSInteger status, NSError * _Nullable error))completion {
+    BOOL canCoalesce = coalesce && [req.HTTPMethod isEqualToString:@"GET"];
+    NSString *key = canCoalesce ? [self coalesceKeyForRequest:req] : nil;
+    if (canCoalesce) {
+        [OCClientStateLock() lock];
+        OCInFlightRequest *existing = OCInFlightRequests()[key];
+        if (existing) {
+            [existing.completions addObject:[completion copy]];
+            [OCClientStateLock() unlock];
+            if (tag.length) OCLogNet([NSString stringWithFormat:@"%@ coalesced", tag]);
             return;
         }
+        OCInFlightRequest *flight = [[OCInFlightRequest alloc] init];
+        flight.completions = [NSMutableArray arrayWithObject:[completion copy]];
+        flight.startedAt = [NSDate date];
+        flight.tag = tag ?: @"";
+        flight.interactive = interactive;
+        OCInFlightRequests()[key] = flight;
+        [OCClientStateLock() unlock];
+    }
+    NSDate *startedAt = [NSDate date];
+    if (interactive) [OCServerClient noteInteractiveStarted];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+        (void)weakSelf;
+        NSInteger status = 0;
         id json = nil;
-        if (data.length) json = [OCUtil jsonObjectFromData:data];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(json, http.statusCode, nil); });
+        NSError *resultError = error;
+        if (!error) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            status = http.statusCode;
+            if (status < 200 || status >= 300) {
+                // Surface the server's own error message when it sent
+                // one (form validation, session busy, ...): "Server
+                // returned HTTP 400" alone gives the user nothing to
+                // act on.
+                NSString *msg = nil;
+                if (data.length) {
+                    id parsed = [OCUtil jsonObjectFromData:data];
+                    if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"message"] isKindOfClass:[NSString class]])
+                        msg = parsed[@"message"];
+                }
+                if (!msg.length) msg = [NSString stringWithFormat:@"Server returned HTTP %ld", (long)status];
+                resultError = [NSError errorWithDomain:@"OCServerClient" code:status
+                                             userInfo:@{NSLocalizedDescriptionKey: msg}];
+            } else if (data.length) {
+                json = [OCUtil jsonObjectFromData:data];
+            }
+        }
+        if (tag.length) {
+            OCLogNet([NSString stringWithFormat:@"%@ http=%ld ms=%lld", tag, (long)status, OCMillisecondsSince(startedAt)]);
+        }
+        if (interactive) [OCServerClient noteInteractiveFinished];
+        NSMutableArray *completions = nil;
+        if (canCoalesce) {
+            [OCClientStateLock() lock];
+            OCInFlightRequest *flight = OCInFlightRequests()[key];
+            completions = flight.completions;
+            [OCInFlightRequests() removeObjectForKey:key];
+            [OCClientStateLock() unlock];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completions.count) {
+                for (id block in completions) {
+                    void (^cb)(id, NSInteger, NSError *) = block;
+                    cb(json, status, resultError);
+                }
+            } else {
+                completion(json, status, resultError);
+            }
+        });
     }];
+    if (canCoalesce) {
+        [OCClientStateLock() lock];
+        OCInFlightRequest *flight = OCInFlightRequests()[key];
+        if (flight) flight.task = task;
+        [OCClientStateLock() unlock];
+    }
     [task resume];
 }
 
 - (void)get:(NSString *)path completion:(void (^)(id _Nullable, NSError * _Nullable))completion {
-    [self runRequest:[self requestForPath:path method:@"GET" body:nil] completion:completion];
+    [self get:path tag:nil timeout:30 completion:completion];
+}
+
+- (void)get:(NSString *)path tag:(nullable NSString *)tag timeout:(NSTimeInterval)timeout completion:(void (^)(id _Nullable, NSError * _Nullable))completion {
+    NSMutableURLRequest *req = [self requestForPath:path method:@"GET" body:nil];
+    req.timeoutInterval = timeout;
+    [self runRequest:req tag:tag coalesce:YES interactive:YES statusCompletion:^(id json, NSInteger status, NSError *error) {
+        (void)status;
+        completion(json, error);
+    }];
 }
 
 - (void)post:(NSString *)path body:(nullable NSDictionary *)body completion:(void (^)(id _Nullable, NSError * _Nullable))completion {
-    [self runRequest:[self requestForPath:path method:@"POST" body:body ?: @{}] completion:completion];
+    [self post:path body:body tag:nil timeout:30 statusCompletion:^(id json, NSInteger status, NSError *error) {
+        (void)status;
+        completion(json, error);
+    }];
+}
+
+- (void)post:(NSString *)path body:(nullable NSDictionary *)body tag:(nullable NSString *)tag timeout:(NSTimeInterval)timeout
+    statusCompletion:(void (^)(id _Nullable, NSInteger, NSError * _Nullable))completion {
+    NSMutableURLRequest *req = [self requestForPath:path method:@"POST" body:body ?: @{}];
+    req.timeoutInterval = timeout;
+    [self runRequest:req tag:tag coalesce:NO interactive:YES statusCompletion:completion];
 }
 
 - (void)delete:(NSString *)path completion:(void (^)(id _Nullable, NSError * _Nullable))completion {
-    [self runRequest:[self requestForPath:path method:@"DELETE" body:nil] completion:completion];
+    NSMutableURLRequest *req = [self requestForPath:path method:@"DELETE" body:nil];
+    [self runRequest:req completion:completion];
 }
 
 + (NSArray *)dataArrayFromResponse:(nullable id)json {
@@ -117,15 +376,20 @@
     // so 5 s bounds that to one tick. Other calls keep 30 s.
     NSMutableURLRequest *req = [self requestForPath:@"/api/info" method:@"GET" body:nil];
     req.timeoutInterval = 5;
-    [self runRequest:req completion:^(id json, NSError *error) {
+    // Background: the 5 s probe must not count as user activity,
+    // or diagnostics deferral would never clear.
+    [self runRequest:req tag:nil coalesce:NO interactive:NO statusCompletion:^(id json, NSInteger status, NSError *error) {
+        (void)status;
         if (error) { completion(NO, nil, error); return; }
         completion(YES, [json isKindOfClass:[NSDictionary class]] ? json : @{}, nil);
     }];
 }
 
 - (void)listSessionsWithCompletion:(void (^)(NSArray * _Nullable, NSError * _Nullable))completion {
-    [self get:@"/api/session" completion:^(id json, NSError *error) {
-        completion(error ? nil : [OCServerClient dataArrayFromResponse:json], error);
+    [self get:@"/api/session" tag:@"session-list" timeout:60 completion:^(id json, NSError *error) {
+        NSArray *items = error ? nil : [OCServerClient dataArrayFromResponse:json];
+        if (!error && items) [OCServerClient cacheSessions:items];
+        completion(items, error);
     }];
 }
 
@@ -134,9 +398,11 @@
     NSMutableDictionary *body = [NSMutableDictionary dictionary];
     if (title.length) body[@"title"] = title;
     if (agent.length) body[@"agent"] = agent;
-    [self post:@"/api/session" body:body completion:^(id json, NSError *error) {
+    [self post:@"/api/session" body:body tag:@"session-create" timeout:60 statusCompletion:^(id json, NSInteger status, NSError *error) {
+        (void)status;
         NSDictionary *session = nil;
         if ([json isKindOfClass:[NSDictionary class]] && [json[@"data"] isKindOfClass:[NSDictionary class]]) session = json[@"data"];
+        if (!error && session) [OCServerClient upsertCachedSession:session];
         completion(session, error);
     }];
 }
@@ -151,8 +417,27 @@
 }
 
 - (void)deleteSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable))completion {
+    [self deleteSession:sessionID attempt:1 statusCompletion:^(NSInteger status, NSError *error) {
+        (void)status;
+        completion(error);
+    }];
+}
+
+- (void)deleteSession:(NSString *)sessionID attempt:(NSUInteger)attempt
+     statusCompletion:(void (^)(NSInteger status, NSError * _Nullable error))completion {
+    // DELETE /api/session/:sessionID is the pinned 2.3.0 delete
+    // route (session.remove, NoContent on success). A 404 means
+    // an earlier timed-out attempt already landed; Threads
+    // treats it as done.
     NSString *path = [NSString stringWithFormat:@"/api/session/%@", sessionID];
-    [self delete:path completion:^(id json, NSError *error) { (void)json; completion(error); }];
+    NSMutableURLRequest *req = [self requestForPath:path method:@"DELETE" body:nil];
+    req.timeoutInterval = 60;
+    NSString *tag = [NSString stringWithFormat:@"session-delete attempt=%lu", (unsigned long)attempt];
+    [self runRequest:req tag:tag coalesce:NO interactive:YES statusCompletion:^(id json, NSInteger status, NSError *error) {
+        (void)json;
+        if (!error || status == 404) [OCServerClient removeCachedSessionWithID:sessionID];
+        completion(status, error);
+    }];
 }
 
 - (void)forkSession:(NSString *)sessionID completion:(void (^)(NSDictionary * _Nullable, NSError * _Nullable))completion {
@@ -195,7 +480,13 @@
     NSMutableDictionary *body = [NSMutableDictionary dictionaryWithDictionary:@{@"text": text ?: @""}];
     if (files.count) body[@"files"] = files;
     NSMutableURLRequest *req = [self requestForPath:path method:@"POST" body:body];
-    [self runRequest:req statusCompletion:^(id json, NSInteger status, NSError *error) {
+    // 2.3.0 prompt admits the input durably and schedules the
+    // agent loop; it does not wait for the turn. Admission can
+    // still be slow while the server is busy, so allow 90 s and
+    // let the chat reconcile a transport timeout from session
+    // status/messages instead of calling the turn failed.
+    req.timeoutInterval = 90;
+    [self runRequest:req tag:@"prompt-post" coalesce:NO interactive:YES statusCompletion:^(id json, NSInteger status, NSError *error) {
         NSDictionary *message = nil;
         if ([json isKindOfClass:[NSDictionary class]] && [json[@"data"] isKindOfClass:[NSDictionary class]]) message = json[@"data"];
         completion(message, status, error);
@@ -210,8 +501,10 @@
 #pragma mark - Models, providers, context, diff
 
 - (void)listModelsWithCompletion:(void (^)(NSArray * _Nullable, NSError * _Nullable))completion {
-    [self get:@"/api/model" completion:^(id json, NSError *error) {
-        completion(error ? nil : [OCServerClient dataArrayFromResponse:json], error);
+    [self get:@"/api/model" tag:@"model-list" timeout:60 completion:^(id json, NSError *error) {
+        NSArray *items = error ? nil : [OCServerClient dataArrayFromResponse:json];
+        if (!error && items) [OCServerClient cacheModels:items];
+        completion(items, error);
     }];
 }
 
@@ -308,16 +601,22 @@
 }
 
 - (void)readFileAtPath:(NSString *)path completion:(void (^)(NSString * _Nullable, NSError * _Nullable))completion {
+    [self readFileAtPath:path background:NO completion:completion];
+}
+
+- (void)readFileAtPath:(NSString *)path background:(BOOL)background completion:(void (^)(NSString * _Nullable, NSError * _Nullable))completion {
     NSString *encoded = [path stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
     NSString *urlPath = [NSString stringWithFormat:@"/api/fs/read/%@", encoded ?: @""];
     NSURL *url = [NSURL URLWithString:[self.serverURL stringByAppendingString:urlPath]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    req.timeoutInterval = 30;
+    req.timeoutInterval = background ? 20 : 30;
     NSString *auth = [self authHeader];
     if (auth.length) [req setValue:auth forHTTPHeaderField:@"Authorization"];
+    if (!background) [OCServerClient noteInteractiveStarted];
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
         (void)response;
+        if (!background) [OCServerClient noteInteractiveFinished];
         NSString *text = nil;
         if (!error && data.length) text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!text && data.length) {
@@ -344,7 +643,7 @@
     NSURL *url = [NSURL URLWithString:[self.serverURL stringByAppendingString:urlPath]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
-    req.timeoutInterval = 30;
+    req.timeoutInterval = 60;
     NSString *auth = [self authHeader];
     if (auth.length) [req setValue:auth forHTTPHeaderField:@"Authorization"];
     [req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];

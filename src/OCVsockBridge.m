@@ -3,12 +3,29 @@
 #import "OCVsockBridge.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <poll.h>
 #import <sys/socket.h>
 #import <unistd.h>
 
 static const uint32_t kVsockConnectTimeoutMs = 5000;
-static const NSUInteger kMaxTrackedFds = 64;
+static const NSUInteger kMaxTrackedFds = 256;
+
+// Small HTTP requests must not wait on Nagle or a shallow
+// buffer while the guest server is busy: TCP_NODELAY on the
+// loopback side, 256 KB socket buffers on both fds (best
+// effort; the vsock fd ignores what it does not support).
+// Keep-alive is untouched: the fd pair stays open until
+// either side closes, so NSURLSession reuses connections
+// across requests instead of paying a new vsock connect
+// (and a new guest socat fork) per request.
+static void OCTuneBridgeFd(int fd, BOOL tcp) {
+    int one = 1;
+    if (tcp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int size = 262144;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+}
 
 @interface OCVsockBridge () {
     OCVsockConnectBlock _connectVsock;
@@ -67,7 +84,7 @@ static const NSUInteger kMaxTrackedFds = 64;
     addr.sin_family = AF_INET;
     addr.sin_port = htons(localPort);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 32) != 0) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
         close(fd);
         if (error) *error = [NSError errorWithDomain:@"OCVsockBridge" code:3 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Could not listen on 127.0.0.1:%u", localPort]}];
         return NO;
@@ -109,6 +126,7 @@ static const NSUInteger kMaxTrackedFds = 64;
             if (!_running) return;
             continue;
         }
+        OCTuneBridgeFd(client, YES);
         [self trackFd:client];
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -132,6 +150,7 @@ static const NSUInteger kMaxTrackedFds = 64;
         close(client);
         return;
     }
+    OCTuneBridgeFd(vsock, NO);
     [self trackFd:vsock];
     __weak typeof(self) weakSelf = self;
     dispatch_group_t group = dispatch_group_create();
@@ -155,7 +174,7 @@ static const NSUInteger kMaxTrackedFds = 64;
 }
 
 - (void)pumpFrom:(int)src to:(int)dst {
-    uint8_t buffer[16384];
+    uint8_t buffer[65536];
     while (YES) {
         struct pollfd pfd;
         pfd.fd = src;

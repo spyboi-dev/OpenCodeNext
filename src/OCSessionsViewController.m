@@ -23,7 +23,17 @@
 @property (nonatomic, strong, nullable) id engineStateToken;
 @property (nonatomic, copy, nullable) NSString *searchText;
 @property (nonatomic, assign) BOOL listLoadFailed;
-@property (nonatomic, assign) BOOL creatingSession;
+@property (nonatomic, assign) BOOL sessionsFetchInFlight;
+@property (nonatomic, assign) BOOL sessionsRetryPending;
+@property (nonatomic, assign) NSTimeInterval sessionsBackoff;
+// Sessions the user swiped away whose server delete has not
+// landed yet. Refresh results filter these out so a row never
+// resurrects while its delete retries in the background.
+@property (nonatomic, strong) NSMutableSet<NSString *> *pendingDeleteIDs;
+// A status line that outranks the engine state (delete
+// progress, refresh retrying, delete failure) until the next
+// successful refresh clears it.
+@property (nonatomic, copy, nullable) NSString *statusOverride;
 @end
 
 // Relative time, t3code's way ("2m ago", "3h ago", "Yesterday").
@@ -131,6 +141,20 @@ static NSString *OCGreetingForNow(void) {
         (void)state;
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateStatusLine]; });
     }];
+
+    // Cache first: render the persisted session list now, so
+    // Threads paints instantly even while the guest server is
+    // busy. viewWillAppear refreshes in the background and
+    // updates in place; a failed refresh keeps these rows.
+    self.pendingDeleteIDs = [NSMutableSet set];
+    self.sessionsBackoff = 5.0;
+    NSArray *cached = [OCServerClient cachedSessions];
+    if (cached.count) {
+        self.sessions = cached;
+        [self groupSessionsIntoSections];
+        [self.tableView reloadData];
+        [self updateStatusLine];
+    }
 }
 
 - (void)dealloc {
@@ -140,12 +164,26 @@ static NSString *OCGreetingForNow(void) {
 // Status line for the current engine state, without clobbering a
 // load failure (which explains itself) or the empty-list hint.
 - (void)updateStatusLine {
+    if (self.statusOverride.length) {
+        self.statusLabel.text = self.statusOverride;
+        return;
+    }
     if (self.listLoadFailed) return;
     if (!self.sessions.count) {
         self.statusLabel.text = @"No sessions yet. Tap + to start one.";
         return;
     }
     self.statusLabel.text = [NSString stringWithFormat:@"Engine: %@", [OCEngine shared].stateDescription];
+}
+
+- (NSArray *)sessionsExcludingPendingDeletes:(NSArray *)sessions {
+    if (!self.pendingDeleteIDs.count) return sessions ?: @[];
+    NSMutableArray *kept = [NSMutableArray array];
+    for (id item in sessions) {
+        if ([item isKindOfClass:[NSDictionary class]] && [self.pendingDeleteIDs containsObject:item[@"id"] ?: @""]) continue;
+        [kept addObject:item];
+    }
+    return kept;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -172,31 +210,60 @@ static NSString *OCGreetingForNow(void) {
 }
 
 - (void)reloadSessions {
+    // Background refresh over the cached list: one fetch at a
+    // time (the client also coalesces duplicates), rows stay
+    // visible while it runs, and a transient timeout keeps the
+    // rows and retries with backoff instead of clearing the
+    // list into "Could not load chats".
+    if (self.sessionsFetchInFlight) return;
+    self.sessionsFetchInFlight = YES;
     OCEngine *engine = [OCEngine shared];
-    self.statusLabel.text = [NSString stringWithFormat:@"Engine: %@", engine.stateDescription];
+    if (!self.statusOverride.length && self.sessions.count) {
+        self.statusLabel.text = [NSString stringWithFormat:@"Engine: %@", engine.stateDescription];
+    }
+    __weak typeof(self) weakSelf = self;
     [[self client] listSessionsWithCompletion:^(NSArray *sessions, NSError *error) {
-        [self.refreshControl endRefreshing];
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.sessionsFetchInFlight = NO;
+        [strongSelf.refreshControl endRefreshing];
         if (error) {
-            // No modal for this normal state: the reason stays in
-            // the status line, and pull to refresh retries. Clear
-            // the list too, or it keeps showing chats from the last
-            // run that can no longer be opened. Name the underlying
-            // error: "Start the engine" lied on c360a14, when the
-            // engine was running and the server simply was not
-            // listening on 4096.
-            self.listLoadFailed = YES;
-            self.sessions = @[];
-            [self groupSessionsIntoSections];
-            [self.tableView reloadData];
-            self.statusLabel.text = [NSString stringWithFormat:@"Engine: %@  ·  Could not load chats (%@). Pull to retry.", engine.stateDescription, error.localizedDescription ?: @"server not answering"];
+            if (strongSelf.sessions.count) {
+                strongSelf.statusOverride = [NSString stringWithFormat:@"Engine: %@  ·  Could not refresh chats (%@). Retrying…", engine.stateDescription, error.localizedDescription ?: @"server not answering"];
+                [strongSelf updateStatusLine];
+                [strongSelf scheduleSessionsRetry];
+            } else {
+                strongSelf.listLoadFailed = YES;
+                strongSelf.statusLabel.text = [NSString stringWithFormat:@"Engine: %@  ·  Could not load chats (%@). Pull to retry.", engine.stateDescription, error.localizedDescription ?: @"server not answering"];
+            }
             return;
         }
-        self.listLoadFailed = NO;
-        self.sessions = sessions ?: @[];
-        [self groupSessionsIntoSections];
-        [self.tableView reloadData];
-        if (!self.sessions.count) self.statusLabel.text = @"No sessions yet. Tap + to start one.";
+        strongSelf.listLoadFailed = NO;
+        strongSelf.sessionsBackoff = 5.0;
+        if (![strongSelf.statusOverride hasPrefix:@"Deleting"] && ![strongSelf.statusOverride isEqualToString:@"Could not delete that chat. Try again."]) {
+            strongSelf.statusOverride = nil;
+        }
+        strongSelf.sessions = [strongSelf sessionsExcludingPendingDeletes:sessions];
+        [strongSelf groupSessionsIntoSections];
+        [strongSelf.tableView reloadData];
+        [strongSelf updateStatusLine];
+        if (!strongSelf.sessions.count && !strongSelf.statusOverride.length) strongSelf.statusLabel.text = @"No sessions yet. Tap + to start one.";
     }];
+}
+
+- (void)scheduleSessionsRetry {
+    if (self.sessionsRetryPending) return;
+    self.sessionsRetryPending = YES;
+    NSTimeInterval delay = self.sessionsBackoff;
+    self.sessionsBackoff = MIN(30.0, self.sessionsBackoff * 2.0);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.sessionsRetryPending = NO;
+        if (!strongSelf.view.window) return;
+        [strongSelf reloadSessions];
+    });
 }
 
 // Group the list into Today / Earlier by time.created. Sessions
@@ -251,23 +318,20 @@ static NSString *OCGreetingForNow(void) {
 }
 
 - (void)newChat {
-    // + starts a real OpenCode session first, then opens the
-    // native chat on it: the chat needs a session ID to load
-    // messages and send prompts.
-    if (self.creatingSession) return;
-    self.creatingSession = YES;
-    self.statusLabel.text = @"Starting a new chat…";
-    __weak typeof(self) weakSelf = self;
-    [[self client] createSessionWithTitle:nil agent:nil completion:^(NSDictionary *session, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.creatingSession = NO;
-        if (error || !session[@"id"]) {
-            strongSelf.statusLabel.text = [NSString stringWithFormat:@"Could not start a chat (%@). Pull to retry.", error.localizedDescription ?: @"server not answering"];
-            return;
-        }
-        [strongSelf openChatWithSession:session];
-    }];
+    // + opens the chat at once on a local placeholder; the
+    // chat creates the server session in the background and
+    // queues a prompt sent before the session ID lands. The
+    // old flow blocked on the whole create round trip, which
+    // timed out while the server was busy.
+    NSMutableDictionary *placeholder = [NSMutableDictionary dictionary];
+    placeholder[@"id"] = @"";
+    placeholder[@"title"] = @"New thread";
+    placeholder[@"pendingCreate"] = @YES;
+    OCSettings *settings = [OCSettings shared];
+    if (settings.model.length) {
+        placeholder[@"model"] = @{@"id": settings.model, @"providerID": settings.modelProviderID ?: @""};
+    }
+    [self openChatWithSession:placeholder];
 }
 
 - (void)openSession:(NSDictionary *)session {
@@ -350,21 +414,66 @@ static NSString *OCGreetingForNow(void) {
     if (editingStyle != UITableViewCellEditingStyleDelete) return;
     NSDictionary *s = [self sessionsInSection:indexPath.section][indexPath.row];
     NSString *sessionID = s[@"id"];
-    if (![sessionID isKindOfClass:[NSString class]]) return;
+    if (![sessionID isKindOfClass:[NSString class]] || !sessionID.length) return;
+    if ([self.pendingDeleteIDs containsObject:sessionID]) return;
+    // Optimistic delete: the row goes now; the server delete
+    // runs in the background with retry/backoff. The old flow
+    // waited on the round trip, timed out while the server
+    // was busy, and left the row in place with a failure
+    // message. The row only comes back if every attempt
+    // fails.
+    NSUInteger originalIndex = [self.sessions indexOfObject:s];
+    [self.pendingDeleteIDs addObject:sessionID];
+    NSMutableArray *kept = [self.sessions mutableCopy];
+    [kept removeObject:s];
+    self.sessions = kept;
+    [OCServerClient cacheSessions:kept];
+    [self groupSessionsIntoSections];
+    [tableView reloadData];
+    self.statusOverride = @"Deleting chat…";
+    [self updateStatusLine];
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Threads: delete start session=%@", sessionID]];
+    [self deleteSession:s originalIndex:originalIndex attempt:1];
+}
+
+- (void)deleteSession:(NSDictionary *)session originalIndex:(NSUInteger)originalIndex attempt:(NSUInteger)attempt {
+    NSString *sessionID = session[@"id"];
     __weak typeof(self) weakSelf = self;
-    [[self client] deleteSession:sessionID completion:^(NSError *error) {
+    [[self client] deleteSession:sessionID attempt:attempt statusCompletion:^(NSInteger status, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (error) {
-            // A swipe delete that fails used to look like it worked
-            // (the row vanished, then came back on the next load
-            // with no explanation). Keep the row and say so in the
-            // status line instead of reloading over the message.
-            strongSelf.statusLabel.text = @"Could not delete that chat. Try again.";
-            [strongSelf.tableView reloadData];
+        // A 404 means an earlier timed-out attempt landed.
+        if (!error || status == 404) {
+            [strongSelf.pendingDeleteIDs removeObject:sessionID];
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Threads: delete done session=%@ attempt=%lu http=%ld", sessionID, (unsigned long)attempt, (long)status]];
+            if ([strongSelf.statusOverride isEqualToString:@"Deleting chat…"]) strongSelf.statusOverride = nil;
+            [strongSelf updateStatusLine];
+            [strongSelf reloadSessions];
             return;
         }
-        [strongSelf reloadSessions];
+        if (attempt < 4) {
+            NSTimeInterval delay = attempt == 1 ? 2.0 : (attempt == 2 ? 5.0 : 10.0);
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Threads: delete retry session=%@ attempt=%lu http=%ld in %.0fs", sessionID, (unsigned long)attempt, (long)status, delay]];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) retrySelf = weakSelf;
+                if (!retrySelf) return;
+                if (![retrySelf.pendingDeleteIDs containsObject:sessionID]) return;
+                [retrySelf deleteSession:session originalIndex:originalIndex attempt:attempt + 1];
+            });
+            return;
+        }
+        // Retries exhausted: put the row back where it was.
+        [strongSelf.pendingDeleteIDs removeObject:sessionID];
+        NSMutableArray *restored = [strongSelf.sessions mutableCopy];
+        NSUInteger insertAt = originalIndex == NSNotFound ? restored.count : MIN(originalIndex, restored.count);
+        [restored insertObject:session atIndex:insertAt];
+        strongSelf.sessions = restored;
+        [OCServerClient cacheSessions:restored];
+        [strongSelf groupSessionsIntoSections];
+        [strongSelf.tableView reloadData];
+        strongSelf.statusOverride = @"Could not delete that chat. Try again.";
+        [strongSelf updateStatusLine];
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Threads: delete failed session=%@ attempts=%lu http=%ld", sessionID, (unsigned long)attempt, (long)status]];
     }];
 }
 

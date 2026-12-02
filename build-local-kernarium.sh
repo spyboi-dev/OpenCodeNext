@@ -115,7 +115,21 @@ echo "== KRuntime OK (sha256 $KRUNTIME_SHA)"
 rm -rf "$OUT"
 mkdir -p "$APP/Frameworks"
 
-BUILD_ID="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+# The DYLD marker must stamp the code commit that is actually
+# in the binary. 890ae96 stamped its parent docs commit
+# because the build ran before the code commit existed. So:
+# tracked source must be committed first (OC_ALLOW_DIRTY=1
+# overrides for throwaway dev builds), and OC_BUILD_ID can
+# pin the marker explicitly.
+if [ "${OC_ALLOW_DIRTY:-0}" != "1" ]; then
+  if ! git diff --quiet HEAD -- src build-local-kernarium.sh build-kernarium.sh verify-local.py 2>/dev/null || \
+     ! git diff --cached --quiet -- src build-local-kernarium.sh build-kernarium.sh verify-local.py 2>/dev/null; then
+    echo "Tracked source is dirty: commit the code first so the build marker stamps the code commit (or set OC_ALLOW_DIRTY=1 for a dev build)." >&2
+    exit 1
+  fi
+fi
+BUILD_ID="${OC_BUILD_ID:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}"
+echo "== build id $BUILD_ID"
 CLANG=clang-18
 CFLAGS="-target arm64-apple-ios$MIN -isysroot $SDK -miphoneos-version-min=$MIN -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations -DOC_KERNARIUM_LINKED=1 -DOC_BUILD_ID=\"${BUILD_ID}\" -I$SRC -F$SDK/System/Library/SubFrameworks -F$SDK/System/Library/PrivateFrameworks"
 

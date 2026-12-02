@@ -239,8 +239,10 @@ new_strings = ["Retrying in 60s", "Automatic retry: starting engine",
                # Phase 2 goes only after the server probe first
                # succeeds, and the diagnostics are a script
                # refreshed every 10 s.
-               "cliBootstrap",
-               "CLI launch started",
+               "diagnosticsBootstrap",
+               "terminalBootstrap",
+               "Diagnostics bootstrap started",
+               "Terminal launch started",
                "diag-snapshot.sh",
                "diag-loop.sh",
                "Guest diagnostics not available via server yet (attempt ",
@@ -253,10 +255,13 @@ new_strings = ["Retrying in 60s", "Automatic retry: starting engine",
                # written through the server's file API and only
                # the one-line `sh` is typed; console typing is
                # the fallback if the write fails.
-               "cli-bootstrap.sh",
+               "diag-bootstrap.sh",
+               "terminal-bootstrap.sh",
                "experimental/fs/write",
-               "CLI bootstrap write failed",
-               "sh /tmp/cli-bootstrap.sh",
+               "Diagnostics bootstrap write failed",
+               "Terminal bootstrap write failed",
+               "sh /tmp/diag-bootstrap.sh",
+               "sh /tmp/terminal-bootstrap.sh",
                # Repeated diagnostics fetching (25bb172 logs: the
                # only fetched block was the first snapshot, taken
                # before the TUI started, and the later snapshots
@@ -657,6 +662,112 @@ check("picker: compact flexible sizing", "OCModelPickerRowHeight = 44" in _picke
       and "* OCModelPickerRowHeight + 24" in _picker_src
       and "sizeWithAttributes" in _picker_src
       and "OCModelPickerMaxWidthFraction = 0.78" in _picker_src)
+# Speed fix (2026-12-02, device test of 890ae96: "chat not
+# deleting new chat taking too much time and also module
+# loading too much time" + "u need to make the server
+# faster"): cache-first Threads/Model picker, optimistic
+# delete with retry, instant new chat with queued prompt,
+# request coalescing/backoff, prompt POST reconciliation,
+# lazy TUI, warm-up, verified server tuning, guest PERF
+# probes, bridge tuning, dynamic vCPUs, Net: timing logs,
+# and a build marker that stamps the code commit.
+_sessions_src = _src("src/OCSessionsViewController.m")
+_desktop_src = _src("src/OCDesktopViewController.m")
+_bridge_src = _src("src/OCVsockBridge.m")
+_glue_src = _src("src/KernGlue.m")
+_build_local = _src("build-local-kernarium.sh")
+check("client: disk cache sessions/models", "cachedSessions" in _client_src
+      and "cachedModels" in _client_src and "sessions.json" in _client_src
+      and "models.json" in _client_src and "cache hit" in _client_src
+      and "cache miss" in _client_src)
+check("client: GET coalescing", "OCInFlightRequest" in _client_src
+      and "coalesceKeyForRequest" in _client_src and "coalesced" in _client_src)
+check("client: 60s timeouts for list/create/delete/models",
+      _client_src.count("timeout:60") >= 3 and "req.timeoutInterval = 60" in _client_src)
+check("client: prompt 90s timeout", "req.timeoutInterval = 90" in _client_src)
+check("client: Net timing logs", "session-list" in _client_src
+      and "session-create" in _client_src and "session-delete attempt=" in _client_src
+      and "model-list" in _client_src and "prompt-post" in _client_src
+      and "http=%ld ms=%lld" in _client_src)
+check("client: diagnostics deferral state", "diagnosticsShouldDefer" in _client_src
+      and "setTurnActive" in _client_src and "hasInteractiveRequestInFlight" in _client_src)
+check("client: delete endpoint + 404 handling", "DELETE" in _client_src
+      and "status == 404" in _client_src and "removeCachedSessionWithID" in _client_src)
+check("threads: cache renders first", "cachedSessions" in _sessions_src
+      and "sessionsFetchInFlight" in _sessions_src and "scheduleSessionsRetry" in _sessions_src)
+check("threads: refresh keeps rows on failure", "Could not refresh chats" in _sessions_src
+      and "self.sessions = @[]" not in _sessions_src)
+check("threads: optimistic delete with retry", "pendingDeleteIDs" in _sessions_src
+      and "deleteSession:session originalIndex" in _sessions_src
+      and "Deleting chat" in _sessions_src and "attempt < 4" in _sessions_src
+      and "status == 404" in _sessions_src)
+check("threads: instant new chat placeholder", "pendingCreate" in _sessions_src
+      and "Starting a new chat" not in _sessions_src
+      and "createSessionWithTitle" not in _sessions_src)
+check("picker: cache renders first", "cachedModels" in _picker_src
+      and "applyModels" in _picker_src and "reloadInFlight" in _picker_src
+      and "preferredSizeForScreenWidth" in _picker_src)
+check("picker: pending-session pick is local", "!self.sessionID.length" in _picker_src)
+check("chat: pending session creation", "startSessionCreationIfNeeded" in _chat_src
+      and "sessionCreationPending" in _chat_src and "session created id=" in _chat_src)
+check("chat: queued prompt", "queuedPromptText" in _chat_src
+      and "prompt queued (session creating)" in _chat_src
+      and "flushQueuedPrompt" in _chat_src and "queued:prompt" in _chat_src)
+check("chat: desired model applied after create", "desiredModelPending" in _chat_src
+      and "applyDesiredModelThenFlushQueue" in _chat_src)
+check("chat: fetch guards + poll backoff", "messagesFetchInFlight" in _chat_src
+      and "statusFetchInFlight" in _chat_src and "permissionsFetchInFlight" in _chat_src
+      and "formsFetchInFlight" in _chat_src and "pillsFetchInFlight" in _chat_src
+      and "notePollFailure" in _chat_src and "poll backoff interval=" in _chat_src
+      and "scheduleEventReload" in _chat_src)
+check("chat: prompt timeout reconciled", "prompt transport uncertain" in _chat_src
+      and "reconcilePromptTransportWithText" in _chat_src
+      and "prompt reconciled as accepted" in _chat_src
+      and "prompt not admitted after reconciliation" in _chat_src
+      and "prompt-http-error" not in _chat_src)
+check("chat: no duplicate first load", _chat_src.count("[self reloadMessages];") >= 1
+      and "initialLoadDone" in _chat_src)
+check("engine: warm-up before diagnostics", "runWarmUpIfNeeded" in _engine_src
+      and "Warm-up: start" in _engine_src and "Warm-up: done ms=" in _engine_src
+      and _engine_src.find("- (void)runWarmUpIfNeeded {") < _engine_src.find("- (void)deliverDiagnosticsBootstrap {")
+      and "deliverCliBootstrapIfNeeded" in _engine_src.split("- (void)runWarmUpIfNeeded {")[1].split("- (void)deliverDiagnosticsBootstrap {")[0])
+check("engine: lazy TUI split", "diagnosticsBootstrap" in _engine_src
+      and "terminalBootstrap" in _engine_src and "startTerminalIfNeeded" in _engine_src
+      and "terminalReady" in _engine_src and "- (NSString *)cliBootstrap" not in _engine_src
+      and "/tmp/cli-bootstrap.sh" not in _engine_src)
+check("engine: diagnostics deferred + slowed", "diagnosticsShouldDefer" in _engine_src
+      and "Guest diagnostics deferred" in _engine_src and "sleep 30" in _engine_src
+      and "background:YES" in _engine_src)
+check("engine: verified server tuning", "OPENCODE_DISABLE_AUTOUPDATE=1" in _engine_src
+      and "OPENCODE_DISABLE_MODELS_FETCH=1" in _engine_src
+      and "OPENCODE_CONFIG_CONTENT" in _engine_src
+      and '\\"formatter\\":false' in _engine_src and '\\"lsp\\":false' in _engine_src
+      and '\\"share\\":\\"disabled\\"' in _engine_src and '\\"warming\\":false' in _engine_src
+      and "snapshots" not in _engine_src.split("OPENCODE_CONFIG_CONTENT")[1].split("\n")[0])
+check("engine: guest PERF probes", "PERF guest /api/$ep" in _engine_src
+      and "time_total" in _engine_src and "DIAG perf" not in _engine_src
+      and "grep 'PERF guest'" in _engine_src)
+check("engine: tuned socat with fallback", "backlog=64" in _engine_src
+      and "nodelay,sndbuf=262144,rcvbuf=262144" in _engine_src
+      and "WARN tuned vsock proxy failed" in _engine_src)
+check("desktop: lazy TUI starting state", "startTerminalIfNeeded" in _desktop_src
+      and "Starting terminal" in _desktop_src and "terminalReady" in _desktop_src)
+check("bridge: TCP_NODELAY + buffers + 64K pump", "TCP_NODELAY" in _bridge_src
+      and "262144" in _bridge_src and "buffer[65536]" in _bridge_src
+      and "listen(fd, 64)" in _bridge_src)
+check("glue: dynamic vCPUs 2..4", "OCGuestCPUCount" in _glue_src
+      and "processorCount" in _glue_src and "Guest resources:" in _glue_src
+      and "kGuestCPUs = 2" not in _glue_src)
+check("build marker stamps code commit", "OC_BUILD_ID" in _build_local
+      and "OC_ALLOW_DIRTY" in _build_local and "commit the code first" in _build_local)
+for m in ["Net: ", "cache hit", "cache miss", "cache write", "session-list",
+          "session-delete attempt=", "prompt-post", "Warm-up: done ms=",
+          "PERF guest", "OPENCODE_DISABLE_MODELS_FETCH",
+          "prompt queued (session creating)", "session created id=",
+          "Starting terminal", "Deleting chat", "Guest resources:",
+          "Terminal start requested (lazy TUI)", "prompt reconciled as accepted"]:
+    check(f"speed string present: {m}", m in blob)
+
 print()
 print("RESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

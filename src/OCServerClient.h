@@ -19,11 +19,35 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL eventStreamRunning;
 - (instancetype)initWithServerURL:(NSString *)serverURL password:(nullable NSString *)password;
 
+// Disk cache for the two lists the user opens constantly. The
+// cache is written on every successful list fetch and read
+// synchronously by Threads and the Model picker so first paint
+// never waits on the guest server. Reads log cache hit/miss.
++ (nullable NSArray *)cachedSessions;
++ (nullable NSArray *)cachedModels;
++ (void)cacheSessions:(NSArray *)sessions;
++ (void)cacheModels:(NSArray *)models;
++ (void)upsertCachedSession:(NSDictionary *)session;
++ (void)removeCachedSessionWithID:(NSString *)sessionID;
+
+// Request discipline shared across client instances: duplicate
+// GETs coalesce, interactive activity is tracked so guest
+// diagnostics can defer, and the chat marks a running turn.
++ (BOOL)hasInteractiveRequestInFlight;
++ (NSTimeInterval)secondsSinceInteractiveRequest;
++ (void)setTurnActive:(BOOL)active;
++ (BOOL)diagnosticsShouldDefer;
+
 - (void)healthCheckWithCompletion:(void (^)(BOOL ok, NSDictionary * _Nullable info, NSError * _Nullable error))completion;
 - (void)listSessionsWithCompletion:(void (^)(NSArray * _Nullable sessions, NSError * _Nullable error))completion;
 - (void)createSessionWithTitle:(nullable NSString *)title agent:(nullable NSString *)agent
                     completion:(void (^)(NSDictionary * _Nullable session, NSError * _Nullable error))completion;
 - (void)deleteSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable error))completion;
+// Delete with the HTTP status (0 on transport failure) and the
+// retry attempt number, so Threads can treat a 404 as done and
+// log each attempt with its duration.
+- (void)deleteSession:(NSString *)sessionID attempt:(NSUInteger)attempt
+     statusCompletion:(void (^)(NSInteger status, NSError * _Nullable error))completion;
 - (void)fetchSession:(NSString *)sessionID completion:(void (^)(NSDictionary * _Nullable session, NSError * _Nullable error))completion;
 - (void)forkSession:(NSString *)sessionID completion:(void (^)(NSDictionary * _Nullable session, NSError * _Nullable error))completion;
 - (void)fetchMessagesForSession:(NSString *)sessionID
@@ -69,6 +93,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)listFilesAtPath:(NSString *)path
              completion:(void (^)(NSArray * _Nullable entries, NSError * _Nullable error))completion;
 - (void)readFileAtPath:(NSString *)path
+            completion:(void (^)(NSString * _Nullable content, NSError * _Nullable error))completion;
+// Background variant for guest diagnostics: does not count as
+// interactive activity, so diagnostics never defer themselves.
+- (void)readFileAtPath:(NSString *)path background:(BOOL)background
             completion:(void (^)(NSString * _Nullable content, NSError * _Nullable error))completion;
 - (void)writeFileAtPath:(NSString *)path content:(NSData *)content
              completion:(void (^)(NSString * _Nullable resolvedPath, NSError * _Nullable error))completion;

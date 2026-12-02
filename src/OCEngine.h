@@ -112,14 +112,25 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 - (void)checkHealthWithCompletion:(void (^)(BOOL healthy, NSDictionary * _Nullable info))completion;
 // Guest diagnostics through the server's file API (the console
 // drops post-TUI output): reads ~/cli-diag.txt via /api/fs/read
-// and appends it to the engine log. Once per boot; a miss retries
-// on the next call and on a 10 s timer, up to 12 attempts, and
-// every miss is logged with its attempt number.
+// and appends it to the engine log. A miss retries on a 30 s
+// timer, up to 8 attempts, and every miss is logged with its
+// attempt number. Fetches defer while the user loads chats or
+// models or a turn runs.
 - (void)fetchGuestDiagnosticsIfNeeded;
 // One diagnostics read right now, outside the boot-time retry
 // cadence: the chat calls this when a turn fails, so the serve
 // log tail from that moment lands in the engine log.
 - (void)fetchGuestDiagnosticsNow;
+// YES once the terminal TUI reported ready. The TUI starts
+// lazily on first Terminal open (startTerminalIfNeeded), not at
+// boot, so it never competes with the server for guest CPU
+// while chat loads. Engine-running state stays based on server
+// health either way.
+@property (nonatomic, readonly) BOOL terminalReady;
+// Starts the TUI on tty1 if it is not already starting or up.
+// Safe to call on every Terminal open; resets when the TUI
+// exits so the next open starts it again.
+- (void)startTerminalIfNeeded;
 // First-launch setup: downloads the prebuilt system image
 // (Node + OpenCode baked in) and verifies the SHA-256 of the
 // archive and of the extracted image. Safe to call again; a verified

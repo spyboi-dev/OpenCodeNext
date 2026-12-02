@@ -20,6 +20,7 @@ static const CGFloat OCModelPickerMinimumWidth = 220;
 @property (nonatomic, strong) NSDictionary *modelsByProvider; // providerID -> model dicts
 @property (nonatomic, assign) BOOL loadFailed;
 @property (nonatomic, assign) BOOL loading;
+@property (nonatomic, assign) BOOL reloadInFlight;
 @end
 
 @implementation OCModelPickerViewController
@@ -34,9 +35,20 @@ static const CGFloat OCModelPickerMinimumWidth = 220;
         _providerIDs = @[];
         _modelsByProvider = @{};
         _loading = YES;
-        // The loading card hugs its one status row; reload
-        // replaces it with the real, measured size.
-        self.preferredContentSize = CGSizeMake(OCModelPickerMinimumWidth, OCModelPickerRowHeight + 24);
+        // Cache first: group the persisted model list now, so
+        // the card opens with real rows and the real measured
+        // size. The background refresh in viewDidLoad updates
+        // in place. "Loading models…" only shows with no cache.
+        NSArray *cached = [OCServerClient cachedModels];
+        if (cached.count) {
+            [self applyModels:cached];
+            _loading = NO;
+            self.preferredContentSize = [self preferredSizeForScreenWidth:[UIScreen mainScreen].bounds.size.width];
+        } else {
+            // The loading card hugs its one status row; reload
+            // replaces it with the real, measured size.
+            self.preferredContentSize = CGSizeMake(OCModelPickerMinimumWidth, OCModelPickerRowHeight + 24);
+        }
     }
     return self;
 }
@@ -87,7 +99,7 @@ static const CGFloat OCModelPickerMinimumWidth = 220;
 // capped at 78% of the screen width so a very long name
 // truncates instead of stretching the card. With no models yet
 // (loading, failed, or empty) it hugs the single status row.
-- (void)updatePreferredContentSize {
+- (CGSize)preferredSizeForScreenWidth:(CGFloat)screenWidth {
     NSInteger rows = 0;
     CGFloat longest = 0;
     NSDictionary *attrs = @{NSFontAttributeName: [OCModelPickerViewController nameFont]};
@@ -101,13 +113,34 @@ static const CGFloat OCModelPickerMinimumWidth = 220;
             if (w > longest) longest = w;
         }
     }
-    CGFloat screenWidth = self.view.window ? self.view.window.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     CGFloat maxWidth = floor(screenWidth * OCModelPickerMaxWidthFraction);
     CGFloat width = 20 + longest + 12 + 20 + 20;
     if (width < OCModelPickerMinimumWidth) width = OCModelPickerMinimumWidth;
     if (width > maxWidth) width = maxWidth;
     CGFloat height = (rows ? rows : 1) * OCModelPickerRowHeight + 24;
-    self.preferredContentSize = CGSizeMake(width, height);
+    return CGSizeMake(width, height);
+}
+
+- (void)updatePreferredContentSize {
+    CGFloat screenWidth = self.view.window ? self.view.window.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    self.preferredContentSize = [self preferredSizeForScreenWidth:screenWidth];
+}
+
+- (void)applyModels:(NSArray *)models {
+    NSMutableDictionary *byProvider = [NSMutableDictionary dictionary];
+    NSMutableArray *order = [NSMutableArray array];
+    for (NSDictionary *model in models ?: @[]) {
+        if (![model isKindOfClass:[NSDictionary class]]) continue;
+        NSString *providerID = model[@"providerID"];
+        if (![providerID isKindOfClass:[NSString class]]) providerID = @"";
+        if (!byProvider[providerID]) {
+            byProvider[providerID] = [NSMutableArray array];
+            [order addObject:providerID];
+        }
+        [byProvider[providerID] addObject:model];
+    }
+    self.modelsByProvider = byProvider;
+    self.providerIDs = order;
 }
 
 - (OCServerClient *)client {
@@ -116,35 +149,34 @@ static const CGFloat OCModelPickerMinimumWidth = 220;
 }
 
 - (void)reload {
+    // Background refresh over the cached rows: one fetch at a
+    // time, cached rows stay on screen while it runs, and a
+    // failed refresh keeps them. Only a cache-less failure
+    // shows "Could not load models.".
+    if (self.reloadInFlight) return;
+    self.reloadInFlight = YES;
+    BOOL hadModels = self.providerIDs.count > 0;
     __weak typeof(self) weakSelf = self;
     OCServerClient *client = [self client];
     [client listModelsWithCompletion:^(NSArray *models, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        strongSelf.reloadInFlight = NO;
         strongSelf.loading = NO;
-        if (error) { strongSelf.loadFailed = YES; }
-        else {
+        if (error) {
+            if (!hadModels) strongSelf.loadFailed = YES;
+        } else {
             strongSelf.loadFailed = NO;
-            NSMutableDictionary *byProvider = [NSMutableDictionary dictionary];
-            NSMutableArray *order = [NSMutableArray array];
-            for (NSDictionary *model in models ?: @[]) {
-                NSString *providerID = model[@"providerID"];
-                if (![providerID isKindOfClass:[NSString class]]) providerID = @"";
-                if (!byProvider[providerID]) {
-                    byProvider[providerID] = [NSMutableArray array];
-                    [order addObject:providerID];
-                }
-                [byProvider[providerID] addObject:model];
-            }
-            strongSelf.modelsByProvider = byProvider;
-            strongSelf.providerIDs = order;
+            [strongSelf applyModels:models];
         }
         [strongSelf updatePreferredContentSize];
         [strongSelf.tableView reloadData];
-        // Start at the very top: the card just grew to fit, and
-        // a kept scroll offset would leave the first model row
-        // half cut under the card's top corner.
-        [strongSelf.tableView setContentOffset:CGPointZero animated:NO];
+        if (!hadModels) {
+            // Start at the very top: the card just grew to fit,
+            // and a kept scroll offset would leave the first
+            // model row half cut under the card's top corner.
+            [strongSelf.tableView setContentOffset:CGPointZero animated:NO];
+        }
     }];
 }
 
@@ -260,6 +292,16 @@ static const CGFloat OCModelPickerMinimumWidth = 220;
     NSString *providerID = model[@"providerID"];
     NSString *name = model[@"name"];
     if (![modelID isKindOfClass:[NSString class]] || ![providerID isKindOfClass:[NSString class]]) return;
+    if (!self.sessionID.length) {
+        // New chat still creating its session: report the pick
+        // locally; the chat applies it on the server as soon
+        // as the session ID lands.
+        self.currentModelID = modelID;
+        self.currentProviderID = providerID;
+        if (self.selectionChanged) self.selectionChanged(modelID, providerID, [name isKindOfClass:[NSString class]] && name.length ? name : nil);
+        if (self.dismissHandler) self.dismissHandler();
+        return;
+    }
     [[self client] setModel:modelID providerID:providerID forSession:self.sessionID completion:^(NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || error) return;

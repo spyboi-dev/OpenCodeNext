@@ -43,6 +43,15 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // succeeds, so the shell is idle and the tty buffer cannot drop
 // the middle of a paste (977334d).
 @property (nonatomic, assign) BOOL cliBootstrapSent;
+// YES once the warm-up pass (sessions, then models) ran for this
+// serve attempt. Warm-up runs before the diagnostics bootstrap
+// so the first user tap never pays cold provider init.
+@property (nonatomic, assign) BOOL warmUpDone;
+// YES once the terminal bootstrap (TUI on tty1) was sent for
+// this serve attempt. The TUI starts lazily on first Terminal
+// open; terminalStarting covers the gap until CLI READY.
+@property (nonatomic, assign) BOOL terminalBootstrapSent;
+@property (nonatomic, assign) BOOL terminalStarting;
 // YES once the CLI TUI reported ready.
 @property (nonatomic, assign) BOOL cliReady;
 // YES once the guest console has shown the autologin shell prompt
@@ -108,12 +117,21 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // CLI bootstrap (phase 2): sent only after the /api/info
 // probe first succeeds, so the guest shell is idle. See
 // consoleBootstrap (phase 1) for why the split exists.
-- (NSString *)cliBootstrap;
-// Writes the CLI script to the guest as a file through the
-// server's file API, then types only the one-line `sh` command
-// to run it. Typing a multi-KB script dropped bytes even into
-// an idle shell (df597d2), so the file is the delivery now.
-- (void)deliverCliBootstrap;
+// The diagnostics half of phase 2 (snapshot + loop), split from
+// the TUI half so the TUI can start lazily on first Terminal
+// open instead of competing with serve at boot.
+- (NSString *)diagnosticsBootstrap;
+- (NSString *)terminalBootstrap;
+- (void)deliverDiagnosticsBootstrap;
+- (void)deliverTerminalBootstrap;
+// Sequential warm-up after first healthy probe: session list,
+// then model list, each timed by the client's Net: log lines.
+// Runs once per serve attempt, before diagnostics delivery.
+- (void)runWarmUpIfNeeded;
+// Both phase 2 scripts go to the guest as files through the
+// server's file API; only one-line `sh` commands are typed.
+// Typing a multi-KB script dropped bytes even into an idle
+// shell (df597d2), so the file is the delivery now.
 - (void)checkForImageUpdateForLaunch;
 - (void)noteAutoStartFailed:(NSString *)reason;
 @end
@@ -701,6 +719,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // is up, so phase 1 can go.
         [self noteShellPromptSeen];
     }
+    if ([clean hasPrefix:@"PERF guest "]) {
+        // Guest-side endpoint timings from the phase 1 probes:
+        // they belong in the engine log next to the app's Net:
+        // lines so one log shows both sides of the bridge.
+        [self appendEngineLogSync:clean];
+        return;
+    }
     if ([clean hasPrefix:@"DIAG "]) {
         // The bootstrap's compact CLI summary: it belongs in
         // the engine log too, so the pasted log names the VT, the
@@ -744,6 +769,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // running TUI.
         if (!self.cliReady) {
             self.cliReady = YES;
+            self.terminalStarting = NO;
             [self appendEngineLogSync:@"CLI ready (from guest console)"];
             // The diagnostics run right after the READY loop, so
             // fetch them through the server in 10 s: the console
@@ -771,6 +797,16 @@ static NSString *OCEngineStripANSI(NSString *line) {
                 [self setServeProgress:pct status:msg];
             }
         }
+        return;
+    }
+    if ([clean isEqualToString:@"CLI exited"] || [clean hasPrefix:@"ERROR CLI did not start"]) {
+        // The lazy TUI is down: clear its state so the next
+        // Terminal open starts it again instead of waiting on
+        // a ready flag that will never come.
+        self.cliReady = NO;
+        self.terminalBootstrapSent = NO;
+        self.terminalStarting = NO;
+        [self appendEngineLogSync:clean];
         return;
     }
     if ([clean hasPrefix:@"ERROR "]) {
@@ -994,6 +1030,9 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.guestDiagnosticsFetchAttempts = 0;
     self.guestDiagnosticsRetryPending = NO;
     self.cliBootstrapSent = NO;
+    self.warmUpDone = NO;
+    self.terminalBootstrapSent = NO;
+    self.terminalStarting = NO;
     self.healthProbeInFlight = NO;
     self.lastProbeOK = NO;
     self.serverProbeEverOK = NO;
@@ -1129,6 +1168,20 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"stty -echo\n"];
     [b appendFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw];
     [b appendString:@"stty echo\n"];
+    // Server speed tuning, verified against the pinned 2.3.0
+    // binary/source (env names and config keys read from the
+    // shipped binary, not guessed): no update checks, no
+    // periodic models-catalog refresh (the bundled snapshot and
+    // KV cache still supply the model list), no sharing, no
+    // formatters, no LSP config work, no warming, watcher
+    // ignores for heavy dirs. Snapshots stay enabled: the
+    // chat's Changes/Revert depends on them. Filewatcher stays
+    // enabled: project file changes must keep flowing. The
+    // config rides OPENCODE_CONFIG_CONTENT so a user
+    // opencode.json in the guest is never overwritten.
+    [b appendString:@"export OPENCODE_DISABLE_AUTOUPDATE=1\n"];
+    [b appendString:@"export OPENCODE_DISABLE_MODELS_FETCH=1\n"];
+    [b appendString:@"export OPENCODE_CONFIG_CONTENT='{\"update\":\"disable\",\"share\":\"disabled\",\"formatter\":false,\"lsp\":false,\"warming\":false,\"watcher\":{\"ignore\":[\"node_modules\",\".git\",\"dist\",\"build\",\"target\",\".next\",\".cache\",\"__pycache__\",\".venv\",\"venv\"]}}'\n"];
     [b appendString:@"echo \"PROGRESS 5 Checking Node...\"\n"];
     [b appendString:@"command -v node >/dev/null 2>&1 && echo \"PROGRESS 55 Node ready\" || echo \"ERROR Node missing from image\"\n"];
     [b appendString:@"command -v opencode >/dev/null 2>&1 && echo \"PROGRESS 85 OpenCode ready\" || echo \"ERROR OpenCode missing from image\"\n"];
@@ -1143,11 +1196,21 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // grants the whole app process executable memory, guest
     // included. No separate JIT enabler is needed for the
     // guest. (See KERNARIUM-BUILD.md.)
-    // The vsock proxies: the systemd units are the normal path, but
-    // a unit that did not start must not leave the server cut off.
-    // A second socat that cannot bind just exits; the first one
-    // keeps serving.
-    [b appendString:@"command -v socat >/dev/null 2>&1 && (nohup socat VSOCK-LISTEN:4096,fork TCP:127.0.0.1:4096 >/tmp/vsock-4096.log 2>&1 &) ; command -v socat >/dev/null 2>&1 && (nohup socat VSOCK-LISTEN:8000,fork TCP:127.0.0.1:8000 >/tmp/vsock-8000.log 2>&1 &)\n"];
+    // The vsock proxies: replace the image's plain socat units
+    // with tuned listeners (backlog 64, TCP_NODELAY, 256 KB
+    // buffers) so small HTTP requests are not delayed by Nagle
+    // or a shallow accept queue while the server is busy. If
+    // the tuned listener does not come up, fall back to the
+    // plain socat line so the bridge is never left down. The
+    // fork-per-connection cost is paid once per connection;
+    // NSURLSession keep-alive reuse survives the bridge, so
+    // requests do not re-fork.
+    [b appendString:@"timeout 10 sudo systemctl stop opencode-vsock-proxy.service opencode-vsock-proxy-8000.service 2>/dev/null || true\n"];
+    [b appendString:@"sudo pkill -f 'socat VSOCK-LISTEN:4096' 2>/dev/null; sudo pkill -f 'socat VSOCK-LISTEN:8000' 2>/dev/null; true\n"];
+    [b appendString:@"command -v socat >/dev/null 2>&1 && (nohup socat VSOCK-LISTEN:4096,fork,backlog=64 TCP:127.0.0.1:4096,nodelay,sndbuf=262144,rcvbuf=262144 >/tmp/vsock-4096.log 2>&1 &)\n"];
+    [b appendString:@"command -v socat >/dev/null 2>&1 && (nohup socat VSOCK-LISTEN:8000,fork,backlog=64 TCP:127.0.0.1:8000,nodelay,sndbuf=262144,rcvbuf=262144 >/tmp/vsock-8000.log 2>&1 &)\n"];
+    [b appendString:@"sleep 1; pgrep -f 'socat VSOCK-LISTEN:4096' >/dev/null 2>&1 && echo \"vsock proxy 4096 tuned\" || (echo \"WARN tuned vsock proxy failed, starting plain\"; nohup socat VSOCK-LISTEN:4096,fork TCP:127.0.0.1:4096 >>/tmp/vsock-4096.log 2>&1 &)\n"];
+    [b appendString:@"pgrep -f 'socat VSOCK-LISTEN:8000' >/dev/null 2>&1 && echo \"vsock proxy 8000 tuned\" || (nohup socat VSOCK-LISTEN:8000,fork TCP:127.0.0.1:8000 >>/tmp/vsock-8000.log 2>&1 &)\n"];
     // The user's own app in /root/Projects: start it detached
     // whenever the engine starts, so it is up without anyone
     // typing a command. The guest agent cannot start it itself:
@@ -1201,11 +1264,20 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"nohup opencode serve --service --port 4096 --hostname 127.0.0.1 >/tmp/opencode-serve.log 2>&1 &\n"];
     [b appendString:@"for i in $(seq 1 60); do if curl -fsS -u \"opencode:$OPENCODE_SERVER_PASSWORD\" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then echo \"server listening\"; break; fi; sleep 2; done\n"];
     [b appendString:@"ss -ltn 2>/dev/null | grep -q ':4096' && echo \"Server on 4096 confirmed\" || echo \"ERROR Server did not start (see /tmp/opencode-serve.log)\"\n"];
+    // Guest-side timing probes: one curl per hot endpoint,
+    // written to the serve log and echoed to the console, so
+    // the next device log shows the server's own numbers next
+    // to the app's Net: lines. These also pay the first
+    // provider/model init cost inside the guest before the
+    // user's first tap. The password rides the environment
+    // variable only, never the transcript.
+    [b appendString:@"for ep in info session model; do r=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{time_total}' -u \"opencode:$OPENCODE_SERVER_PASSWORD\" \"http://127.0.0.1:4096/api/$ep\" 2>/dev/null || echo '000 0'); echo \"PERF guest /api/$ep $r\" | tee -a /tmp/opencode-serve.log; done\n"];
     // Phase 1 ends here: the server is up and the shell is about
-    // to go idle (the curl loop broke on the answer). The CLI
-    // section is a separate injection (cliBootstrap), sent
-    // only after the host's /api/info probe first succeeds — the
-    // health timer sends it. Typing the whole bootstrap at
+    // to go idle (the curl loop broke on the answer). Phase 2
+    // is separate injections (diagnosticsBootstrap after
+    // warm-up, terminalBootstrap on first Terminal open), sent
+    // only after the host's /api/info probe first succeeds.
+    // Typing the whole bootstrap at
     // once overflows the tty input buffer while the shell is
     // blocked in the curl loop, and the middle is dropped
     // (977334d: the shell never got past `systemctl stop`, the
@@ -1215,13 +1287,14 @@ static NSString *OCEngineStripANSI(NSString *line) {
     return b;
 }
 
-// The CLI bootstrap (phase 2b): everything after the server
-// is up. Sent only after the /api/info probe first succeeds, so
-// the guest shell is idle at its prompt and consumes each line
-// as it arrives. The TUI runs in the foreground of the console
-// shell (see cliBootstrap): the only long foreground command in
-// the script is the TUI itself, and the script's `wait` keeps
-// the console shell there until the TUI exits.
+// Phase 2: everything after the server is up, split in two.
+// The diagnostics half goes after warm-up; the TUI half
+// (terminalBootstrap) goes only on first Terminal open, so
+// the TUI never competes with serve at boot. Both are sent
+// after the /api/info probe first succeeds, so the guest
+// shell is idle at its prompt and consumes each line as it
+// arrives. The TUI script's poll loop keeps the console
+// shell in the foreground until the TUI exits.
 // Phase 2b delivery: the CLI script goes to the guest as a
 // file, not as typed console input. Typing a multi-KB script
 // into the tty dropped bytes even into an idle shell (df597d2
@@ -1234,7 +1307,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // endpoint writes raw bytes to an absolute path (the desktop
 // app uploads attachments through it; the 2.3.0 server in the
 // guest has it). Only one short line is ever typed:
-// `sh /tmp/cli-bootstrap.sh`. The script's heredocs are
+// `sh /tmp/diag-bootstrap.sh`. The script's heredocs are
 // read from the file by sh, not from the tty, so they cannot
 // be split. If the write fails the old console typing is the
 // fallback, so a surprise in the experimental endpoint leaves
@@ -1248,38 +1321,99 @@ static NSString *OCEngineStripANSI(NSString *line) {
     if (self.cliBootstrapSent) return;
     if (self.state == OCEngineStateStopped) return;
     self.cliBootstrapSent = YES;
-    [self deliverCliBootstrap];
+    [self deliverDiagnosticsBootstrap];
 }
 
-- (void)deliverCliBootstrap {
+- (BOOL)terminalReady { return self.cliReady; }
+
+- (void)startTerminalIfNeeded {
+    // Lazy TUI: the TUI process burned 50-63% guest CPU from
+    // boot while serve sat at 119-136%, and simple chat
+    // requests timed out behind it. The TUI now starts only
+    // when the user opens the Terminal view. Engine-running
+    // state is server health, so nothing else waits on this.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self startTerminalIfNeeded]; });
+        return;
+    }
+    if (self.state == OCEngineStateStopped) return;
+    if (self.cliReady || self.terminalStarting || self.terminalBootstrapSent) return;
+    self.terminalBootstrapSent = YES;
+    self.terminalStarting = YES;
+    [self appendEngineLog:@"Terminal start requested (lazy TUI)"];
+    [self deliverTerminalBootstrap];
+}
+
+- (void)runWarmUpIfNeeded {
+    if (self.warmUpDone) return;
+    self.warmUpDone = YES;
+    NSDate *startedAt = [NSDate date];
+    [self appendEngineLog:@"Warm-up: start (sessions, then models)"];
     OCSettings *settings = [OCSettings shared];
     OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
-    NSData *data = [[self cliBootstrap] dataUsingEncoding:NSUTF8StringEncoding];
     __weak typeof(self) weakSelf = self;
-    [client writeFileAtPath:@"/tmp/cli-bootstrap.sh" content:data completion:^(NSString * _Nullable resolvedPath, NSError * _Nullable error) {
+    [client listSessionsWithCompletion:^(NSArray * _Nullable sessions, NSError * _Nullable error) {
+        (void)sessions;
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        if (error) [strongSelf appendEngineLog:[NSString stringWithFormat:@"Warm-up: sessions failed (%@)", error.localizedDescription ?: @"unknown"]];
+        [client listModelsWithCompletion:^(NSArray * _Nullable models, NSError * _Nullable modelError) {
+            (void)models;
+            typeof(self) innerSelf = weakSelf;
+            if (!innerSelf) return;
+            if (innerSelf.state == OCEngineStateStopped) return;
+            long long ms = (long long)llround(-[startedAt timeIntervalSinceNow] * 1000.0);
+            if (modelError) [innerSelf appendEngineLog:[NSString stringWithFormat:@"Warm-up: models failed (%@)", modelError.localizedDescription ?: @"unknown"]];
+            [innerSelf appendEngineLog:[NSString stringWithFormat:@"Warm-up: done ms=%lld", ms]];
+            // Diagnostics go after warm-up so the snapshot loop
+            // never competes with the first user-visible fetches.
+            [innerSelf deliverCliBootstrapIfNeeded];
+        }];
+    }];
+}
+
+- (void)deliverDiagnosticsBootstrap {
+    OCSettings *settings = [OCSettings shared];
+    OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
+    NSData *data = [[self diagnosticsBootstrap] dataUsingEncoding:NSUTF8StringEncoding];
+    __weak typeof(self) weakSelf = self;
+    [client writeFileAtPath:@"/tmp/diag-bootstrap.sh" content:data completion:^(NSString * _Nullable resolvedPath, NSError * _Nullable error) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
         if (strongSelf.state == OCEngineStateStopped) return;
         if (!error && resolvedPath.length) {
-            [strongSelf appendEngineLog:@"CLI launch started"];
-            [[OCKernGlue shared] sendConsoleText:@"sh /tmp/cli-bootstrap.sh"];
-            // Start the diagnostics cadence now, not only when the
-            // user opens the Terminal view: the snapshot file is
-            // rewritten every 10 s, and the fetches name the TUI's
-            // state as it starts (25bb172: the only fetch was the
-            // too-early first snapshot, because nothing fetched
-            // again).
+            [strongSelf appendEngineLog:@"Diagnostics bootstrap started"];
+            [[OCKernGlue shared] sendConsoleText:@"sh /tmp/diag-bootstrap.sh"];
             [strongSelf fetchGuestDiagnosticsIfNeeded];
             return;
         }
-        [strongSelf appendEngineLog:[NSString stringWithFormat:@"CLI bootstrap write failed (%@), falling back to console", error ? error.localizedDescription : @"no path"]];
-        [strongSelf appendEngineLog:@"CLI launch started"];
-        [[OCKernGlue shared] sendConsoleText:[strongSelf cliBootstrap]];
+        [strongSelf appendEngineLog:[NSString stringWithFormat:@"Diagnostics bootstrap write failed (%@), falling back to console", error ? error.localizedDescription : @"no path"]];
+        [[OCKernGlue shared] sendConsoleText:[strongSelf diagnosticsBootstrap]];
         [strongSelf fetchGuestDiagnosticsIfNeeded];
     }];
 }
 
-- (NSString *)cliBootstrap {
+- (void)deliverTerminalBootstrap {
+    OCSettings *settings = [OCSettings shared];
+    OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
+    NSData *data = [[self terminalBootstrap] dataUsingEncoding:NSUTF8StringEncoding];
+    __weak typeof(self) weakSelf = self;
+    [client writeFileAtPath:@"/tmp/terminal-bootstrap.sh" content:data completion:^(NSString * _Nullable resolvedPath, NSError * _Nullable error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        if (!error && resolvedPath.length) {
+            [strongSelf appendEngineLog:@"Terminal launch started"];
+            [[OCKernGlue shared] sendConsoleText:@"sh /tmp/terminal-bootstrap.sh"];
+            return;
+        }
+        [strongSelf appendEngineLog:[NSString stringWithFormat:@"Terminal bootstrap write failed (%@), falling back to console", error ? error.localizedDescription : @"no path"]];
+        [[OCKernGlue shared] sendConsoleText:[strongSelf terminalBootstrap]];
+    }];
+}
+
+- (NSString *)diagnosticsBootstrap {
     NSMutableString *b = [NSMutableString string];
     // The CLI session, started here instead of through the
     // opencode-desktop systemd service: the service is disabled
@@ -1301,7 +1435,6 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // (systemctl can block on D-Bus/systemd for up to 90 s),
     // so X never started and no diagnostics file was written.
     // The pkill line below already kills any stray processes.
-    [b appendString:@"echo \"PROGRESS 95 Starting terminal...\"\n"];
     [b appendString:@"sudo pkill -f diag-loop.sh 2>/dev/null; true\n"];
     // Diagnostics that survive: the console drops output once
     // the TUI takes over (alternate screen), so the diagnostics
@@ -1330,6 +1463,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // collapse into one line. Each line is cut to 200 chars
     // and prefixed, so the block stays bounded in the log.
     [b appendString:@"tail -30 /tmp/opencode-serve.log 2>/dev/null | tr -cd '\\11\\12\\40-\\176' | cut -c1-200 | sed 's/^/DIAG serve: /'\n"];
+    // The phase 1 PERF probes, carried into every snapshot so
+    // a diagnostics fetch shows the guest-side endpoint
+    // timings even when the console line was dropped.
+    [b appendString:@"grep 'PERF guest' /tmp/opencode-serve.log 2>/dev/null | tail -3 | sed 's/^/DIAG /'\n"];
     // Loop heartbeat: the 16f1cc2 fetches all returned the first
     // snapshot, so whether diag-loop.sh is alive or dead was
     // never visible. The next run's snapshot names it.
@@ -1349,11 +1486,17 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"#!/bin/sh\n"];
     [b appendString:@"while true; do\n"];
     [b appendString:@"  sh /tmp/diag-snapshot.sh\n"];
-    [b appendString:@"  sleep 10\n"];
+    [b appendString:@"  sleep 30\n"];
     [b appendString:@"done\n"];
     [b appendString:@"EOF\n"];
     [b appendString:@"chmod +x /tmp/diag-loop.sh\n"];
     [b appendString:@"sudo nohup sh /tmp/diag-loop.sh >/tmp/diag-loop.log 2>&1 &\n"];
+    return b;
+}
+
+- (NSString *)terminalBootstrap {
+    NSMutableString *b = [NSMutableString string];
+    // Lazy TUI: this script runs only on first Terminal open.
     // The TUI runs on tty1, the framebuffer VT the Terminal view
     // shows — NOT on this script's tty (the serial console ttyS0).
     // Two terminals, and dceea4c confused them: the autologin
@@ -1432,6 +1575,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"for i in $(seq 1 10); do pgrep -f '^opencode$' >/dev/null 2>&1 && break; sleep 1; done\n"];
     [b appendString:@"if ! pgrep -f '^opencode$' >/dev/null 2>&1; then echo \"WARN setsid TUI did not start, retrying without setsid\"; opencode </dev/tty1 >/dev/tty1 2>&1 & for i in $(seq 1 10); do pgrep -f '^opencode$' >/dev/null 2>&1 && break; sleep 1; done; fi\n"];
     [b appendString:@"if pgrep -f '^opencode$' >/dev/null 2>&1; then echo \"CLI READY\"; else echo \"ERROR CLI did not start\"; fi\n"];
+    [b appendString:@"sh /tmp/diag-snapshot.sh 2>/dev/null; true\n"];
     // Wait for the TUI to exit by polling, not `wait $!`:
     // setsid may fork, so $! is not reliably the TUI's PID.
     // The poll keeps the script — and the console shell — in
@@ -1459,6 +1603,9 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.guestDiagnosticsFetchAttempts = 0;
     self.guestDiagnosticsRetryPending = NO;
     self.cliBootstrapSent = NO;
+    self.warmUpDone = NO;
+    self.terminalBootstrapSent = NO;
+    self.terminalStarting = NO;
     self.healthProbeInFlight = NO;
     self.lastProbeOK = NO;
     self.serverProbeEverOK = NO;
@@ -1519,14 +1666,22 @@ static NSString *OCEngineStripANSI(NSString *line) {
                     // (2026-11-27, user direction — UI only, no
                     // t3 server), so the CLI no longer waits on
                     // any t3 marker or watchdog.
-                    if (!strongSelf.cliBootstrapSent) {
-                        strongSelf.cliBootstrapSent = YES;
+                    // Warm-up first (sessions, then models), then
+                    // the diagnostics bootstrap: the first user
+                    // tap should hit a warm server and a filled
+                    // cache, not cold provider init. The TUI is
+                    // not started here any more; it starts on
+                    // first Terminal open (startTerminalIfNeeded)
+                    // so it cannot compete with serve while chat
+                    // loads. 2 s delay so the curl loop has
+                    // finished breaking.
+                    if (!strongSelf.warmUpDone) {
                         __weak OCEngine *weakEngine = strongSelf;
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             OCEngine *engine = weakEngine;
                             if (!engine) return;
                             if (engine.state == OCEngineStateStopped) return;
-                            [engine deliverCliBootstrap];
+                            [engine runWarmUpIfNeeded];
                         });
                     }
                     // Running now means the server answers, not the
@@ -1634,15 +1789,32 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // viewDidAppear, the post-CLI trigger and the
     // deliverCliBootstrap call below all funnel into one
     // cadence instead of stacking timers.
-    if (self.guestDiagnosticsFetchAttempts >= 12) return;
+    if (self.guestDiagnosticsFetchAttempts >= 8) return;
     if (self.guestDiagnosticsRetryPending) return;
     if (self.state == OCEngineStateStopped) return;
+    // Diagnostics are background work: while the user loads
+    // chats/models or a turn runs, defer instead of competing
+    // for the bridge and the server. A deferral does not
+    // consume an attempt.
+    if ([OCServerClient diagnosticsShouldDefer]) {
+        self.guestDiagnosticsRetryPending = YES;
+        __weak typeof(self) weakDefer = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            typeof(self) deferSelf = weakDefer;
+            if (!deferSelf) return;
+            deferSelf.guestDiagnosticsRetryPending = NO;
+            if (deferSelf.state == OCEngineStateStopped) return;
+            [deferSelf appendEngineLog:@"Guest diagnostics deferred (interactive request or turn active)"];
+            [deferSelf fetchGuestDiagnosticsIfNeeded];
+        });
+        return;
+    }
     self.guestDiagnosticsFetchAttempts++;
     NSUInteger attempt = self.guestDiagnosticsFetchAttempts;
     OCSettings *settings = [OCSettings shared];
     OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
     __weak typeof(self) weakSelf = self;
-    [client readFileAtPath:@"cli-diag.txt" completion:^(NSString * _Nullable text, NSError * _Nullable error) {
+    [client readFileAtPath:@"cli-diag.txt" background:YES completion:^(NSString * _Nullable text, NSError * _Nullable error) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
         if (text.length) {
@@ -1656,15 +1828,15 @@ static NSString *OCEngineStripANSI(NSString *line) {
                 [strongSelf appendEngineLog:[NSString stringWithFormat:@"Guest diagnostics (via server) [fetch %lu]:\n%@", (unsigned long)attempt, text]];
             }
         } else {
-            [strongSelf appendEngineLog:[NSString stringWithFormat:@"Guest diagnostics not available via server yet (attempt %lu/12: %@)", (unsigned long)attempt, error ? error.localizedDescription : @"no file"]];
+            [strongSelf appendEngineLog:[NSString stringWithFormat:@"Guest diagnostics not available via server yet (attempt %lu/8: %@)", (unsigned long)attempt, error ? error.localizedDescription : @"no file"]];
         }
         // Re-fetch in 10 s whether this one hit or missed: a hit
         // is a snapshot, not the final state, and the next one is
         // the one that names the TUI's fate.
-        if (attempt < 12 && !strongSelf.guestDiagnosticsRetryPending) {
+        if (attempt < 8 && !strongSelf.guestDiagnosticsRetryPending) {
             strongSelf.guestDiagnosticsRetryPending = YES;
             __weak typeof(self) weakRetry = strongSelf;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 typeof(self) retrySelf = weakRetry;
                 if (!retrySelf) return;
                 retrySelf.guestDiagnosticsRetryPending = NO;
@@ -1683,10 +1855,20 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // failed turn.
 - (void)fetchGuestDiagnosticsNow {
     if (self.state == OCEngineStateStopped) return;
+    // A failed turn just finished; if another interactive
+    // request is already in flight, wait 5 s so the snapshot
+    // read does not pile onto it.
+    if ([OCServerClient hasInteractiveRequestInFlight]) {
+        __weak typeof(self) weakDefer = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakDefer fetchGuestDiagnosticsNow];
+        });
+        return;
+    }
     OCSettings *settings = [OCSettings shared];
     OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
     __weak typeof(self) weakSelf = self;
-    [client readFileAtPath:@"cli-diag.txt" completion:^(NSString * _Nullable text, NSError * _Nullable error) {
+    [client readFileAtPath:@"cli-diag.txt" background:YES completion:^(NSString * _Nullable text, NSError * _Nullable error) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
         if (text.length) {

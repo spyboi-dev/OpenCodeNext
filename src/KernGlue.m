@@ -19,11 +19,21 @@
 // not as a function-pointer type.
 typedef const kernarium_runtime_api *(*OCKernariumGetApi)(void);
 
-// The Linux guest: 1024 MiB RAM and 2 vCPUs, as in TermX. Enough for
-// a shell plus the OpenCode server, and leaves the process headroom
-// the runtime's GPU budget wants.
+// The Linux guest: 1024 MiB RAM. vCPUs scale with the host,
+// clamped to 2..4: with 2, serve alone saturated both cores
+// (119-136% CPU) while the TUI and tool shells queued behind
+// it, and simple chat requests timed out. The host has 6
+// cores, so 4 guest vCPUs leave the app and iOS their share.
+// The same count feeds plan_gpu_budget, whose gadget cache
+// cap follows the vCPU count.
 static const uint32_t kGuestMemoryMiB = 1024;
-static const uint32_t kGuestCPUs = 2;
+
+static uint32_t OCGuestCPUCount(void) {
+    NSUInteger host = [NSProcessInfo processInfo].processorCount;
+    if (host < 2) return 2;
+    if (host > 4) return 4;
+    return (uint32_t)host;
+}
 // Writable space, in GiB. The boot formats the overlay once (the
 // TermX persistent-upper patch reuses an existing ext4 upper), and
 // the app reuses the file on every boot, so this is persistent
@@ -493,12 +503,18 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     kernarium_runtime_gpu_budget budget;
     memset(&budget, 0, sizeof(budget));
     budget.struct_size = (uint32_t)sizeof(budget);
+    uint32_t guestCPUs = OCGuestCPUCount();
     if (_api->plan_gpu_budget) {
-        _api->plan_gpu_budget(kGuestMemoryMiB, kGuestCPUs, 0, 0, 0, &budget);
+        _api->plan_gpu_budget(kGuestMemoryMiB, guestCPUs, 0, 0, 0, &budget);
         if (budget.short_of_floor) {
             [[OCEngine shared] appendEngineLogSync:@"Warning: low memory headroom for the guest — booting anyway"];
         }
     }
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest resources: memoryMiB=%u vCPUs=%u budgetAvailable=%llu engineBytes=%llu shortOfFloor=%d",
+        kGuestMemoryMiB, guestCPUs,
+        (unsigned long long)budget.available_bytes,
+        (unsigned long long)budget.engine_bytes,
+        budget.short_of_floor ? 1 : 0]];
     _api->set_console_output_callback(ConsoleOutput, (__bridge void *)self);
     MTKView *view = self.guestView;
     // The guest framebuffer view is created and parked here, on the
@@ -529,7 +545,7 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     _boot.height = (uint32_t)(view.bounds.size.height * scale);
     _boot.dots_per_inch = 160;
     _boot.guest_memory_mib = kGuestMemoryMiB;
-    _boot.guest_processor_count = kGuestCPUs;
+    _boot.guest_processor_count = guestCPUs;
     _boot.rootfs_path = _rootfsPath.UTF8String;
     _boot.overlay_path = _overlayPath.UTF8String;
     _boot.session_record_path = _sessionRecordPath.UTF8String;
