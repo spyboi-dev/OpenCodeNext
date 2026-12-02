@@ -191,6 +191,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [self buildComposer];
     [self buildPills];
     [self buildAttachmentsStrip];
+    [self buildTopBarButtons];
     [self buildSessionMenu];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -514,6 +515,56 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [self updateAttachmentsStrip];
 }
 
+// A circular Liquid Glass button for the top bar, built like
+// the composer buttons: the glass sits behind the icon in a
+// shared container so the icon stays crisp on top. 40 pt
+// across, with the container's expanded touch target.
+- (UIButton *)glassCircleButtonWithSymbolName:(NSString *)symbolName accessibilityLabel:(NSString *)accessibilityLabel {
+    OCHitButton *button = [OCHitButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbolName withConfiguration:config] forState:UIControlStateNormal];
+    button.tintColor = [OCTheme textStrong];
+    button.backgroundColor = [UIColor clearColor];
+    button.layer.cornerRadius = 20;
+    button.clipsToBounds = YES;
+    button.accessibilityLabel = accessibilityLabel;
+    UIView *container = [self wrapButtonInGlassContainer:button cornerRadius:20];
+    [NSLayoutConstraint activateConstraints:@[
+        [container.widthAnchor constraintEqualToConstant:40],
+        [container.heightAnchor constraintEqualToConstant:40],
+    ]];
+    [self addPressFeedbackToButton:button scale:0.92];
+    return button;
+}
+
+- (UIBarButtonItem *)barItemWithGlassButton:(UIButton *)button {
+    UIView *container = objc_getAssociatedObject(button, OCGlassContainerKey) ?: button;
+    UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithCustomView:container];
+    // The button carries its own glass; opt out of the system's
+    // shared bar background (iOS 26) so the glass is not doubled.
+    if ([item respondsToSelector:@selector(setHidesSharedBackground:)]) {
+        [item setValue:@YES forKey:@"hidesSharedBackground"];
+    }
+    return item;
+}
+
+// The top bar, like Muse's: a glass circle with the 3-line
+// icon on the left and a glass circle with three dots on the
+// right, the title centred between them. The left button
+// still goes back to the session list; the right one opens
+// the session menu (buildSessionMenu). No call button.
+- (void)buildTopBarButtons {
+    self.navigationItem.hidesBackButton = YES;
+    UIButton *backButton = [self glassCircleButtonWithSymbolName:@"line.3.horizontal" accessibilityLabel:@"Back"];
+    [backButton addTarget:self action:@selector(backTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.navigationItem.leftBarButtonItem = [self barItemWithGlassButton:backButton];
+    self.navigationController.interactivePopGestureRecognizer.enabled = YES;
+}
+
+- (void)backTapped {
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
 // The session menu: Review changes, Todos, Files, Terminal,
 // Fork session, Revert — OpenCode Mobile's session actions, in
 // the top bar instead of scattered buttons.
@@ -527,7 +578,10 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         [UIAction actionWithTitle:@"Fork session" image:[UIImage systemImageNamed:@"arrow.branch"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf forkSession]; }],
         [UIAction actionWithTitle:@"Revert" image:[UIImage systemImageNamed:@"arrow.uturn.backward"] identifier:nil handler:^(__kindof UIAction * _Nonnull action) { (void)action; [weakSelf revertSession]; }],
     ]];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:menu];
+    UIButton *menuButton = [self glassCircleButtonWithSymbolName:@"ellipsis" accessibilityLabel:@"Session menu"];
+    menuButton.menu = menu;
+    menuButton.showsMenuAsPrimaryAction = YES;
+    self.navigationItem.rightBarButtonItem = [self barItemWithGlassButton:menuButton];
 }
 
 // The pills above the composer: "Needs you" while a permission
@@ -699,32 +753,44 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     return [[self shortModelLabel] stringByAppendingString:@"  ⌄"];
 }
 
-// The chip shows a short model label, not the full id: the
-// display name with the trailing "Free" tier word dropped
-// ("DeepSeek V4.1 Flash Free" -> "DeepSeek V4.1 Flash"), or
-// the id tidied into words when no display name is known yet
-// ("deepseek-v4.1-flash-free" -> "Deepseek V4.1 Flash"). A
+// The chip shows only the base model name and version, not
+// the full name: trailing variant and tier words (Free,
+// Alpha, Flash, Beta, Preview, Super, VL, Instruct, Chat,
+// Turbo, Mini, Pro) are dropped, however many stack up, so
+// "DeepSeek V4.1 Flash Free" reads "DeepSeek V4.1" and
+// "Nemotron 3.5 Super VL Free" reads "Nemotron 3.5". Size
+// tokens that are part of the name (40B, 70B) stay. When no
+// display name is known yet the id is tidied into words
+// first ("deepseek-v4.1-flash-free" -> "Deepseek V4.1"). A
 // label that is still long truncates with an ellipsis. The
 // full name stays in the Model picker card.
 - (NSString *)shortModelLabel {
-    NSString *label = nil;
+    NSString *source = nil;
+    BOOL fromID = NO;
     if (self.currentModelName.length) {
-        label = [self.currentModelName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (label.length > 5 && [[label lowercaseString] hasSuffix:@" free"]) {
-            label = [label substringToIndex:label.length - 5];
-        }
+        source = [self.currentModelName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     } else if (self.currentModelID.length) {
-        NSMutableArray *words = [NSMutableArray array];
-        NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"-_"];
-        for (NSString *token in [self.currentModelID componentsSeparatedByCharactersInSet:separators]) {
-            if (!token.length) continue;
-            [words addObject:[token capitalizedString]];
-        }
-        if (words.count > 1 && [[words.lastObject lowercaseString] isEqualToString:@"free"]) {
-            [words removeLastObject];
-        }
-        label = [words componentsJoinedByString:@" "];
+        source = self.currentModelID;
+        fromID = YES;
     }
+    if (!source.length) return @"Choose a model";
+
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@"-_ \t"];
+    for (NSString *token in [source componentsSeparatedByCharactersInSet:separators]) {
+        if (!token.length) continue;
+        [words addObject:fromID ? [token capitalizedString] : token];
+    }
+
+    NSSet<NSString *> *variants = [NSSet setWithArray:@[@"free", @"alpha", @"flash", @"beta", @"preview", @"super", @"vl", @"instruct", @"chat", @"turbo", @"mini", @"pro"]];
+    NSCharacterSet *nonAlphanumeric = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+    while (words.count > 1) {
+        NSString *key = [[words.lastObject lowercaseString] stringByTrimmingCharactersInSet:nonAlphanumeric];
+        if (![variants containsObject:key]) break;
+        [words removeLastObject];
+    }
+
+    NSString *label = [words componentsJoinedByString:@" "];
     if (!label.length) return @"Choose a model";
     if (label.length > 24) label = [[label substringToIndex:23] stringByAppendingString:@"…"];
     return label;

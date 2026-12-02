@@ -552,6 +552,19 @@ check("chat: glass behind button, not in it", "addGlassBackgroundToButton" not i
       and "[container addSubview:glass]" in _chat_src
       and "[container addSubview:button]" in _chat_src)
 check("chat: short model chip label", "shortModelLabel" in _chat_src and "currentModelName" in _chat_src)
+check("chat: chip strips variant words", all(f'@"{word}"' in _chat_src for word in
+      ("free", "alpha", "flash", "beta", "preview", "super", "vl", "instruct", "chat", "turbo", "mini", "pro"))
+      and "while (words.count > 1)" in _chat_src
+      and 'hasSuffix:@" free"' not in _chat_src)
+check("chat: top bar hamburger back button", "line.3.horizontal" in _chat_src
+      and "hidesBackButton = YES" in _chat_src
+      and "popViewControllerAnimated:YES" in _chat_src)
+check("chat: top bar 3-dot glass circle, no pill, no call", '@"ellipsis"' in _chat_src
+      and "ellipsis.circle" not in _chat_src
+      and "showsMenuAsPrimaryAction = YES" in _chat_src
+      and "glassCircleButtonWithSymbolName" in _chat_src
+      and "hidesSharedBackground" in _chat_src
+      and 'systemImageNamed:@"phone' not in _chat_src)
 check("chat: glass pills", "wrapButtonInGlassContainer:self.needsYouPill" in _chat_src
       and "needsYouPillContainer.hidden" in _chat_src)
 check("picker: passes display name", "selectionChanged(modelID, providerID," in _picker_src)
