@@ -2,10 +2,15 @@
 //
 // The Grok app's popup card: a rounded glass card (radius ~30)
 // with a gray circular icon + bold white label per row, floating
-// above the composer, anchored bottom-left, ~70% wide for menus.
-// The card hosts any content view controller and sizes from its
-// preferredContentSize, capped at ~60% of the screen, scrolling
-// inside when taller. A dimming view covers the rest of the screen;
+// above the composer, anchored bottom-left. The card hosts any
+// content view controller and sizes flexibly from its content:
+// the width comes from the content's preferredContentSize width
+// (measured from its longest row), capped so the card keeps a
+// side margin from the screen edges, and the height from its
+// preferredContentSize height, capped at ~60% of the screen
+// with scrolling inside past the cap. When the content changes
+// size (models loading, a longer list), the card animates to
+// the new frame. A dimming view covers the rest of the screen;
 // tapping outside dismisses. The card is real Liquid Glass
 // (UIGlassEffect, iOS 26+), not a blur — dark in dark mode, like
 // the reference. On older iOS there is no glass; the card falls
@@ -28,7 +33,6 @@ NS_ASSUME_NONNULL_BEGIN
 @interface OCGlassCardViewController : UIViewController
 
 - (instancetype)initWithContentViewController:(UIViewController *)content
-                              widthFraction:(CGFloat)widthFraction
                                  anchorView:(UIView *)anchorView
                               anchorSpacing:(CGFloat)anchorSpacing;
 

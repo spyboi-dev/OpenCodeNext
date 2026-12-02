@@ -603,6 +603,34 @@ check("chat: premium type scale", "scaledFontOfSize:17" in _chat_src and "scaled
 check("chat: press feedback", "addPressFeedbackToButton" in _chat_src and "OCHitButton" in _chat_src)
 check("card: origin-aware transition", "anchorPoint" in _card_src)
 check("theme: glass helper", "UIGlassEffect" in _theme_src)
+# Flexible card sizing (2026-12-02, user direction "make it
+# flexible"): no fixed width fraction or height. The card takes
+# its width from the content's measured preferred width, capped
+# by the side margins, and its height from the content, capped
+# at 60% of the screen. The attach card is a stack of rows (the
+# plain table's section padding created the blank gap and
+# pushed the last row out), sized from its labels and row
+# count. The Model card measures its longest name and uses
+# compact 44 pt rows.
+_attach_src = _src("src/OCAttachCardViewController.m")
+check("card: width from content, capped by margins", "contentSize.width" in _card_src
+      and ".preferredContentSize" in _card_src
+      and "OCGlassCardSideMargin" in _card_src
+      and "widthFraction" not in _card_src
+      and "widthFraction" not in _chat_src)
+check("card: height from content, capped", "contentSize.height" in _card_src
+      and "OCGlassCardMaxHeightFraction" in _card_src)
+check("attach: stack rows, no table sections", "UIStackView" in _attach_src
+      and "UITableView" not in _attach_src
+      and "heightForHeaderInSection" not in _attach_src)
+check("attach: compact hug-content sizing", "OCAttachRowHeight = 52" in _attach_src
+      and "4 * OCAttachRowHeight" in _attach_src
+      and "OCAttachDividerHeight = 11" in _attach_src
+      and "sizeWithAttributes" in _attach_src)
+check("picker: compact flexible sizing", "OCModelPickerRowHeight = 44" in _picker_src
+      and "* OCModelPickerRowHeight + 24" in _picker_src
+      and "sizeWithAttributes" in _picker_src
+      and "OCModelPickerMaxWidthFraction = 0.78" in _picker_src)
 print()
 print("RESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

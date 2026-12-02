@@ -1641,13 +1641,12 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         [weakSelf dismissViewControllerAnimated:YES completion:nil];
     };
     // A compact glass card above the composer, like the + attach
-    // card — not a full-screen sheet. Slightly wider than the +
-    // card (0.85 vs 0.7) so model names fit; its bottom sits
-    // 8 pt above the composer, height capped by the card, models
-    // scrolling inside.
+    // card — not a full-screen sheet. It sizes flexibly from
+    // the model list (width from the longest name, height from
+    // the row count, capped by the card with scrolling inside);
+    // its bottom sits 8 pt above the composer.
     [self.view layoutIfNeeded];
     OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:picker
-                                                                                         widthFraction:0.85
                                                                                             anchorView:self.composerPill
                                                                                          anchorSpacing:8];
     [self presentViewController:card animated:YES completion:nil];
@@ -1655,9 +1654,9 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 
 #pragma mark - Attach
 
-// The + button's attach card: a glass card, ~70% wide, its bottom
-// 8 pt above the composer pill. The card picks the action; the
-// pickers run from here once the card is dismissed.
+// The + button's attach card: a glass card sized from its rows,
+// its bottom 8 pt above the composer pill. The card picks the
+// action; the pickers run from here once the card is dismissed.
 - (void)attachButtonTapped {
     OCAttachCardViewController *attach = [[OCAttachCardViewController alloc] init];
     __weak typeof(self) weakSelf = self;
@@ -1670,7 +1669,6 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     };
     [self.view layoutIfNeeded];
     OCGlassCardViewController *card = [[OCGlassCardViewController alloc] initWithContentViewController:attach
-                                                                                         widthFraction:0.7
                                                                                             anchorView:self.composerPill
                                                                                          anchorSpacing:8];
     [self presentViewController:card animated:YES completion:nil];

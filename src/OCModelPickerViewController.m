@@ -4,7 +4,12 @@
 #import "OCSettings.h"
 #import "OCTheme.h"
 
-static const CGFloat OCModelPickerRowHeight = 48;
+static const CGFloat OCModelPickerRowHeight = 44;
+// Width is measured from the longest model name; this fraction
+// is only the cap, so a very long name truncates instead of
+// stretching the card to the screen edges.
+static const CGFloat OCModelPickerMaxWidthFraction = 0.78;
+static const CGFloat OCModelPickerMinimumWidth = 220;
 
 @interface OCModelPickerViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, copy) NSString *sessionID;
@@ -29,9 +34,9 @@ static const CGFloat OCModelPickerRowHeight = 48;
         _providerIDs = @[];
         _modelsByProvider = @{};
         _loading = YES;
-        // The loading card's height before the models arrive;
-        // reload replaces it with the real one.
-        self.preferredContentSize = CGSizeMake(0, 120);
+        // The loading card hugs its one status row; reload
+        // replaces it with the real, measured size.
+        self.preferredContentSize = CGSizeMake(OCModelPickerMinimumWidth, OCModelPickerRowHeight + 24);
     }
     return self;
 }
@@ -69,16 +74,40 @@ static const CGFloat OCModelPickerRowHeight = 48;
     [self reload];
 }
 
-// The card sizes from this: one 48 pt row per model plus the
-// table's 12+12 inset. With no models yet (loading, failed, or
-// empty) it is a single status row, with a 120 pt floor so the
-// card does not collapse.
++ (UIFont *)nameFont {
+    return [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+}
+
+// The card sizes flexibly from this, recomputed whenever the
+// model list changes: height is one compact row per model plus
+// the table's 12+12 inset (the card caps it at 60% of the
+// screen and the table scrolls past the cap), and width is the
+// longest model name measured with the row font, plus the
+// leading inset, the checkmark slot, and the trailing inset,
+// capped at 78% of the screen width so a very long name
+// truncates instead of stretching the card. With no models yet
+// (loading, failed, or empty) it hugs the single status row.
 - (void)updatePreferredContentSize {
     NSInteger rows = 0;
-    for (NSString *providerID in self.providerIDs) rows += [(NSArray *)self.modelsByProvider[providerID] count];
-    CGFloat height = rows * OCModelPickerRowHeight + 24;
-    if (!self.providerIDs.count) height = 120;
-    self.preferredContentSize = CGSizeMake(0, height);
+    CGFloat longest = 0;
+    NSDictionary *attrs = @{NSFontAttributeName: [OCModelPickerViewController nameFont]};
+    for (NSString *providerID in self.providerIDs) {
+        for (NSDictionary *model in self.modelsByProvider[providerID]) {
+            rows++;
+            NSString *name = model[@"name"];
+            if (![name isKindOfClass:[NSString class]] || !name.length) name = model[@"id"] ?: model[@"modelID"];
+            if (![name isKindOfClass:[NSString class]]) continue;
+            CGFloat w = ceil([name sizeWithAttributes:attrs].width);
+            if (w > longest) longest = w;
+        }
+    }
+    CGFloat screenWidth = self.view.window ? self.view.window.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    CGFloat maxWidth = floor(screenWidth * OCModelPickerMaxWidthFraction);
+    CGFloat width = 20 + longest + 12 + 20 + 20;
+    if (width < OCModelPickerMinimumWidth) width = OCModelPickerMinimumWidth;
+    if (width > maxWidth) width = maxWidth;
+    CGFloat height = (rows ? rows : 1) * OCModelPickerRowHeight + 24;
+    self.preferredContentSize = CGSizeMake(width, height);
 }
 
 - (OCServerClient *)client {
@@ -162,7 +191,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
         UILabel *label = [[UILabel alloc] init];
         label.text = self.loading ? @"Loading models…"
             : (self.loadFailed ? @"Could not load models." : @"No models available.");
-        label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        label.font = [OCModelPickerViewController nameFont];
         label.textColor = [OCTheme textWeak];
         label.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:label];
@@ -185,7 +214,7 @@ static const CGFloat OCModelPickerRowHeight = 48;
     // real OpenCode app. A blue checkmark marks the selected model.
     UILabel *label = [[UILabel alloc] init];
     label.text = name;
-    label.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+    label.font = [OCModelPickerViewController nameFont];
     label.textColor = [OCTheme textStrong];
     label.numberOfLines = 1;
     label.lineBreakMode = NSLineBreakByTruncatingTail;

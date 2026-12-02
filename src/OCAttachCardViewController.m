@@ -1,127 +1,160 @@
 // OCAttachCardViewController - the + button's attach menu (see the header).
+//
+// The rows live in a stack view, not a table: the plain table's
+// section header/footer padding added space the layout never
+// asked for (a gap above the divider, and the last row pushed
+// out of the card). The stack is exactly the rows plus the
+// divider, and the preferred size is measured from the content,
+// so the card hugs it with no blank space.
 #import "OCAttachCardViewController.h"
 
-static const CGFloat OCAttachRowHeight = 56;
+static const CGFloat OCAttachRowHeight = 52;
+static const CGFloat OCAttachVerticalPadding = 12;
+static const CGFloat OCAttachDividerHeight = 11;
+static const CGFloat OCAttachIconCircleSize = 44;
+static const CGFloat OCAttachLeadingInset = 20;
+static const CGFloat OCAttachIconLabelGap = 16;
+static const CGFloat OCAttachTrailingInset = 24;
+static const CGFloat OCAttachMinimumWidth = 264;
 
-@interface OCAttachCardViewController () <UITableViewDataSource, UITableViewDelegate>
-@property (nonatomic, strong) UITableView *tableView;
-@property (nonatomic, strong) NSArray<NSArray<NSDictionary *> *> *sections;
+@interface OCAttachCardViewController ()
+@property (nonatomic, strong) NSArray<NSDictionary *> *rows;
 @end
 
 @implementation OCAttachCardViewController
 
++ (UIFont *)labelFont {
+    return [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+}
+
+// The card's size, measured from the content: width from the
+// longest label plus the icon circle and insets, height from
+// the four rows, the divider, and the vertical padding.
++ (CGSize)contentSizeForRows:(NSArray<NSDictionary *> *)rows {
+    CGFloat longest = 0;
+    NSDictionary *attrs = @{NSFontAttributeName: [self labelFont]};
+    for (NSDictionary *row in rows) {
+        CGFloat w = ceil([row[@"title"] sizeWithAttributes:attrs].width);
+        if (w > longest) longest = w;
+    }
+    CGFloat width = OCAttachLeadingInset + OCAttachIconCircleSize + OCAttachIconLabelGap + longest + OCAttachTrailingInset;
+    if (width < OCAttachMinimumWidth) width = OCAttachMinimumWidth;
+    CGFloat height = 2 * OCAttachVerticalPadding + 4 * OCAttachRowHeight + OCAttachDividerHeight;
+    return CGSizeMake(width, height);
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _rows = @[
+            @{@"title": @"Camera", @"icon": @"camera"},
+            @{@"title": @"Photo or Video", @"icon": @"photo.on.rectangle"},
+            @{@"title": @"Files", @"icon": @"doc"},
+            @{@"title": @"Project file", @"icon": @"folder"},
+        ];
+        self.preferredContentSize = [OCAttachCardViewController contentSizeForRows:_rows];
+    }
+    return self;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
-    self.sections = @[
-        @[@{@"title": @"Camera", @"icon": @"camera"},
-          @{@"title": @"Photo or Video", @"icon": @"photo.on.rectangle"},
-          @{@"title": @"Files", @"icon": @"doc"}],
-        @[@{@"title": @"Project file", @"icon": @"folder"},
-          @{@"title": @"Paste", @"icon": @"doc.on.clipboard"}],
-    ];
-    // Five rows plus the section gap: the card sizes to this.
-    self.preferredContentSize = CGSizeMake(0, 5 * OCAttachRowHeight + 24);
+    self.preferredContentSize = [OCAttachCardViewController contentSizeForRows:self.rows];
 
-    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    self.tableView.backgroundColor = [UIColor clearColor];
-    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
-    self.tableView.scrollEnabled = NO;
-    self.tableView.rowHeight = OCAttachRowHeight;
-    self.tableView.dataSource = self;
-    self.tableView.delegate = self;
-    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.tableView];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8],
-        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-8],
+        [stack.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:OCAttachVerticalPadding],
+        [stack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-OCAttachVerticalPadding],
     ]];
+
+    for (NSUInteger i = 0; i < self.rows.count; i++) {
+        if (i == 3) [stack addArrangedSubview:[self dividerView]];
+        [stack addArrangedSubview:[self rowButtonForRow:self.rows[i] index:i]];
+    }
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    (void)tableView;
-    return self.sections.count;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    (void)tableView;
-    return self.sections[section].count;
-}
-
-- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    (void)tableView;
-    return section == 1 ? 24 : 0;
-}
-
-- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
-    (void)tableView;
-    if (section != 1) return nil;
-    // The divider between the phone rows and the project rows.
+// The divider between the phone rows and the project row:
+// a hairline with a few points of air each side, nothing more.
+- (UIView *)dividerView {
     UIView *wrap = [[UIView alloc] init];
     UIView *line = [[UIView alloc] init];
     line.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16];
     line.translatesAutoresizingMaskIntoConstraints = NO;
     [wrap addSubview:line];
     [NSLayoutConstraint activateConstraints:@[
-        [line.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [line.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [wrap.heightAnchor constraintEqualToConstant:OCAttachDividerHeight],
+        [line.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:OCAttachLeadingInset],
+        [line.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-OCAttachLeadingInset],
         [line.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor],
         [line.heightAnchor constraintEqualToConstant:1],
     ]];
     return wrap;
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    static NSString *cellID = @"AttachCell";
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellID];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellID];
-        cell.backgroundColor = [UIColor clearColor];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    }
-    NSDictionary *row = self.sections[indexPath.section][indexPath.row];
-    for (UIView *v in cell.contentView.subviews) [v removeFromSuperview];
+- (UIButton *)rowButtonForRow:(NSDictionary *)row index:(NSUInteger)index {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.tag = (NSInteger)index;
+    button.accessibilityLabel = row[@"title"];
+    [button addTarget:self action:@selector(rowTouchDown:) forControlEvents:UIControlEventTouchDown];
+    [button addTarget:self action:@selector(rowTouchUp:) forControlEvents:UIControlEventTouchUpInside];
+    [button addTarget:self action:@selector(rowTouchCancel:) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
 
     // Gray circular icon, like the reference card.
     UIView *iconCircle = [[UIView alloc] init];
     iconCircle.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.14];
-    iconCircle.layer.cornerRadius = 22;
+    iconCircle.layer.cornerRadius = OCAttachIconCircleSize / 2;
+    iconCircle.userInteractionEnabled = NO;
     iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
-    [cell.contentView addSubview:iconCircle];
+    [button addSubview:iconCircle];
     UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:row[@"icon"]]];
     icon.tintColor = [UIColor whiteColor];
     icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.userInteractionEnabled = NO;
     icon.translatesAutoresizingMaskIntoConstraints = NO;
     [iconCircle addSubview:icon];
 
     UILabel *label = [[UILabel alloc] init];
     label.text = row[@"title"];
-    label.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+    label.font = [OCAttachCardViewController labelFont];
     label.textColor = [UIColor whiteColor];
+    label.userInteractionEnabled = NO;
     label.translatesAutoresizingMaskIntoConstraints = NO;
-    [cell.contentView addSubview:label];
+    [button addSubview:label];
 
     [NSLayoutConstraint activateConstraints:@[
-        [iconCircle.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:20],
-        [iconCircle.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [iconCircle.widthAnchor constraintEqualToConstant:44],
-        [iconCircle.heightAnchor constraintEqualToConstant:44],
+        [button.heightAnchor constraintEqualToConstant:OCAttachRowHeight],
+        [iconCircle.leadingAnchor constraintEqualToAnchor:button.leadingAnchor constant:OCAttachLeadingInset],
+        [iconCircle.centerYAnchor constraintEqualToAnchor:button.centerYAnchor],
+        [iconCircle.widthAnchor constraintEqualToConstant:OCAttachIconCircleSize],
+        [iconCircle.heightAnchor constraintEqualToConstant:OCAttachIconCircleSize],
         [icon.centerXAnchor constraintEqualToAnchor:iconCircle.centerXAnchor],
         [icon.centerYAnchor constraintEqualToAnchor:iconCircle.centerYAnchor],
         [icon.widthAnchor constraintEqualToConstant:22],
         [icon.heightAnchor constraintEqualToConstant:22],
-        [label.leadingAnchor constraintEqualToAnchor:iconCircle.trailingAnchor constant:16],
-        [label.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        [label.leadingAnchor constraintEqualToAnchor:iconCircle.trailingAnchor constant:OCAttachIconLabelGap],
+        [label.centerYAnchor constraintEqualToAnchor:button.centerYAnchor],
+        [label.trailingAnchor constraintEqualToAnchor:button.trailingAnchor constant:-OCAttachTrailingInset],
     ]];
-    return cell;
+    return button;
 }
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.selectionHandler) self.selectionHandler(self.sections[indexPath.section][indexPath.row][@"title"]);
+- (void)rowTouchDown:(UIButton *)button {
+    button.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.08];
+}
+
+- (void)rowTouchCancel:(UIButton *)button {
+    button.backgroundColor = [UIColor clearColor];
+}
+
+- (void)rowTouchUp:(UIButton *)button {
+    button.backgroundColor = [UIColor clearColor];
+    if (self.selectionHandler) self.selectionHandler(self.rows[button.tag][@"title"]);
 }
 
 @end

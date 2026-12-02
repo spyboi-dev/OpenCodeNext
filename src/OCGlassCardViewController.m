@@ -4,11 +4,12 @@
 
 static const CGFloat OCGlassCardCornerRadius = 30;
 static const CGFloat OCGlassCardMaxHeightFraction = 0.60;
-static const CGFloat OCGlassCardLeftMargin = 12;
+// The card hugs its content's preferred width; this margin is
+// only the cap that keeps it off the screen edges.
+static const CGFloat OCGlassCardSideMargin = 12;
 
 @interface OCGlassCardPresentationController : UIPresentationController
 @property (nonatomic, strong) UIView *dimmingView;
-@property (nonatomic, assign) CGFloat widthFraction;
 @property (nonatomic, weak) UIView *anchorView;
 @property (nonatomic, assign) CGFloat anchorSpacing;
 @property (nonatomic, assign) CGFloat anchorTopInWindow;
@@ -23,7 +24,6 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 
 @interface OCGlassCardViewController () <UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning>
 @property (nonatomic, strong) UIViewController *contentViewController;
-@property (nonatomic, assign) CGFloat widthFraction;
 @property (nonatomic, weak) UIView *anchorView;
 @property (nonatomic, assign) CGFloat anchorSpacing;
 @property (nonatomic, strong) UIVisualEffectView *effectView;
@@ -33,12 +33,10 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 @implementation OCGlassCardViewController
 
 - (instancetype)initWithContentViewController:(UIViewController *)content
-                              widthFraction:(CGFloat)widthFraction
                                  anchorView:(UIView *)anchorView
                               anchorSpacing:(CGFloat)anchorSpacing {
     if ((self = [super init])) {
         _contentViewController = content;
-        _widthFraction = widthFraction;
         _anchorView = anchorView;
         _anchorSpacing = anchorSpacing;
         self.modalPresentationStyle = UIModalPresentationCustom;
@@ -99,7 +97,6 @@ static const CGFloat OCGlassCardLeftMargin = 12;
                                                       presentingViewController:(UIViewController *)presenting
                                                           sourceViewController:(UIViewController *)source {
     OCGlassCardPresentationController *pc = [[OCGlassCardPresentationController alloc] initWithPresentedViewController:presented presentingViewController:presenting];
-    pc.widthFraction = self.widthFraction;
     pc.anchorView = self.anchorView;
     pc.anchorSpacing = self.anchorSpacing;
     // Seed the window-space fallback from the anchor's current
@@ -144,11 +141,11 @@ static const CGFloat OCGlassCardLeftMargin = 12;
         card.frame = frame;
         [card layoutIfNeeded];
         // Origin-aware: the card grows out of its bottom edge,
-        // the side facing the composer it belongs to — the
-        // narrow attach card from its bottom-left, the wide
-        // model card from its bottom centre. Transform and
-        // opacity only, spring-settled; Reduce Motion fades.
-        CGFloat anchorX = self.widthFraction > 0.75 ? 0.5 : 0.18;
+        // the side facing the composer it belongs to. Both
+        // cards sit at the left margin, so they grow from
+        // their bottom-left. Transform and opacity only,
+        // spring-settled; Reduce Motion fades.
+        CGFloat anchorX = frame.origin.x <= OCGlassCardSideMargin + 1 ? 0.18 : 0.5;
         if (!reduceMotion) {
             card.layer.anchorPoint = CGPointMake(anchorX, 1.0);
             card.layer.position = CGPointMake(frame.origin.x + frame.size.width * anchorX, frame.origin.y + frame.size.height);
@@ -289,19 +286,21 @@ static const CGFloat OCGlassCardLeftMargin = 12;
 
 - (CGRect)frameOfPresentedViewInContainerView {
     CGRect bounds = self.containerView.bounds;
-    CGFloat width = bounds.size.width * self.widthFraction;
-    // The card sizes from the hosted content's preferredContentSize.
-    CGFloat contentHeight = 320;
+    // The card sizes flexibly from the hosted content's
+    // preferredContentSize: the width the content measured
+    // from its longest row, capped so the card keeps a side
+    // margin from both screen edges, and the height its rows
+    // need, capped at 60% of the screen (the content scrolls
+    // past the cap). No fixed width or height.
+    CGSize contentSize = CGSizeZero;
     if ([self.presentedViewController isKindOfClass:[OCGlassCardViewController class]]) {
-        contentHeight = ((OCGlassCardViewController *)self.presentedViewController).contentViewController.preferredContentSize.height;
+        contentSize = ((OCGlassCardViewController *)self.presentedViewController).contentViewController.preferredContentSize;
     }
-    if (contentHeight <= 0) contentHeight = 320;
+    CGFloat maxWidth = MAX(0, bounds.size.width - 2 * OCGlassCardSideMargin);
+    CGFloat width = contentSize.width > 0 ? MIN(contentSize.width, maxWidth) : MIN(280, maxWidth);
+    CGFloat contentHeight = contentSize.height > 0 ? contentSize.height : 320;
     CGFloat height = MIN(contentHeight, bounds.size.height * OCGlassCardMaxHeightFraction);
-    // Narrow cards anchor bottom-left; wide ones (the model picker)
-    // centre with 16 pt margins each side.
-    CGFloat x = self.widthFraction > 0.85
-        ? bounds.origin.x + (bounds.size.width - width) / 2
-        : bounds.origin.x + OCGlassCardLeftMargin;
+    CGFloat x = bounds.origin.x + OCGlassCardSideMargin;
     // Bottom-anchor to the composer: convert the anchor's top
     // edge into container coordinates fresh on every layout, so
     // the card sits anchorSpacing above the composer whether the
