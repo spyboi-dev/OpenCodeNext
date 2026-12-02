@@ -116,6 +116,10 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 // on the next call and on a 10 s timer, up to 12 attempts, and
 // every miss is logged with its attempt number.
 - (void)fetchGuestDiagnosticsIfNeeded;
+// One diagnostics read right now, outside the boot-time retry
+// cadence: the chat calls this when a turn fails, so the serve
+// log tail from that moment lands in the engine log.
+- (void)fetchGuestDiagnosticsNow;
 // First-launch setup: downloads the prebuilt system image
 // (Node + OpenCode baked in) and verifies the SHA-256 of the
 // archive and of the extracted image. Safe to call again; a verified

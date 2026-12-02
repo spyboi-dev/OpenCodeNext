@@ -599,6 +599,32 @@ check("chat: running shell output streams", 'metadata[@"output"]' in _chat_src a
 check("chat: thinking rows show state", "Thought for" in _chat_src and '"streaming"' in _chat_src)
 check("chat: question forms render", "formItemsFromForms" in _chat_src and "configureFormCell" in _chat_src)
 check("client: form endpoints", "fetchFormsForSession" in _client_src and "/form/" in _client_src and "replyForm" in _client_src)
+# Silent no-reply fix (2026-12-02): a provider failure used to
+# render as blank space. Assistant/idle/compaction errors now
+# render as error rows with the server's message, Working
+# follows the polled busy clock until a terminal idle plus a
+# final fetch, a contentless turn gets a No reply row with
+# Retry, and the prompt lifecycle is logged to the engine log.
+_engine_src = _src("src/OCEngine.m")
+check("chat: assistant errors render", "errorTextFromErrorValue" in _chat_src
+      and "errorItemWithText" in _chat_src and "configureErrorCell" in _chat_src
+      and '@"error"' in _chat_src)
+check("chat: session error events handled", "session.execution.failed" in _chat_src
+      and "session.step.failed" in _chat_src and "session.retry.scheduled" in _chat_src
+      and '"session.error"' in _chat_src and "bannerErrorText" in _chat_src)
+check("chat: working follows server busy state", "pollSessionStatus" in _chat_src
+      and "sawBusyForTurn" in _chat_src and "finishTurnWithReason" in _chat_src
+      and "turnStartedAtMs" in _chat_src and "waiting for execution start" in _chat_src)
+check("chat: no-reply row with retry", "No reply from the model" in _chat_src
+      and "retryLastPrompt" in _chat_src and '@"noreply"' in _chat_src
+      and "appendTurnOutcomeItemIfNeeded" in _chat_src)
+check("chat: prompt lifecycle logged", "prompt sent session=" in _chat_src
+      and "prompt accepted http=" in _chat_src and "poll stopped reason=" in _chat_src
+      and "session busy busy=" in _chat_src and "turn ended reason=" in _chat_src
+      and "appendEngineLogSync" in _chat_src)
+check("client: prompt status surfaced", "statusCompletion" in _client_src)
+check("engine: serve log tail in diagnostics", "tail -30 /tmp/opencode-serve.log" in _engine_src
+      and "DIAG serve log tail:" in _engine_src and "fetchGuestDiagnosticsNow" in _engine_src)
 check("chat: premium type scale", "scaledFontOfSize:17" in _chat_src and "scaledFontOfSize" in _theme_src)
 check("chat: press feedback", "addPressFeedbackToButton" in _chat_src and "OCHitButton" in _chat_src)
 check("card: origin-aware transition", "anchorPoint" in _card_src)

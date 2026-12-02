@@ -1314,7 +1314,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // The snapshot reports the server and the TUI, not Xorg:
     // pgrep names both processes, and the loop heartbeat names
     // whether the loop itself is alive. The serve log tail is
-    // the server's own record of the TUI connecting.
+    // the server's own record: the last 30 lines, cut to 200
+    // chars each, so a provider error the server logged (a
+    // rate limit, a failed model call) reaches the engine log
+    // instead of only the one "server listening" line.
     [b appendString:@"cat > /tmp/diag-snapshot.sh <<'EOF'\n"];
     [b appendString:@"#!/bin/sh\n"];
     [b appendString:@"{ echo \"--- cli diagnostics ---\"\n"];
@@ -1322,7 +1325,11 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"ps aux | grep -E \"opencode\" | grep -v grep\n"];
     [b appendString:@"echo \"DIAG server: $(pgrep -f 'opencode serve' >/dev/null 2>&1 && echo running || echo down)\"\n"];
     [b appendString:@"echo \"DIAG tui: $(pgrep -f '^opencode$' >/dev/null 2>&1 && echo running || echo down)\"\n"];
-    [b appendString:@"echo \"DIAG serve log: $(tail -1 /tmp/opencode-serve.log 2>/dev/null | tr -cd '\\11\\40-\\176' | cut -c1-160)\"\n"];
+    [b appendString:@"echo \"DIAG serve log tail:\"\n"];
+    // tr keeps \12 (newline) here: without it the tail would
+    // collapse into one line. Each line is cut to 200 chars
+    // and prefixed, so the block stays bounded in the log.
+    [b appendString:@"tail -30 /tmp/opencode-serve.log 2>/dev/null | tr -cd '\\11\\12\\40-\\176' | cut -c1-200 | sed 's/^/DIAG serve: /'\n"];
     // Loop heartbeat: the 16f1cc2 fetches all returned the first
     // snapshot, so whether diag-loop.sh is alive or dead was
     // never visible. The next run's snapshot names it.
@@ -1664,6 +1671,30 @@ static NSString *OCEngineStripANSI(NSString *line) {
                 if (retrySelf.state == OCEngineStateStopped) return;
                 [retrySelf fetchGuestDiagnosticsIfNeeded];
             });
+        }
+    }];
+}
+
+// One diagnostics read on demand, for a chat turn that just
+// failed: the boot-time cadence above stops after 12 attempts,
+// but diag-loop.sh keeps rewriting ~/cli-diag.txt every 10 s,
+// so a single read here captures the serve log tail from the
+// failure moment. No retry chain; the chat calls it once per
+// failed turn.
+- (void)fetchGuestDiagnosticsNow {
+    if (self.state == OCEngineStateStopped) return;
+    OCSettings *settings = [OCSettings shared];
+    OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
+    __weak typeof(self) weakSelf = self;
+    [client readFileAtPath:@"cli-diag.txt" completion:^(NSString * _Nullable text, NSError * _Nullable error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (text.length) {
+            strongSelf.guestDiagnosticsFetched = YES;
+            strongSelf.lastGuestDiagnosticsText = text;
+            [strongSelf appendEngineLog:[NSString stringWithFormat:@"Guest diagnostics (via server) [on demand]:\n%@", text]];
+        } else {
+            [strongSelf appendEngineLog:[NSString stringWithFormat:@"Guest diagnostics not available via server [on demand: %@]", error ? error.localizedDescription : @"no file"]];
         }
     }];
 }

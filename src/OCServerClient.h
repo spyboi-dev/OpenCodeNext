@@ -32,6 +32,11 @@ NS_ASSUME_NONNULL_BEGIN
         completion:(void (^)(NSDictionary * _Nullable message, NSError * _Nullable error))completion;
 - (void)sendPrompt:(NSString *)text files:(nullable NSArray<NSDictionary *> *)files toSession:(NSString *)sessionID
         completion:(void (^)(NSDictionary * _Nullable message, NSError * _Nullable error))completion;
+// Same prompt call, but the completion also gets the HTTP
+// status (0 when the request never reached the server), so
+// the chat can log exactly what the server answered.
+- (void)sendPrompt:(NSString *)text files:(nullable NSArray<NSDictionary *> *)files toSession:(NSString *)sessionID
+    statusCompletion:(void (^)(NSDictionary * _Nullable message, NSInteger status, NSError * _Nullable error))completion;
 - (void)interruptSession:(NSString *)sessionID completion:(void (^)(NSError * _Nullable error))completion;
 - (void)listModelsWithCompletion:(void (^)(NSArray * _Nullable models, NSError * _Nullable error))completion;
 - (void)listProvidersWithCompletion:(void (^)(NSArray * _Nullable providers, NSError * _Nullable error))completion;

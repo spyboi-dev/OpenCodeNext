@@ -46,9 +46,16 @@
 }
 
 - (void)runRequest:(NSMutableURLRequest *)req completion:(void (^)(id _Nullable json, NSError * _Nullable error))completion {
+    [self runRequest:req statusCompletion:^(id _Nullable json, NSInteger status, NSError * _Nullable error) {
+        (void)status;
+        completion(json, error);
+    }];
+}
+
+- (void)runRequest:(NSMutableURLRequest *)req statusCompletion:(void (^)(id _Nullable json, NSInteger status, NSError * _Nullable error))completion {
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (error) { dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); }); return; }
+        if (error) { dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, 0, error); }); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         if (http.statusCode < 200 || http.statusCode >= 300) {
             // Surface the server's own error message when it sent
@@ -64,12 +71,12 @@
             if (!msg.length) msg = [NSString stringWithFormat:@"Server returned HTTP %ld", (long)http.statusCode];
             NSError *e = [NSError errorWithDomain:@"OCServerClient" code:http.statusCode
                                          userInfo:@{NSLocalizedDescriptionKey: msg}];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, e); });
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, http.statusCode, e); });
             return;
         }
         id json = nil;
         if (data.length) json = [OCUtil jsonObjectFromData:data];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(json, nil); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(json, http.statusCode, nil); });
     }];
     [task resume];
 }
@@ -176,13 +183,22 @@
 // upload, their guest path is the URI.
 - (void)sendPrompt:(NSString *)text files:(nullable NSArray<NSDictionary *> *)files toSession:(NSString *)sessionID
         completion:(void (^)(NSDictionary * _Nullable, NSError * _Nullable))completion {
+    [self sendPrompt:text files:files toSession:sessionID statusCompletion:^(NSDictionary * _Nullable message, NSInteger status, NSError * _Nullable error) {
+        (void)status;
+        completion(message, error);
+    }];
+}
+
+- (void)sendPrompt:(NSString *)text files:(nullable NSArray<NSDictionary *> *)files toSession:(NSString *)sessionID
+    statusCompletion:(void (^)(NSDictionary * _Nullable, NSInteger, NSError * _Nullable))completion {
     NSString *path = [NSString stringWithFormat:@"/api/session/%@/prompt", sessionID];
     NSMutableDictionary *body = [NSMutableDictionary dictionaryWithDictionary:@{@"text": text ?: @""}];
     if (files.count) body[@"files"] = files;
-    [self post:path body:body completion:^(id json, NSError *error) {
+    NSMutableURLRequest *req = [self requestForPath:path method:@"POST" body:body];
+    [self runRequest:req statusCompletion:^(id json, NSInteger status, NSError *error) {
         NSDictionary *message = nil;
         if ([json isKindOfClass:[NSDictionary class]] && [json[@"data"] isKindOfClass:[NSDictionary class]]) message = json[@"data"];
-        completion(message, error);
+        completion(message, status, error);
     }];
 }
 
@@ -410,10 +426,16 @@
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
     [self.eventBuffer appendData:data];
-    // Parse complete `data: {...}\n\n` frames.
+    // Parse complete `data: {...}\n\n` frames. Accept the
+    // CRLF form too: a stream framed with \r\n\r\n would
+    // otherwise never split, and every event would be lost.
     while (YES) {
-        NSData *sep = [@"\n\n" dataUsingEncoding:NSUTF8StringEncoding];
-        NSRange range = [self.eventBuffer rangeOfData:sep options:0 range:NSMakeRange(0, self.eventBuffer.length)];
+        NSRange full = NSMakeRange(0, self.eventBuffer.length);
+        NSRange lfRange = [self.eventBuffer rangeOfData:[@"\n\n" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:full];
+        NSRange crlfRange = [self.eventBuffer rangeOfData:[@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:full];
+        NSRange range = lfRange;
+        if (crlfRange.location != NSNotFound && (range.location == NSNotFound || crlfRange.location < range.location))
+            range = crlfRange;
         if (range.location == NSNotFound) break;
         NSData *frame = [self.eventBuffer subdataWithRange:NSMakeRange(0, range.location)];
         [self.eventBuffer replaceBytesInRange:NSMakeRange(0, range.location + range.length) withBytes:NULL length:0];

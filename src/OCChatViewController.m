@@ -1,6 +1,7 @@
 // OCChatViewController - native t3code-style chat (see the header).
 #import "OCChatViewController.h"
 #import "OCServerClient.h"
+#import "OCEngine.h"
 #import "OCSettings.h"
 #import "OCUtil.h"
 #import "OCTheme.h"
@@ -76,6 +77,28 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 @property (nonatomic, strong) OCServerClient *client;
 @property (nonatomic, strong, nullable) NSTimer *pollTimer;
 @property (nonatomic, assign) BOOL waitingForReply;
+// Turn tracking: the Working state follows the server's real
+// busy state, not just the local send. turnStartedAtMs is when
+// the prompt went out; sawBusyForTurn records that the server
+// actually started this turn's execution (its time.busy moved
+// past the previous idle); turnEndedIdle records a terminal
+// idle for this turn, which is what lets a contentless turn
+// render its No reply row instead of blank space.
+@property (nonatomic, assign) long long turnStartedAtMs;
+@property (nonatomic, assign) BOOL sawBusyForTurn;
+@property (nonatomic, assign) BOOL turnEndedIdle;
+@property (nonatomic, assign) BOOL userInterruptedTurn;
+@property (nonatomic, assign) BOOL finishingTurn;
+@property (nonatomic, assign) BOOL loggedWaitingForStart;
+@property (nonatomic, copy, nullable) NSString *lastPromptText;
+@property (nonatomic, strong, nullable) NSArray *lastPromptFiles;
+@property (nonatomic, assign) long long lastSessionBusyMs;
+@property (nonatomic, assign) long long lastSessionIdleMs;
+@property (nonatomic, copy, nullable) NSString *lastSessionOutcome;
+@property (nonatomic, assign) BOOL messagesFetchFailing;
+@property (nonatomic, assign) BOOL statusFetchFailing;
+@property (nonatomic, copy, nullable) NSString *lastBanneredErrorKey;
+@property (nonatomic, copy, nullable) NSString *lastLoggedRetryKey;
 @property (nonatomic, strong) NSMutableSet *expandedKeys; // keys of expanded tool/reasoning/shell rows
 @property (nonatomic, strong) NSMutableSet *expandedUserKeys; // keys of unfolded user bubbles
 @property (nonatomic, copy, nullable) NSString *currentModelID;
@@ -221,12 +244,18 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     [super viewWillAppear:animated];
     self.serverClient.eventDelegate = self;
     [self.serverClient startEventStream];
+    // Coming back to a chat that is mid-turn (or that settled
+    // while away) must restore the real state: refetch, and
+    // let the busy clock restart Working if the server is
+    // still running this session.
+    [self reloadMessages];
+    [self pollSessionStatus];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self.serverClient stopEventStream];
-    [self stopPolling];
+    [self stopPollingWithReason:@"view-hidden"];
 }
 
 // Press feedback the moment a finger lands: a quick ease-out
@@ -1005,6 +1034,110 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     return [NSString stringWithFormat:@"%ldm %lds", seconds / 60, seconds % 60];
 }
 
++ (long long)nowMs {
+    return (long long)([[NSDate date] timeIntervalSince1970] * 1000);
+}
+
+// The server's own words for a failure. SessionError is
+// {type, message, status?, response?: {body}}; the older
+// shape is {name, data: {message, statusCode, responseBody}}.
+// The message wins; a JSON response body is read before
+// falling back, so the row names the failure either way.
++ (NSString *)errorTextFromErrorValue:(id)value fallback:(NSString *)fallback {
+    if ([value isKindOfClass:[NSString class]] && ((NSString *)value).length) return value;
+    if (![value isKindOfClass:[NSDictionary class]]) return fallback;
+    NSDictionary *error = value;
+    if ([error[@"message"] isKindOfClass:[NSString class]] && ((NSString *)error[@"message"]).length) return error[@"message"];
+    id data = error[@"data"];
+    if ([data isKindOfClass:[NSDictionary class]] && [data[@"message"] isKindOfClass:[NSString class]] && ((NSString *)data[@"message"]).length) return data[@"message"];
+    NSString *body = nil;
+    id response = error[@"response"];
+    if ([response isKindOfClass:[NSDictionary class]] && [response[@"body"] isKindOfClass:[NSString class]]) body = response[@"body"];
+    if (!body && [data isKindOfClass:[NSDictionary class]] && [data[@"responseBody"] isKindOfClass:[NSString class]]) body = data[@"responseBody"];
+    if (body.length) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:[body dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            id inner = parsed[@"error"];
+            if ([inner isKindOfClass:[NSDictionary class]] && [inner[@"message"] isKindOfClass:[NSString class]] && ((NSString *)inner[@"message"]).length) return inner[@"message"];
+            if ([parsed[@"message"] isKindOfClass:[NSString class]] && ((NSString *)parsed[@"message"]).length) return parsed[@"message"];
+        }
+    }
+    return fallback;
+}
+
++ (NSNumber *)errorStatusFromErrorValue:(id)value {
+    if (![value isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *error = value;
+    if ([error[@"status"] isKindOfClass:[NSNumber class]]) return error[@"status"];
+    if ([error[@"statusCode"] isKindOfClass:[NSNumber class]]) return error[@"statusCode"];
+    id data = error[@"data"];
+    if ([data isKindOfClass:[NSDictionary class]] && [data[@"statusCode"] isKindOfClass:[NSNumber class]]) return data[@"statusCode"];
+    return nil;
+}
+
+// One log line for a failure: type, status and message. The
+// response body stays out; it can carry provider payloads.
++ (NSString *)errorSummaryFromErrorValue:(id)value {
+    if (!value) return @"none";
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        NSString *text = [NSString stringWithFormat:@"%@", value];
+        return text.length > 200 ? [text substringToIndex:200] : text;
+    }
+    NSDictionary *error = value;
+    NSString *type = [error[@"type"] isKindOfClass:[NSString class]] ? error[@"type"]
+        : ([error[@"name"] isKindOfClass:[NSString class]] ? error[@"name"] : @"");
+    NSNumber *status = [OCChatViewController errorStatusFromErrorValue:value];
+    NSString *message = [OCChatViewController errorTextFromErrorValue:value fallback:@""];
+    message = [message stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    if (message.length > 160) message = [[message substringToIndex:160] stringByAppendingString:@"..."];
+    return [NSString stringWithFormat:@"type=%@ status=%@ message=%@",
+            type.length ? type : @"-", status ? status.stringValue : @"-", message.length ? message : @"-"];
+}
+
+// The error a message carries at the top level (assistant
+// error, idle error, compaction error), or nil.
++ (id)errorValueFromMessage:(NSDictionary *)message {
+    if (message[@"error"]) return message[@"error"];
+    id info = message[@"info"];
+    if ([info isKindOfClass:[NSDictionary class]] && info[@"error"]) return info[@"error"];
+    return nil;
+}
+
++ (NSString *)plainDetailForFinish:(NSString *)finish status:(NSNumber *)status {
+    NSMutableArray *parts = [NSMutableArray array];
+    if ([finish isEqualToString:@"content-filter"]) [parts addObject:@"The model stopped the reply."];
+    else if ([finish isEqualToString:@"length"]) [parts addObject:@"The reply was cut off."];
+    else if ([finish isEqualToString:@"error"] || [finish isEqualToString:@"unknown"]) [parts addObject:@"The model stopped before replying."];
+    if (status) [parts addObject:[NSString stringWithFormat:@"Status %ld", (long)status.longLongValue]];
+    return [parts componentsJoinedByString:@" "];
+}
+
++ (NSDictionary *)errorItemWithText:(NSString *)text detail:(NSString *)detail messageID:(NSString *)messageID promptText:(NSString *)promptText {
+    return @{@"kind": @"error", @"role": @"assistant", @"text": text ?: @"", @"detail": detail ?: @"", @"output": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": [NSString stringWithFormat:@"%@:error", messageID], @"promptText": promptText ?: @""};
+}
+
+// The row for an assistant turn that ended without an error
+// payload: an error finish is an error row; a finished turn
+// with no content at all is a No reply row. A turn still
+// retrying (retry set, not completed) gets no row: the
+// Working footer covers it until the server settles.
++ (NSDictionary *)finishItemForMessageID:(NSString *)messageID finish:(NSString *)finish completed:(BOOL)completed hasRetry:(BOOL)hasRetry addedContent:(BOOL)addedContent promptText:(NSString *)promptText {
+    if (hasRetry && !completed) return nil;
+    if ([finish isEqualToString:@"error"] || [finish isEqualToString:@"content-filter"] || [finish isEqualToString:@"unknown"]) {
+        return [OCChatViewController errorItemWithText:addedContent ? @"The model did not finish the reply." : @"No reply from the model"
+                                                detail:[OCChatViewController plainDetailForFinish:finish status:nil]
+                                             messageID:messageID promptText:promptText];
+    }
+    if (addedContent) return nil;
+    if ([finish isEqualToString:@"length"]) {
+        return @{@"kind": @"noreply", @"role": @"assistant", @"text": @"No reply from the model", @"detail": @"The reply was cut off before any text arrived.", @"output": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": [NSString stringWithFormat:@"%@:noreply", messageID], @"promptText": promptText ?: @""};
+    }
+    if (completed && ([finish isEqualToString:@"stop"] || [finish isEqualToString:@"tool-calls"])) {
+        return @{@"kind": @"noreply", @"role": @"assistant", @"text": @"No reply from the model", @"detail": @"", @"output": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": [NSString stringWithFormat:@"%@:noreply", messageID], @"promptText": promptText ?: @""};
+    }
+    return nil;
+}
+
 + (NSArray *)displayItemsFromMessages:(NSArray *)messages {
     // Real server shape (opencode 2.3.0, pinned a6b15d33):
     // user:      {type:"user", text:"...", time:{created}}
@@ -1014,20 +1147,61 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     //            {type:"tool", name:"shell", state:{status, input:{command},
     //             content:[{type:"text", text:"..."}]}}]}
     // shell:     {type:"shell", command, status, exit, output}
-    // idle:      {type:"idle", outcome:"succeeded"} (skipped, it is a status line)
+    // idle:      {type:"idle", outcome:"succeeded"|"failed"|"interrupted", error?}
+    // assistant: finish:"stop"|"length"|"tool-calls"|"content-filter"|"error"|"unknown",
+    //            error?: {type, message, status?}, retry?: {attempt, at, error}
     // ToolState statuses are streaming|running|completed|error. There
     // is no state.output in 2.3.0: completed/error output lives in
     // state.content, and a streaming state's input is a plain string.
+    // A turn must never render as blank space: an assistant error,
+    // a failed idle, or a failed compaction becomes an error row
+    // with the server's message, and a turn that ends with no
+    // assistant content and no error becomes a No reply row. Only
+    // the plain succeeded marker after a real reply stays hidden.
     NSMutableArray *items = [NSMutableArray array];
     NSInteger messageIndex = 0;
+    NSString *lastUserText = @"";
+    BOOL errorShownSinceUser = NO;
+    BOOL assistantContentSinceUser = NO;
     for (id raw in messages) {
         if (![raw isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *message = raw;
         NSString *role = message[@"type"];
         if (![role isKindOfClass:[NSString class]]) role = @"assistant";
-        if ([role isEqualToString:@"idle"]) continue;
         NSString *messageID = message[@"id"];
         if (![messageID isKindOfClass:[NSString class]]) messageID = [NSString stringWithFormat:@"m%ld", (long)messageIndex];
+        if ([role isEqualToString:@"idle"]) {
+            NSString *outcome = [message[@"outcome"] isKindOfClass:[NSString class]] ? message[@"outcome"] : @"";
+            id idleError = [OCChatViewController errorValueFromMessage:message];
+            if ([outcome isEqualToString:@"failed"] || idleError) {
+                // The assistant message usually carries the same
+                // error; show it once per turn.
+                if (!errorShownSinceUser) {
+                    NSString *text = [OCChatViewController errorTextFromErrorValue:idleError fallback:@"The model did not finish the reply."];
+                    NSString *detail = [OCChatViewController plainDetailForFinish:nil status:[OCChatViewController errorStatusFromErrorValue:idleError]];
+                    [items addObject:[OCChatViewController errorItemWithText:text detail:detail messageID:messageID promptText:lastUserText]];
+                    errorShownSinceUser = YES;
+                }
+            } else if (!assistantContentSinceUser && !errorShownSinceUser && lastUserText.length) {
+                BOOL stopped = [outcome isEqualToString:@"interrupted"];
+                [items addObject:@{@"kind": @"noreply", @"role": @"assistant", @"text": stopped ? @"Stopped" : @"No reply from the model", @"detail": stopped ? @"No reply from the model." : @"", @"output": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": [NSString stringWithFormat:@"%@:noreply", messageID], @"promptText": lastUserText}];
+            }
+            messageIndex++;
+            continue;
+        }
+        if ([role isEqualToString:@"user"]) {
+            // A new prompt starts a new turn for the rows below;
+            // its text is what a Retry on those rows resends.
+            NSString *userText = [message[@"text"] isKindOfClass:[NSString class]] ? message[@"text"] : @"";
+            if (!userText.length && [message[@"content"] isKindOfClass:[NSArray class]]) {
+                for (id partRaw in message[@"content"]) {
+                    if ([partRaw isKindOfClass:[NSDictionary class]] && [partRaw[@"type"] isEqualToString:@"text"] && [partRaw[@"text"] isKindOfClass:[NSString class]]) { userText = partRaw[@"text"]; break; }
+                }
+            }
+            lastUserText = userText;
+            errorShownSinceUser = NO;
+            assistantContentSinceUser = NO;
+        }
         NSString *modelID = @"";
         NSString *providerID = @"";
         id model = message[@"model"];
@@ -1079,16 +1253,57 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
             messageIndex++;
             continue;
         }
+        if ([role isEqualToString:@"compaction"]) {
+            // A failed compaction has no summary to show; its
+            // error is the row. A finished one falls through to
+            // the summary text below.
+            id compactionError = [OCChatViewController errorValueFromMessage:message];
+            NSString *compactionStatus = [message[@"status"] isKindOfClass:[NSString class]] ? message[@"status"] : @"";
+            if (compactionError || [compactionStatus isEqualToString:@"failed"]) {
+                NSString *text = [OCChatViewController errorTextFromErrorValue:compactionError fallback:@"The chat could not be compacted."];
+                NSString *detail = [OCChatViewController plainDetailForFinish:nil status:[OCChatViewController errorStatusFromErrorValue:compactionError]];
+                [items addObject:[OCChatViewController errorItemWithText:text detail:detail messageID:messageID promptText:lastUserText]];
+                errorShownSinceUser = YES;
+                messageIndex++;
+                continue;
+            }
+        }
+        // An assistant message's own outcome, read before its
+        // parts: the error and finish decide the row that
+        // follows (or replaces) whatever the parts render.
+        id messageError = [role isEqualToString:@"assistant"] ? [OCChatViewController errorValueFromMessage:message] : nil;
+        NSString *finish = [message[@"finish"] isKindOfClass:[NSString class]] ? message[@"finish"] : @"";
+        BOOL messageCompleted = [time isKindOfClass:[NSDictionary class]] && [time[@"completed"] isKindOfClass:[NSNumber class]];
+        BOOL messageRetrying = [message[@"retry"] isKindOfClass:[NSDictionary class]];
         if (![parts isKindOfClass:[NSArray class]] || !parts.count) {
             NSString *text = message[@"text"];
             // A compaction message carries its summary instead of text.
             if (![text isKindOfClass:[NSString class]] && [role isEqualToString:@"compaction"]) text = message[@"summary"];
-            if ([text isKindOfClass:[NSString class]] && text.length)
+            BOOL addedContent = NO;
+            if ([text isKindOfClass:[NSString class]] && text.length) {
                 [items addObject:@{@"kind": @"text", @"role": role, @"text": text, @"detail": @"", @"output": @"", @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": [NSString stringWithFormat:@"%@:0", messageID]}];
+                addedContent = YES;
+            }
+            if ([role isEqualToString:@"assistant"]) {
+                if (addedContent) assistantContentSinceUser = YES;
+                if (messageError && !errorShownSinceUser) {
+                    NSString *errorText = [OCChatViewController errorTextFromErrorValue:messageError fallback:@"The model did not finish the reply."];
+                    NSString *detail = [OCChatViewController plainDetailForFinish:finish status:[OCChatViewController errorStatusFromErrorValue:messageError]];
+                    [items addObject:[OCChatViewController errorItemWithText:errorText detail:detail messageID:messageID promptText:lastUserText]];
+                    errorShownSinceUser = YES;
+                } else if (!errorShownSinceUser) {
+                    NSDictionary *finishItem = [OCChatViewController finishItemForMessageID:messageID finish:finish completed:messageCompleted hasRetry:messageRetrying addedContent:addedContent promptText:lastUserText];
+                    if (finishItem) {
+                        [items addObject:finishItem];
+                        if ([finishItem[@"kind"] isEqualToString:@"error"]) errorShownSinceUser = YES;
+                    }
+                }
+            }
             messageIndex++;
             continue;
         }
         NSInteger partIndex = 0;
+        BOOL addedContentInParts = NO;
         for (id partRaw in parts) {
             if (![partRaw isKindOfClass:[NSDictionary class]]) continue;
             NSDictionary *part = partRaw;
@@ -1096,6 +1311,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
             NSString *key = [NSString stringWithFormat:@"%@:%ld", messageID, (long)partIndex];
             if ([type isEqualToString:@"text"] && [part[@"text"] isKindOfClass:[NSString class]] && ((NSString *)part[@"text"]).length) {
                 [items addObject:@{@"kind": @"text", @"role": role, @"text": part[@"text"], @"detail": @"", @"output": @"", @"model": modelID, @"provider": providerID, @"duration": duration, @"sentTime": sentTime, @"key": key}];
+                addedContentInParts = YES;
             } else if ([type isEqualToString:@"tool"]) {
                 NSString *tool = part[@"name"];
                 if (![tool isKindOfClass:[NSString class]]) tool = @"tool";
@@ -1150,6 +1366,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
                 }
                 NSString *title = [OCChatViewController friendlyTitleForTool:tool state:state];
                 [items addObject:@{@"kind": @"tool", @"role": role, @"text": title, @"toolName": tool, @"detail": detail, @"output": output, @"state": status, @"model": modelID, @"provider": providerID, @"duration": toolDuration, @"startedAt": startedAt, @"sentTime": sentTime, @"key": key}];
+                addedContentInParts = YES;
             } else if ([type isEqualToString:@"reasoning"]) {
                 NSString *reasoningText = [part[@"text"] isKindOfClass:[NSString class]] ? part[@"text"] : @"";
                 // The part's clock says whether thinking is still
@@ -1167,8 +1384,34 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
                     }
                 }
                 [items addObject:@{@"kind": @"reasoning", @"role": @"reasoning", @"text": reasoningText, @"detail": @"", @"output": @"", @"state": reasoningState, @"model": modelID, @"provider": providerID, @"duration": reasoningDuration, @"sentTime": sentTime, @"key": key}];
+                addedContentInParts = YES;
+            } else if ([type isEqualToString:@"error"]) {
+                // An error part is the failure itself, inline
+                // where the reply would have been.
+                id partError = part[@"error"] ?: part;
+                NSString *text = [OCChatViewController errorTextFromErrorValue:partError fallback:@"The model did not finish the reply."];
+                NSString *detail = [OCChatViewController plainDetailForFinish:nil status:[OCChatViewController errorStatusFromErrorValue:partError]];
+                [items addObject:[OCChatViewController errorItemWithText:text detail:detail messageID:key promptText:lastUserText]];
+                errorShownSinceUser = YES;
             }
             partIndex++;
+        }
+        if ([role isEqualToString:@"assistant"]) {
+            if (addedContentInParts) assistantContentSinceUser = YES;
+            // The message-level outcome lands after its parts:
+            // partial text first, then why it stopped.
+            if (messageError && !errorShownSinceUser) {
+                NSString *errorText = [OCChatViewController errorTextFromErrorValue:messageError fallback:@"The model did not finish the reply."];
+                NSString *detail = [OCChatViewController plainDetailForFinish:finish status:[OCChatViewController errorStatusFromErrorValue:messageError]];
+                [items addObject:[OCChatViewController errorItemWithText:errorText detail:detail messageID:messageID promptText:lastUserText]];
+                errorShownSinceUser = YES;
+            } else if (!errorShownSinceUser) {
+                NSDictionary *finishItem = [OCChatViewController finishItemForMessageID:messageID finish:finish completed:messageCompleted hasRetry:messageRetrying addedContent:addedContentInParts promptText:lastUserText];
+                if (finishItem) {
+                    [items addObject:finishItem];
+                    if ([finishItem[@"kind"] isEqualToString:@"error"]) errorShownSinceUser = YES;
+                }
+            }
         }
         messageIndex++;
     }
@@ -1216,7 +1459,51 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     return items;
 }
 
+// The safety net under displayItemsFromMessages: when this
+// turn is known to have ended idle (polled busy state or a
+// terminal event) but the fetched messages carry no idle
+// marker, no assistant content and no error after the last
+// prompt, the turn still gets its No reply row with Retry
+// instead of blank space.
+- (void)appendTurnOutcomeItemIfNeeded:(NSMutableArray *)items chronological:(NSArray *)chronological {
+    if (self.waitingForReply || !self.turnEndedIdle) return;
+    NSInteger lastUserIndex = -1;
+    NSString *lastUserText = @"";
+    for (NSInteger i = 0; i < (NSInteger)chronological.count; i++) {
+        id raw = chronological[i];
+        if ([raw isKindOfClass:[NSDictionary class]] && [raw[@"type"] isEqualToString:@"user"]) {
+            lastUserIndex = i;
+            lastUserText = [raw[@"text"] isKindOfClass:[NSString class]] ? raw[@"text"] : @"";
+        }
+    }
+    if (lastUserIndex < 0) return;
+    if (!lastUserText.length) lastUserText = [self latestUserTextFromMessages:chronological];
+    if (!lastUserText.length) lastUserText = self.lastPromptText ?: @"";
+    if (!lastUserText.length) return;
+    for (NSInteger i = lastUserIndex + 1; i < (NSInteger)chronological.count; i++) {
+        id raw = chronological[i];
+        if (![raw isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *message = raw;
+        if ([self messageHasAssistantContent:message]) return;
+        if ([OCChatViewController errorValueFromMessage:message]) return;
+        NSString *finish = [message[@"finish"] isKindOfClass:[NSString class]] ? message[@"finish"] : @"";
+        if ([finish isEqualToString:@"error"] || [finish isEqualToString:@"content-filter"] || [finish isEqualToString:@"unknown"] || [finish isEqualToString:@"length"]) return;
+        if ([message[@"type"] isEqualToString:@"idle"]) return; // the idle row logic already ran
+    }
+    // displayItemsFromMessages may already have added the row.
+    for (NSDictionary *item in [items reverseObjectEnumerator]) {
+        NSString *kind = item[@"kind"];
+        if ([kind isEqualToString:@"error"] || [kind isEqualToString:@"noreply"]) return;
+        if ([kind isEqualToString:@"text"] && [item[@"role"] isEqualToString:@"user"]) break;
+    }
+    [items addObject:@{@"kind": @"noreply", @"role": @"assistant", @"text": self.userInterruptedTurn ? @"Stopped" : @"No reply from the model", @"detail": self.userInterruptedTurn ? @"No reply from the model." : @"", @"output": @"", @"model": @"", @"provider": @"", @"duration": @"", @"sentTime": @"", @"key": @"noreply:turn", @"promptText": lastUserText}];
+}
+
 - (void)reloadMessages {
+    [self reloadMessagesWithCompletion:nil];
+}
+
+- (void)reloadMessagesWithCompletion:(nullable void (^)(NSError * _Nullable error))completion {
     __weak typeof(self) weakSelf = self;
     // Only stick to the bottom if the user is already there: the
     // 2-second poll used to yank the thread back down on every
@@ -1224,22 +1511,173 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     BOOL wasNearBottom = [self isNearBottom];
     [[self serverClient] fetchMessagesForSession:self.sessionID completion:^(NSArray *messages, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf) { if (completion) completion(error); return; }
         if (error || !messages) {
             // A failed refresh is a normal state (engine down).
             // Keep the messages already on screen; the empty
             // thread explains itself instead of going blank.
+            // Logged once per outage, not once per poll.
             strongSelf.loadError = YES;
+            if (!strongSelf.messagesFetchFailing) {
+                strongSelf.messagesFetchFailing = YES;
+                [strongSelf logChat:[NSString stringWithFormat:@"message fetch failed: %@", error.localizedDescription ?: @"no messages returned"]];
+            }
             [strongSelf updateEmptyState];
+            if (completion) completion(error ?: [NSError errorWithDomain:@"OCChat" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"No messages returned"}]);
             return;
+        }
+        if (strongSelf.messagesFetchFailing) {
+            strongSelf.messagesFetchFailing = NO;
+            [strongSelf logChat:@"message fetch recovered"];
         }
         strongSelf.loadError = NO;
         // The server returns messages newest first; the thread reads oldest first.
         strongSelf.lastMessages = messages;
         [strongSelf rebuildDisplayItemsPreservingScroll:wasNearBottom];
+        [strongSelf noteAssistantStateFromMessages];
+        if (completion) completion(nil);
     }];
     [self checkPermissions];
     [self checkForms];
+}
+
+- (void)logChat:(NSString *)line {
+    // Flushed to the engine log at once, so the next device
+    // log names what the chat did: prompt sent, busy and idle
+    // transitions, failures, poll stop reasons. Session and
+    // model ids and error summaries only; never the prompt
+    // text, the password, or a provider response body.
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Chat: %@", line]];
+}
+
+- (BOOL)messageHasAssistantContent:(NSDictionary *)message {
+    if (![message[@"type"] isEqualToString:@"assistant"]) return NO;
+    if ([message[@"text"] isKindOfClass:[NSString class]] && ((NSString *)message[@"text"]).length) return YES;
+    id parts = message[@"content"];
+    if ([parts isKindOfClass:[NSArray class]]) {
+        for (id partRaw in parts) {
+            if (![partRaw isKindOfClass:[NSDictionary class]]) continue;
+            NSString *type = partRaw[@"type"];
+            if ([type isEqualToString:@"tool"] || [type isEqualToString:@"reasoning"]) return YES;
+            if ([type isEqualToString:@"text"] && [partRaw[@"text"] isKindOfClass:[NSString class]] && ((NSString *)partRaw[@"text"]).length) return YES;
+        }
+    }
+    return NO;
+}
+
+- (NSString *)latestUserTextFromMessages:(NSArray *)chronological {
+    for (NSDictionary *message in [chronological reverseObjectEnumerator]) {
+        if (![message isKindOfClass:[NSDictionary class]]) continue;
+        if (![message[@"type"] isEqualToString:@"user"]) continue;
+        if ([message[@"text"] isKindOfClass:[NSString class]] && ((NSString *)message[@"text"]).length) return message[@"text"];
+        id parts = message[@"content"];
+        if ([parts isKindOfClass:[NSArray class]]) {
+            for (id partRaw in parts) {
+                if ([partRaw isKindOfClass:[NSDictionary class]] && [partRaw[@"type"] isEqualToString:@"text"] && [partRaw[@"text"] isKindOfClass:[NSString class]]) return partRaw[@"text"];
+            }
+        }
+        return @"";
+    }
+    return @"";
+}
+
+- (BOOL)hasTerminalAssistantAfterLastUser {
+    NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
+    NSInteger lastUserIndex = -1;
+    for (NSInteger i = 0; i < (NSInteger)chronological.count; i++) {
+        id raw = chronological[i];
+        if ([raw isKindOfClass:[NSDictionary class]] && [raw[@"type"] isEqualToString:@"user"]) lastUserIndex = i;
+    }
+    if (lastUserIndex < 0) return NO;
+    for (NSInteger i = lastUserIndex + 1; i < (NSInteger)chronological.count; i++) {
+        id raw = chronological[i];
+        if (![raw isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *message = raw;
+        if ([message[@"type"] isEqualToString:@"idle"]) return YES;
+        if (![message[@"type"] isEqualToString:@"assistant"]) continue;
+        id time = message[@"time"];
+        if ([time isKindOfClass:[NSDictionary class]] && [time[@"completed"] isKindOfClass:[NSNumber class]]) return YES;
+        if ([message[@"finish"] isKindOfClass:[NSString class]] && ((NSString *)message[@"finish"]).length) return YES;
+    }
+    return NO;
+}
+
+// What the newest assistant message says about the turn: a
+// scheduled retry means the server is in provider backoff and
+// still busy, so Working stays up and the retry is logged
+// once per attempt. Otherwise, when no turn is being waited
+// on, ask the server whether the session is busy (opening a
+// chat mid-turn, or an SSE-only refresh).
+- (void)noteAssistantStateFromMessages {
+    NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
+    NSDictionary *assistant = nil;
+    for (NSDictionary *message in [chronological reverseObjectEnumerator]) {
+        if ([message isKindOfClass:[NSDictionary class]] && [message[@"type"] isEqualToString:@"assistant"]) { assistant = message; break; }
+    }
+    id retry = assistant[@"retry"];
+    if ([retry isKindOfClass:[NSDictionary class]]) {
+        NSNumber *attempt = [retry[@"attempt"] isKindOfClass:[NSNumber class]] ? retry[@"attempt"] : nil;
+        NSNumber *at = [retry[@"at"] isKindOfClass:[NSNumber class]] ? retry[@"at"] : nil;
+        NSString *key = [NSString stringWithFormat:@"%@:%@", [assistant[@"id"] isKindOfClass:[NSString class]] ? assistant[@"id"] : @"assistant", attempt ? attempt.stringValue : @"-"];
+        if (![key isEqualToString:self.lastLoggedRetryKey]) {
+            self.lastLoggedRetryKey = key;
+            [self logChat:[NSString stringWithFormat:@"model retry scheduled attempt=%@ at=%@ error=%@",
+                           attempt ? attempt.stringValue : @"-", at ? at.stringValue : @"-",
+                           [OCChatViewController errorSummaryFromErrorValue:retry[@"error"]]]];
+        }
+        self.sawBusyForTurn = YES;
+        self.turnEndedIdle = NO;
+        if (!self.waitingForReply) [self startPollingWithReason:@"retry"];
+        return;
+    }
+    if (!self.waitingForReply) [self pollSessionStatus];
+}
+
+// The turn's final word, after the last message fetch: log
+// the outcome with the assistant finish and error, banner a
+// failure once, and pull the guest diagnostics so the serve
+// log tail from the failure moment is in the engine log.
+- (void)evaluateTurnOutcomeWithReason:(NSString *)reason {
+    NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
+    NSInteger lastUserIndex = -1;
+    for (NSInteger i = 0; i < (NSInteger)chronological.count; i++) {
+        id raw = chronological[i];
+        if ([raw isKindOfClass:[NSDictionary class]] && [raw[@"type"] isEqualToString:@"user"]) lastUserIndex = i;
+    }
+    NSString *finish = @"";
+    NSString *outcome = self.lastSessionOutcome ?: @"";
+    id errorValue = nil;
+    BOOL assistantContent = NO;
+    if (lastUserIndex >= 0) {
+        for (NSInteger i = lastUserIndex + 1; i < (NSInteger)chronological.count; i++) {
+            id raw = chronological[i];
+            if (![raw isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *message = raw;
+            if ([message[@"type"] isEqualToString:@"idle"] && [message[@"outcome"] isKindOfClass:[NSString class]]) outcome = message[@"outcome"];
+            if (!errorValue) errorValue = [OCChatViewController errorValueFromMessage:message];
+            if ([message[@"type"] isEqualToString:@"assistant"]) {
+                if ([message[@"finish"] isKindOfClass:[NSString class]]) finish = message[@"finish"];
+                if ([self messageHasAssistantContent:message]) assistantContent = YES;
+            }
+        }
+    }
+    [self logChat:[NSString stringWithFormat:@"turn ended reason=%@ outcome=%@ finish=%@ error=%@",
+                   reason, outcome.length ? outcome : @"-", finish.length ? finish : @"-",
+                   [OCChatViewController errorSummaryFromErrorValue:errorValue]]];
+    if (errorValue) {
+        NSString *text = [OCChatViewController errorTextFromErrorValue:errorValue fallback:@"The model did not finish the reply."];
+        [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:errorValue]];
+        [[OCEngine shared] fetchGuestDiagnosticsNow];
+    } else if (lastUserIndex >= 0 && !assistantContent) {
+        [[OCEngine shared] fetchGuestDiagnosticsNow];
+    }
+}
+
+- (void)bannerErrorText:(NSString *)text key:(NSString *)key {
+    if (!text.length) return;
+    if ([key isEqualToString:self.lastBanneredErrorKey]) return;
+    self.lastBanneredErrorKey = key;
+    [self showErrorMessage:text];
 }
 
 // One rebuild from the last fetched messages plus the current
@@ -1248,6 +1686,7 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 - (void)rebuildDisplayItemsPreservingScroll:(BOOL)wasNearBottom {
     NSArray *chronological = [[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects];
     NSMutableArray *items = [[OCChatViewController displayItemsFromMessages:chronological] mutableCopy];
+    [self appendTurnOutcomeItemIfNeeded:items chronological:chronological];
     [items addObjectsFromArray:[OCChatViewController permissionItemsFromRequests:self.pendingPermissions]];
     [items addObjectsFromArray:[OCChatViewController formItemsFromForms:self.pendingForms]];
     self.displayItems = items;
@@ -1495,41 +1934,156 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)startPolling {
+    [self startPollingWithReason:@"unspecified"];
+}
+
+// Working follows the server's busy state: polling starts
+// when a prompt goes out, when the server reports busy, or
+// when a retry is scheduled, and it stops only after a
+// terminal idle for this turn plus a final message fetch
+// (finishTurnWithReason). The 2 s tick refetches messages
+// and the session's busy/idle clock, so provider retry and
+// backoff keep the Working row up the whole time.
+- (void)startPollingWithReason:(NSString *)reason {
+    if (self.waitingForReply && self.pollTimer) {
+        [self updateSendButton];
+        [self updateActivityFooter];
+        return;
+    }
     [self.pollTimer invalidate];
     self.waitingForReply = YES;
     [self updateSendButton];
     [self updateActivityFooter];
+    [self logChat:[NSString stringWithFormat:@"poll started reason=%@", reason]];
     __weak typeof(self) weakSelf = self;
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
         (void)timer;
         [weakSelf reloadMessages];
-        [weakSelf checkSessionIdle];
+        [weakSelf pollSessionStatus];
     }];
 }
 
 - (void)stopPolling {
+    [self stopPollingWithReason:@"unspecified"];
+}
+
+- (void)stopPollingWithReason:(NSString *)reason {
+    BOOL wasWaiting = self.waitingForReply;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
     self.waitingForReply = NO;
     [self updateSendButton];
     [self updateActivityFooter];
     [self refreshPills];
+    if (wasWaiting) [self logChat:[NSString stringWithFormat:@"poll stopped reason=%@", reason]];
 }
 
-// The server marks a session idle when the agent finishes (time.idle >=
-// time.busy). Stop polling then, so the thread does not refetch forever.
-- (void)checkSessionIdle {
-    if (!self.waitingForReply) return;
+// A turn ends here, never by quietly dropping the timer:
+// mark the turn idle, fetch the final message state, log and
+// banner the outcome, then stop. If the final fetch fails
+// the turn stays in Working and the next poll retries.
+- (void)finishTurnWithReason:(NSString *)reason {
+    if (self.finishingTurn) return;
+    if (!self.waitingForReply && !self.turnEndedIdle) {
+        // A terminal event for a turn nobody is waiting on:
+        // refresh; the outcome rows render from the messages.
+        [self reloadMessages];
+        return;
+    }
+    self.finishingTurn = YES;
+    self.turnEndedIdle = YES;
+    [self logChat:[NSString stringWithFormat:@"turn finishing reason=%@", reason]];
+    __weak typeof(self) weakSelf = self;
+    [self reloadMessagesWithCompletion:^(NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.finishingTurn = NO;
+        if (error) {
+            [strongSelf logChat:[NSString stringWithFormat:@"final message fetch failed: %@; still working", error.localizedDescription ?: @"unknown"]];
+            strongSelf.turnEndedIdle = NO;
+            if (!strongSelf.pollTimer) [strongSelf startPollingWithReason:@"final-fetch-retry"];
+            return;
+        }
+        [strongSelf evaluateTurnOutcomeWithReason:reason];
+        [strongSelf stopPollingWithReason:reason];
+    }];
+}
+
+// The server's busy clock: time.busy is the start of the
+// most recent execution and time.idle the end of the most
+// recent finished one, so busy > idle means running. A turn
+// is terminal only when idle has caught up AND the idle
+// belongs to this turn: the execution was seen busy, or its
+// busy/idle stamps fall at or after the prompt went out, or
+// the messages already carry a finished assistant. The old
+// check stopped on the previous turn's idle >= busy before
+// this turn's execution had started, which is how a turn
+// could end with no Working row, no reply and no error.
+- (void)pollSessionStatus {
+    __weak typeof(self) weakSelf = self;
     [[self serverClient] fetchSession:self.sessionID completion:^(NSDictionary *session, NSError *error) {
-        if (error || !session) return;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error || !session) {
+            if (!strongSelf.statusFetchFailing) {
+                strongSelf.statusFetchFailing = YES;
+                [strongSelf logChat:[NSString stringWithFormat:@"session status fetch failed: %@", error.localizedDescription ?: @"no session returned"]];
+            }
+            return;
+        }
+        if (strongSelf.statusFetchFailing) {
+            strongSelf.statusFetchFailing = NO;
+            [strongSelf logChat:@"session status fetch recovered"];
+        }
         NSDictionary *time = session[@"time"];
         if (![time isKindOfClass:[NSDictionary class]]) return;
-        NSNumber *busy = time[@"busy"];
-        NSNumber *idle = time[@"idle"];
-        if ([busy isKindOfClass:[NSNumber class]] && [idle isKindOfClass:[NSNumber class]] &&
-            idle.longLongValue > 0 && idle.longLongValue >= busy.longLongValue) {
-            [self stopPolling];
-            [self reloadMessages];
+        NSNumber *busyNum = time[@"busy"];
+        NSNumber *idleNum = time[@"idle"];
+        if (![busyNum isKindOfClass:[NSNumber class]] || ![idleNum isKindOfClass:[NSNumber class]]) return;
+        long long busy = busyNum.longLongValue;
+        long long idle = idleNum.longLongValue;
+        if ([session[@"outcome"] isKindOfClass:[NSString class]]) strongSelf.lastSessionOutcome = session[@"outcome"];
+        BOOL busyNow = busy > idle;
+        if (busyNow && busy != strongSelf.lastSessionBusyMs)
+            [strongSelf logChat:[NSString stringWithFormat:@"session busy busy=%lld idle=%lld", busy, idle]];
+        if (!busyNow && idle > 0 && idle != strongSelf.lastSessionIdleMs)
+            [strongSelf logChat:[NSString stringWithFormat:@"session idle busy=%lld idle=%lld outcome=%@", busy, idle, strongSelf.lastSessionOutcome.length ? strongSelf.lastSessionOutcome : @"-"]];
+        strongSelf.lastSessionBusyMs = busy;
+        strongSelf.lastSessionIdleMs = idle;
+        if (busyNow) {
+            strongSelf.sawBusyForTurn = YES;
+            strongSelf.turnEndedIdle = NO;
+            strongSelf.loggedWaitingForStart = NO;
+            if (!strongSelf.waitingForReply) [strongSelf startPollingWithReason:@"session-busy"];
+            return;
+        }
+        if (!strongSelf.waitingForReply) {
+            // Settled with nobody waiting: if the messages end
+            // in a finished turn, let the outcome rows show.
+            if (idle > 0 && idle >= busy && [strongSelf hasTerminalAssistantAfterLastUser] && !strongSelf.turnEndedIdle) {
+                strongSelf.turnEndedIdle = YES;
+                [strongSelf rebuildDisplayItemsPreservingScroll:[strongSelf isNearBottom]];
+            }
+            return;
+        }
+        BOOL terminalForTurn = idle > 0 && idle >= busy &&
+            (strongSelf.sawBusyForTurn || busy >= strongSelf.turnStartedAtMs || idle > strongSelf.turnStartedAtMs ||
+             [strongSelf hasTerminalAssistantAfterLastUser]);
+        if (terminalForTurn) {
+            [strongSelf finishTurnWithReason:@"idle"];
+            return;
+        }
+        // Idle still holds the previous turn's end: this
+        // turn's execution has not started yet. Keep Working
+        // up; only a long no-start counts as a failure.
+        if (!strongSelf.loggedWaitingForStart) {
+            strongSelf.loggedWaitingForStart = YES;
+            [strongSelf logChat:[NSString stringWithFormat:@"waiting for execution start busy=%lld idle=%lld turnStart=%lld", busy, idle, strongSelf.turnStartedAtMs]];
+        }
+        if (!strongSelf.sawBusyForTurn && strongSelf.turnStartedAtMs > 0 &&
+            [OCChatViewController nowMs] - strongSelf.turnStartedAtMs > 180000) {
+            [strongSelf logChat:@"execution never started within 180s"];
+            [strongSelf finishTurnWithReason:@"no-execution-start"];
         }
     }];
 }
@@ -1541,21 +2095,71 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)sendPromptText:(NSString *)text files:(nullable NSArray *)files {
-    if (!text.length || self.waitingForReply) return;
-    [self startPolling];
-    [[self serverClient] sendPrompt:text files:files.count ? files : nil toSession:self.sessionID completion:^(NSDictionary *message, NSError *error) {
-        (void)message;
+    if (!text.length) return;
+    if (self.waitingForReply) {
+        // Never stack a prompt silently behind a running
+        // turn: the stop square and the Working row already
+        // say busy, the composer keeps its text, and the
+        // banner says why nothing was sent.
+        [self logChat:@"send blocked while busy"];
+        [self showErrorMessage:@"Still working on the last message."];
+        return;
+    }
+    self.turnStartedAtMs = [OCChatViewController nowMs];
+    self.sawBusyForTurn = NO;
+    self.turnEndedIdle = NO;
+    self.userInterruptedTurn = NO;
+    self.loggedWaitingForStart = NO;
+    self.lastBanneredErrorKey = nil;
+    self.lastLoggedRetryKey = nil;
+    self.lastPromptText = text;
+    self.lastPromptFiles = files;
+    [self logChat:[NSString stringWithFormat:@"prompt sent session=%@ model=%@ provider=%@ chars=%lu files=%lu",
+                   self.sessionID ?: @"-",
+                   self.currentModelID.length ? self.currentModelID : @"-",
+                   self.currentProviderID.length ? self.currentProviderID : @"-",
+                   (unsigned long)text.length, (unsigned long)files.count]];
+    [self startPollingWithReason:@"prompt-sent"];
+    __weak typeof(self) weakSelf = self;
+    [[self serverClient] sendPrompt:text files:files.count ? files : nil toSession:self.sessionID statusCompletion:^(NSDictionary * _Nullable message, NSInteger status, NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
         if (error) {
-            [self stopPolling];
-            [self showError:error];
+            [strongSelf logChat:[NSString stringWithFormat:@"prompt failed http=%ld error=%@", (long)status, error.localizedDescription ?: @"unknown"]];
+            [strongSelf stopPollingWithReason:@"prompt-http-error"];
+            [strongSelf showError:error];
+            // The prompt never landed: put the words back
+            // instead of losing them with the cleared composer.
+            if (!strongSelf.composer.text.length) {
+                strongSelf.composer.text = text;
+                [strongSelf textViewDidChange:strongSelf.composer];
+            }
             return;
         }
+        NSString *messageID = [message[@"id"] isKindOfClass:[NSString class]] ? message[@"id"] : @"-";
+        [strongSelf logChat:[NSString stringWithFormat:@"prompt accepted http=%ld message=%@", (long)status, messageID]];
         if (files.count) {
-            [self.pendingAttachments removeObjectsInArray:files];
-            [self updateAttachmentsStrip];
+            [strongSelf.pendingAttachments removeObjectsInArray:files];
+            [strongSelf updateAttachmentsStrip];
         }
-        [self reloadMessages];
+        [strongSelf reloadMessages];
+        [strongSelf pollSessionStatus];
     }];
+}
+
+- (void)retryLastPrompt:(UIButton *)sender {
+    NSInteger row = sender.tag;
+    NSString *prompt = nil;
+    if (row >= 0 && row < (NSInteger)self.displayItems.count) {
+        id promptText = self.displayItems[row][@"promptText"];
+        if ([promptText isKindOfClass:[NSString class]] && ((NSString *)promptText).length) prompt = promptText;
+    }
+    if (!prompt.length) prompt = self.lastPromptText;
+    if (!prompt.length) prompt = [self latestUserTextFromMessages:[[(self.lastMessages ?: @[]) reverseObjectEnumerator] allObjects]];
+    if (!prompt.length) return;
+    [self logChat:[NSString stringWithFormat:@"retry tapped chars=%lu", (unsigned long)prompt.length]];
+    NSArray *files = [prompt isEqualToString:self.lastPromptText] ? self.lastPromptFiles : nil;
+    [self sendPromptText:prompt files:files];
 }
 
 - (void)sendTapped {
@@ -1574,19 +2178,30 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 }
 
 - (void)stopTapped {
+    self.userInterruptedTurn = YES;
+    [self logChat:@"stop requested"];
+    __weak typeof(self) weakSelf = self;
     [[self serverClient] interruptSession:self.sessionID completion:^(NSError *error) {
-        (void)error;
-        [self stopPolling];
-        [self reloadMessages];
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (error) [strongSelf logChat:[NSString stringWithFormat:@"stop failed: %@", error.localizedDescription ?: @"unknown"]];
+        // The interrupted turn still ends through the final
+        // fetch, so a stop with no reply shows its Stopped
+        // row instead of silence.
+        [strongSelf finishTurnWithReason:@"user-stop"];
     }];
 }
 
 - (void)showError:(NSError *)error {
+    [self showErrorMessage:error.localizedDescription ?: @"Something went wrong."];
+}
+
+- (void)showErrorMessage:(NSString *)message {
     // Inline, not modal: a short reason at the top of the thread
     // that fades away on its own. A failed send or model pick is a
     // normal state (the engine is not running), not something to
     // block the whole screen with an OK button for.
-    NSString *message = error.localizedDescription ?: @"Something went wrong.";
+    if (!message.length) message = @"Something went wrong.";
     dispatch_async(dispatch_get_main_queue(), ^{
         self.errorBannerLabel.text = message;
         BOOL wasHidden = self.errorBanner.hidden;
@@ -1845,10 +2460,128 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 #pragma mark - SSE events
 
 - (void)serverClientDidReceiveEvent:(NSDictionary *)event {
-    NSString *type = event[@"type"];
+    // The 2.3.0 envelope is {id, created, type, data: {...}};
+    // some frames wrap the event in payload or a sync envelope.
+    // Unwrap to the real type and data, then act on the
+    // lifecycle: started and retry events hold Working up,
+    // failed events banner the server's message, and terminal
+    // events end the turn through the final fetch. Reading
+    // only the type and reloading is what let a provider
+    // failure pass without a word.
+    NSDictionary *payload = [event[@"payload"] isKindOfClass:[NSDictionary class]] ? event[@"payload"] : nil;
+    NSString *type = [payload[@"type"] isKindOfClass:[NSString class]] ? payload[@"type"] : event[@"type"];
     if (![type isKindOfClass:[NSString class]]) return;
-    if ([type isEqualToString:@"server.connected"]) return;
-    // Any session/message/permission/tool/form event refreshes this thread.
+    NSDictionary *data = [event[@"data"] isKindOfClass:[NSDictionary class]] ? event[@"data"] : nil;
+    if (!data && [payload[@"data"] isKindOfClass:[NSDictionary class]]) data = payload[@"data"];
+    if (!data && [payload[@"properties"] isKindOfClass:[NSDictionary class]]) data = payload[@"properties"];
+    if ([type isEqualToString:@"sync"]) {
+        NSDictionary *inner = [payload[@"syncEvent"] isKindOfClass:[NSDictionary class]] ? payload[@"syncEvent"]
+            : ([data[@"syncEvent"] isKindOfClass:[NSDictionary class]] ? data[@"syncEvent"] : nil);
+        if ([inner[@"type"] isKindOfClass:[NSString class]]) {
+            type = inner[@"type"];
+            data = [inner[@"data"] isKindOfClass:[NSDictionary class]] ? inner[@"data"] : inner;
+        }
+    }
+    if (!data) data = @{};
+    if ([type isEqualToString:@"server.connected"]) {
+        [self logChat:@"event stream connected"];
+        return;
+    }
+    NSString *eventSessionID = [data[@"sessionID"] isKindOfClass:[NSString class]] ? data[@"sessionID"] : nil;
+    if (eventSessionID.length && self.sessionID.length && ![eventSessionID isEqualToString:self.sessionID]) return;
+
+    if ([type isEqualToString:@"session.execution.started"] || [type isEqualToString:@"session.step.started"] ||
+        [type isEqualToString:@"session.text.started"] || [type isEqualToString:@"session.reasoning.started"] ||
+        [type isEqualToString:@"session.tool.called"] || [type isEqualToString:@"session.tool.input.started"] ||
+        [type isEqualToString:@"session.shell.started"] || [type isEqualToString:@"session.compaction.started"] ||
+        [type isEqualToString:@"session.inbox.enqueued"] || [type isEqualToString:@"session.inbox.delivered"]) {
+        self.sawBusyForTurn = YES;
+        self.turnEndedIdle = NO;
+        if (!self.waitingForReply && self.turnStartedAtMs > 0) [self startPollingWithReason:@"event-busy"];
+        [self reloadMessages];
+        return;
+    }
+    if ([type isEqualToString:@"session.retry.scheduled"]) {
+        NSNumber *attempt = [data[@"attempt"] isKindOfClass:[NSNumber class]] ? data[@"attempt"] : nil;
+        NSNumber *at = [data[@"at"] isKindOfClass:[NSNumber class]] ? data[@"at"] : nil;
+        [self logChat:[NSString stringWithFormat:@"model retry scheduled attempt=%@ at=%@ error=%@",
+                       attempt ? attempt.stringValue : @"-", at ? at.stringValue : @"-",
+                       [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
+        self.sawBusyForTurn = YES;
+        self.turnEndedIdle = NO;
+        if (!self.waitingForReply) [self startPollingWithReason:@"retry"];
+        [self reloadMessages];
+        return;
+    }
+    if ([type isEqualToString:@"session.step.failed"]) {
+        [self logChat:[NSString stringWithFormat:@"step failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
+        NSString *text = [OCChatViewController errorTextFromErrorValue:data[@"error"] fallback:@"The model did not finish the reply."];
+        [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:data[@"error"]]];
+        [self reloadMessages];
+        return;
+    }
+    if ([type isEqualToString:@"session.execution.failed"]) {
+        [self logChat:[NSString stringWithFormat:@"execution failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
+        NSString *text = [OCChatViewController errorTextFromErrorValue:data[@"error"] fallback:@"The model did not finish the reply."];
+        [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:data[@"error"]]];
+        [self finishTurnWithReason:@"execution-failed"];
+        return;
+    }
+    if ([type isEqualToString:@"session.execution.succeeded"]) {
+        [self finishTurnWithReason:@"execution-succeeded"];
+        return;
+    }
+    if ([type isEqualToString:@"session.execution.interrupted"]) {
+        NSString *reason = [data[@"reason"] isKindOfClass:[NSString class]] ? data[@"reason"] : @"";
+        if ([reason isEqualToString:@"superseded"]) {
+            // A steered prompt replaced the running step; the
+            // turn continues, so Working stays up.
+            [self logChat:@"execution superseded; turn continues"];
+            [self reloadMessages];
+            return;
+        }
+        [self finishTurnWithReason:@"execution-interrupted"];
+        return;
+    }
+    if ([type isEqualToString:@"session.compaction.failed"]) {
+        [self logChat:[NSString stringWithFormat:@"compaction failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
+        NSString *text = [OCChatViewController errorTextFromErrorValue:data[@"error"] fallback:@"The chat could not be compacted."];
+        [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:data[@"error"]]];
+        [self reloadMessages];
+        return;
+    }
+    if ([type isEqualToString:@"session.tool.failed"]) {
+        [self logChat:[NSString stringWithFormat:@"tool failed %@", [OCChatViewController errorSummaryFromErrorValue:data[@"error"]]]];
+        [self reloadMessages];
+        return;
+    }
+    if ([type isEqualToString:@"session.error"]) {
+        id errorValue = data[@"error"] ?: data;
+        [self logChat:[NSString stringWithFormat:@"session error %@", [OCChatViewController errorSummaryFromErrorValue:errorValue]]];
+        NSString *text = [OCChatViewController errorTextFromErrorValue:errorValue fallback:@"The model did not finish the reply."];
+        [self bannerErrorText:text key:[OCChatViewController errorSummaryFromErrorValue:errorValue]];
+        [self finishTurnWithReason:@"session-error"];
+        return;
+    }
+    if ([type isEqualToString:@"session.status"]) {
+        NSDictionary *status = [data[@"status"] isKindOfClass:[NSDictionary class]] ? data[@"status"] : nil;
+        NSString *statusType = [status[@"type"] isKindOfClass:[NSString class]] ? status[@"type"] : @"";
+        [self logChat:[NSString stringWithFormat:@"session status %@", statusType.length ? statusType : @"-"]];
+        if ([statusType isEqualToString:@"busy"] || [statusType isEqualToString:@"retry"]) {
+            self.sawBusyForTurn = YES;
+            self.turnEndedIdle = NO;
+            if (!self.waitingForReply) [self startPollingWithReason:@"status-busy"];
+            [self reloadMessages];
+        } else if ([statusType isEqualToString:@"idle"]) {
+            [self finishTurnWithReason:@"status-idle"];
+        }
+        return;
+    }
+    if ([type isEqualToString:@"session.idle"]) {
+        [self finishTurnWithReason:@"session-idle"];
+        return;
+    }
+    // Any other session/message/permission/tool/form event refreshes this thread.
     if ([type containsString:@"message"] || [type containsString:@"session"] ||
         [type containsString:@"permission"] || [type containsString:@"tool"] ||
         [type containsString:@"form"] || [type containsString:@"question"]) {
@@ -1858,7 +2591,9 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
 
 - (void)serverClientEventStreamDidFail:(NSError *)error {
     // The client auto-reconnects. Polling keeps the thread live meanwhile.
-    if (self.waitingForReply && !self.pollTimer) [self startPolling];
+    [self logChat:[NSString stringWithFormat:@"event stream failed: %@; polling continues", error.localizedDescription ?: @"unknown"]];
+    if (self.waitingForReply && !self.pollTimer) [self startPollingWithReason:@"stream-failed"];
+    else if (!self.waitingForReply) [self pollSessionStatus];
 }
 
 #pragma mark - Table
@@ -1899,7 +2634,11 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
     NSString *kind = item[@"kind"];
     NSString *role = item[@"role"];
 
-    if ([kind isEqualToString:@"permission"]) {
+    if ([kind isEqualToString:@"error"]) {
+        [self configureErrorCell:cell item:item row:indexPath.row];
+    } else if ([kind isEqualToString:@"noreply"]) {
+        [self configureNoReplyCell:cell item:item row:indexPath.row];
+    } else if ([kind isEqualToString:@"permission"]) {
         [self configurePermissionCell:cell item:item row:indexPath.row];
     } else if ([kind isEqualToString:@"form"]) {
         [self configureFormCell:cell item:item row:indexPath.row];
@@ -1913,6 +2652,90 @@ static const void *OCGlassContainerKey = &OCGlassContainerKey;
         [self configureAssistantCell:cell item:item];
     }
     return cell;
+}
+
+// A failed turn: the server's own message in plain words,
+// styled as an error, with a Retry that resends the prompt.
+- (void)configureErrorCell:(UITableViewCell *)cell item:(NSDictionary *)item row:(NSInteger)row {
+    [self configureTurnOutcomeCell:cell item:item row:row isError:YES];
+}
+
+// A turn that ended with no reply at all: say so, and offer
+// the same Retry instead of blank space.
+- (void)configureNoReplyCell:(UITableViewCell *)cell item:(NSDictionary *)item row:(NSInteger)row {
+    [self configureTurnOutcomeCell:cell item:item row:row isError:NO];
+}
+
+- (void)configureTurnOutcomeCell:(UITableViewCell *)cell item:(NSDictionary *)item row:(NSInteger)row isError:(BOOL)isError {
+    UIView *markSlot = [[UIView alloc] init];
+    markSlot.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:markSlot];
+    UIImageView *mark = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:isError ? @"xmark.circle.fill" : @"exclamationmark.circle.fill"]];
+    mark.tintColor = isError ? [OCTheme error] : [OCTheme warning];
+    mark.translatesAutoresizingMaskIntoConstraints = NO;
+    [markSlot addSubview:mark];
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = item[@"text"];
+    titleLabel.font = [OCTheme scaledFontOfSize:15 weight:UIFontWeightSemibold];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.textColor = [OCTheme textStrong];
+    titleLabel.numberOfLines = 0;
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:titleLabel];
+
+    NSString *detail = [item[@"detail"] isKindOfClass:[NSString class]] ? item[@"detail"] : @"";
+    UILabel *detailLabel = [[UILabel alloc] init];
+    detailLabel.text = detail;
+    detailLabel.font = [OCTheme scaledFontOfSize:12 weight:UIFontWeightRegular];
+    detailLabel.adjustsFontForContentSizeCategory = YES;
+    detailLabel.textColor = [OCTheme textWeak];
+    detailLabel.numberOfLines = 0;
+    detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:detailLabel];
+
+    UIButton *retryButton = [OCHitButton buttonWithType:UIButtonTypeSystem];
+    [retryButton setTitle:@"Retry" forState:UIControlStateNormal];
+    retryButton.titleLabel.font = [OCTheme scaledFontOfSize:13 weight:UIFontWeightMedium];
+    retryButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [retryButton setTitleColor:[OCTheme interactive] forState:UIControlStateNormal];
+    retryButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [retryButton addTarget:self action:@selector(retryLastPrompt:) forControlEvents:UIControlEventTouchUpInside];
+    [self addPressFeedbackToButton:retryButton scale:0.94];
+    retryButton.tag = row;
+    [cell.contentView addSubview:retryButton];
+
+    NSMutableArray *constraints = [NSMutableArray arrayWithArray:@[
+        [markSlot.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+        [markSlot.topAnchor constraintEqualToAnchor:titleLabel.topAnchor],
+        [markSlot.widthAnchor constraintEqualToConstant:20],
+        [markSlot.heightAnchor constraintEqualToConstant:20],
+        [mark.centerXAnchor constraintEqualToAnchor:markSlot.centerXAnchor],
+        [mark.centerYAnchor constraintEqualToAnchor:markSlot.centerYAnchor],
+        [mark.widthAnchor constraintEqualToConstant:18],
+        [mark.heightAnchor constraintEqualToConstant:18],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:markSlot.trailingAnchor constant:8],
+        [titleLabel.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
+        [titleLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        [detailLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
+        [detailLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        [retryButton.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
+        [retryButton.heightAnchor constraintEqualToConstant:32],
+        [retryButton.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+    ]];
+    if (detail.length) {
+        [constraints addObjectsFromArray:@[
+            [detailLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2],
+            [retryButton.topAnchor constraintEqualToAnchor:detailLabel.bottomAnchor constant:4],
+        ]];
+    } else {
+        [constraints addObjectsFromArray:@[
+            [detailLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor],
+            [detailLabel.heightAnchor constraintEqualToConstant:0],
+            [retryButton.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:4],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
 }
 
 // User message, OpenCode Mobile's way: a right-aligned bubble
