@@ -42,7 +42,7 @@ final class EngineHost: ObservableObject {
     OCCrashLogInstallEarly()
     seedLocalServer()
     disableVoice()
-    engine.appendEngineLogSync("Engine host: app launch, official shell build")
+    engine.appendLogSync("Engine host: app launch, official shell build")
     stateToken = engine.addStateChangeObserver { [weak self] _ in
       Task { @MainActor in self?.drive() }
     }
@@ -174,7 +174,7 @@ final class EngineHost: ObservableObject {
     startInFlight = true
     phase = .starting
     statusText = "Starting"
-    engine.startEngine { [weak self] started, error in
+    engine.start { [weak self] started, error in
       Task { @MainActor in
         guard let self else { return }
         self.startInFlight = false
