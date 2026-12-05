@@ -24,11 +24,14 @@ jobs:
           XCODE=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -vi beta | grep -vi rc | sort -V | tail -1)
           if [ -z "$XCODE" ]; then XCODE=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1); fi
           if [ -z "$XCODE" ]; then XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1); fi
+          XCODE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$XCODE")
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
           for x in /Applications/Xcode*.app; do
-            if [ "$x" != "$XCODE" ]; then sudo rm -rf "$x"; fi
+            REAL=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$x")
+            if [ "$REAL" != "$XCODE" ]; then sudo rm -rf "$x"; fi
           done
+          xcodebuild -version
           df -h /
 
       - name: Download fixed framework
