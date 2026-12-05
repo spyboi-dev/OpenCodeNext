@@ -248,14 +248,14 @@ nonisolated struct ShareSender: Sendable {
   private func answeringAddress() async -> String? {
     let candidates = server.candidateURLs.filter { $0 != server.url }
     let transport = transport
-    let server = server
+    let currentServer = server
     return await withTaskGroup(of: String?.self) { group in
       for candidate in candidates {
         group.addTask {
-          guard let url = server.at(url: candidate).endpoint(path: "/api/info") else { return nil }
+          guard let url = currentServer.at(url: candidate).endpoint(path: "/api/info") else { return nil }
           var request = URLRequest(url: url)
           request.timeoutInterval = 4
-          server.authorize(&request)
+          currentServer.authorize(&request)
           guard let (_, response) = try? await transport(request, .none),
                 (200..<300).contains(response.statusCode) else { return nil }
           return candidate
