@@ -45,6 +45,7 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Assemble IPA
