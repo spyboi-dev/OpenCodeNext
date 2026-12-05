@@ -21,6 +21,10 @@ jobs:
           if [ -z "$XCODE" ]; then XCODE=$(ls -d /Applications/Xcode*.app | sort | tail -1); fi
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
+          for x in /Applications/Xcode*.app; do
+            if [ "$x" != "$XCODE" ]; then sudo rm -rf "$x"; fi
+          done
+          df -h /
 
       - name: Download fixed framework
         env:
@@ -39,6 +43,8 @@ jobs:
 
       - name: Build
         run: |
+          defaults write com.apple.dt.Xcode IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int 2
+          set +e
           xcodebuild build \
             -project OpenCode.xcodeproj \
             -scheme OpenCode \
@@ -46,7 +52,19 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath build \
             -skipMacroValidation \
-            CODE_SIGNING_ALLOWED=NO
+            SWIFT_COMPILATION_MODE=incremental \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGNING_ALLOWED=NO > /tmp/xcodebuild.log 2>&1
+          STATUS=$?
+          if [ $STATUS -ne 0 ]; then
+            echo "--- build errors ---"
+            grep -n -E "error:|BUILD FAILED|build commands failed|Command .* failed|Undefined symbols|duplicate symbol" /tmp/xcodebuild.log | head -80
+            echo "--- last 120 log lines ---"
+            tail -120 /tmp/xcodebuild.log
+            df -h /
+            exit $STATUS
+          fi
+          tail -20 /tmp/xcodebuild.log
 
       - name: Assemble IPA
         run: |
