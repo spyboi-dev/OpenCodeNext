@@ -1,0 +1,107 @@
+name: Build Official Shell
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -1)
+          if [ -z "$XCODE" ]; then XCODE=$(ls -d /Applications/Xcode*.app | sort | tail -1); fi
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: Download fixed framework
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download framework-e1358dd90 --pattern 'KRuntime_6_18_4K.framework.zip' --dir fw
+          unzip -q fw/KRuntime_6_18_4K.framework.zip -d fw
+          SHA=$(shasum -a 256 fw/KRuntime_6_18_4K.framework/KRuntime_6_18_4K | cut -d' ' -f1)
+          echo "framework sha256: $SHA"
+          test "$SHA" = "5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de"
+
+      - name: Generate project
+        env:
+          APP_STORE: "1"
+        run: scripts/ensure-project.sh
+
+      - name: Build
+        run: |
+          xcodebuild build \
+            -project OpenCode.xcodeproj \
+            -scheme OpenCode \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Assemble IPA
+        run: |
+          APP=$(find build -name 'OpenCode.app' -type d | head -1)
+          echo "app: $APP"
+          test -n "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -r "$APP" Payload/
+          mkdir -p Payload/OpenCode.app/Frameworks
+          cp -r fw/KRuntime_6_18_4K.framework Payload/OpenCode.app/Frameworks/
+          SHA=$(shasum -a 256 Payload/OpenCode.app/Frameworks/KRuntime_6_18_4K.framework/KRuntime_6_18_4K | cut -d' ' -f1)
+          echo "embedded framework sha256: $SHA"
+          test "$SHA" = "5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de"
+          codesign --force --deep --sign - --entitlements OpenCode/OpenCode.entitlements Payload/OpenCode.app
+          SHORT=$(git rev-parse --short=7 HEAD)
+          zip -qr "OpenCode-Official-$SHORT.ipa" Payload
+          shasum -a 256 "OpenCode-Official-$SHORT.ipa"
+          ls -lh "OpenCode-Official-$SHORT.ipa"
+          echo "IPA_NAME=OpenCode-Official-$SHORT.ipa" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$SHORT" >> "$GITHUB_ENV"
+
+      - name: Verify linkage
+        run: |
+          BIN=Payload/OpenCode.app/OpenCode
+          echo "--- load commands (must not list the runtime framework) ---"
+          otool -L "$BIN"
+          if otool -L "$BIN" | grep -qi "KRuntime"; then echo "FAIL: runtime framework is a load command"; exit 1; fi
+          echo "--- defined engine symbols ---"
+          nm "$BIN" > /tmp/symbols.txt
+          for sym in _OBJC_CLASS_$_OCEngine _OBJC_CLASS_$_OCKernGlue _OBJC_CLASS_$_OCLocalhostProxy _OBJC_CLASS_$_OCVsockBridge; do
+            if grep -q "$sym" /tmp/symbols.txt; then echo "OK $sym"; else echo "FAIL missing $sym"; exit 1; fi
+          done
+          echo "--- bundle identity ---"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/OpenCode.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/OpenCode.app/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/OpenCode.app/Info.plist)" = "dev.spyboy.opencode"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/OpenCode.app/Info.plist)" = "26.0"
+          echo "--- entitlements ---"
+          codesign -d --entitlements :- Payload/OpenCode.app || true
+          echo "--- loopback gate removed (source) ---"
+          if grep -q "guard !link.isLoopback" OpenCode/App/AppFeature+Pairing.swift; then echo "FAIL loopback gate present"; exit 1; fi
+          echo "all linkage checks passed"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA_NAME }}
+          path: ${{ env.IPA_NAME }}
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="official-shell-$SHORT_SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA_NAME" --clobber
+          else
+            gh release create "$TAG" "$IPA_NAME" --target "$GITHUB_SHA" --title "OpenCode official shell $SHORT_SHA" --notes "Official OpenCode iOS shell with the on-phone engine inside. Ad-hoc signed; install with SideStore/AltStore/LiveContainer."
+          fi

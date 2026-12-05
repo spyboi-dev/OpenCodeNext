@@ -1,0 +1,117 @@
+# OpenCode official shell — build record
+
+The official OpenCode iOS app as the shell, our on-phone engine
+inside it. One app: it installs its system image on first launch,
+boots it, starts the OpenCode server on 127.0.0.1:4096, and opens
+the official UI already connected. No pairing, no second app.
+
+## Sources
+
+- Official app: anomalyco/opencode-mobile, branch dev, commit
+  246428c2d11069ddac184e84a2802cf412f9e89d (2026-12-03), ios/
+  vendored at the repo root. Upstream ships no LICENSE file.
+- Engine: spyboi-dev/opencode-ios kernarium-engine 761a293
+  (OCEngine, KernGlue, OCGuestInstall, OCVsockBridge,
+  OCLocalhostProxy, OCServerClient, OCSettings, OCCrashLog),
+  vendored under OpenCode/Engine/.
+- Runtime framework: KRuntime_6_18_4K fork e1358dd90, binary
+  SHA-256 5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de,
+  delivered to CI as release asset framework-e1358dd90 and
+  embedded dlopen-only (no load command).
+- Guest image: rootfs-20261126-slim (unchanged), OpenCode 2.3.0.
+
+## Integration decisions
+
+- Startup gate (EngineHost + EngineStartupView): install, update,
+  boot, and server health run behind the gate; the official UI
+  appears only when the server answers. A version difference is
+  "Update available" with Update and Start, never a failure.
+- Local server: saved server http://127.0.0.1:4096, user opencode,
+  password from our Keychain item, seeded at launch. Pairing and
+  onboarding are skipped; the loopback refusal in
+  AppFeature+Pairing.swift and the ConnectionDoctor loopback
+  verdict are removed. ATS already allowed local networking.
+- Bundle dev.spyboy.opencode, display name OpenCode, official
+  icon, iOS 26 floor, ad-hoc signed in CI.
+- Extensions dropped in v1 (Share, Notifications, Widgets/Live
+  Activities targets removed from the project; code paths that
+  need them fail soft: Live Activity clients check
+  areActivitiesEnabled, push registration failure is handled,
+  AppGroup falls back to the app container, notify relay URL and
+  feedback key blanked). Entitlements are empty.
+- Voice calls off in v1: the Voice settings row is removed and
+  voiceModeEnabled is forced off at launch. Dictation stays.
+  WebRTC still links (voice code compiles; entry points hidden).
+- Localhost: Settings gains a Localhost page (configured ports,
+  add/remove, live listening list). Proxy runs while the engine
+  runs; 4096/8000 stay owned by the vsock bridge.
+- Engine speed work carried over unchanged: lazy TUI, 4 guest
+  vCPUs, tuning env/config, warm-up, bridge tuning, diagnostics
+  cadence, PERF/Net:/Chat: log lines.
+
+## Localhost sync (TermX, 2026-11-29)
+
+Diffed TXLocalhostProxy (8c3d67a) against our OCLocalhostProxy
+(adapted 2026-11-26/27). Ported into the vendored engine:
+
+- Auto-mirror poll no longer gives up after 5 failed polls; it
+  retries next tick (the bridge ships in the image now).
+- Shuttle half-close fix: guest-side EOF now clears bOpen (ours
+  cleared aOpen, which could spin the poll loop).
+- Saved empty port list means "no ports"; defaults apply only
+  when nothing was ever saved.
+- sendWinsizeRows:cols (port-1 control request, coalesced).
+
+Kept ours: 4096/8000 exclusion (OCVsockBridge owns them), default
+ports 3000/5000/8080/8888, OCEngine logging, defaults key.
+
+Guest bridge: the tx-vsock-bridge binary in our slim image
+predates the winsize (port-1) handling in TermX's current bridge
+source; the core proxy protocol is identical, so localhost
+forwarding is unaffected. Winsize has no caller in v1 (no TUI
+terminal view); an image rebuild can pick it up later.
+
+## Server API fit (pinned OpenCode 2.3.0)
+
+Route strings verified in the 2.3.0 binary: /api/session + /inbox,
+/api/form, /api/permission/request, /api/model + /model/default,
+/api/session/active, /api/experimental/session (wait/export),
+/api/experimental/job, /api/integration, /api/skill, /api/shell,
+/api/fs/find, /api/agent, /api/command, /api/project, /api/mcp,
+/api/plugin, /api/config, /api/location, /api/event, /api/info.
+
+Gaps: /api/rpc/mobile-notifications/pair is absent in 2.3.0, so
+push-notification pairing cannot work (relay is blanked; local
+notifications still work). Voice server support is unproven and
+voice is off. Everything else is device-test territory: string
+presence is not a round trip.
+
+## Not carried over in v1
+
+- Share extension, notification service extension, widgets and
+  Live Activities (targets dropped; see above).
+- Voice calls (entry points hidden, mode forced off).
+- In-app TUI terminal view (the official shells UI covers shell
+  work; the guest TUI still exists but nothing opens it).
+- Push notifications via the notify relay.
+- Feedback form (key blanked), ScrawlKit (APP_STORE build).
+
+## Build
+
+GitHub Actions macOS (build-official-shell.yml): Keel generates
+OpenCode.xcodeproj from Project.swift (APP_STORE=1), xcodebuild
+Release iphoneos unsigned, fixed framework embedded into
+Frameworks/, ad-hoc sign, IPA zipped, linkage verified in CI
+(defined engine symbols, zero runtime load commands, bundle id,
+MinimumOSVersion 26.0, loopback gate absent), release
+official-shell-<sha> published.
+
+## Device test
+
+Install beside the current app; do not delete the old app yet.
+Confirm the startup gate reaches the official UI connected.
+Send "hey" on DeepSeek and on Big Pickle. Check the session
+drawer, delete a chat, open the model picker, run a tool call.
+Localhost: in a session run `python3 -m http.server 5000`, then
+open 127.0.0.1:5000 in Safari. Send back screenshots or a
+recording plus the OpenCode engine.log.
