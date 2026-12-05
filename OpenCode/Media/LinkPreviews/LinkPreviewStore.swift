@@ -142,6 +142,12 @@ nonisolated struct DeferredRetries<Payload> {
 
   let limit: Int
   let retryLimit: Int
+
+  init(limit: Int, retryLimit: Int) {
+    self.limit = limit
+    self.retryLimit = retryLimit
+  }
+
   private var entries: [String: Entry] = [:]
   private var order: [String] = []
   private var retries: [String: Int] = [:]
