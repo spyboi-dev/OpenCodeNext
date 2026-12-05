@@ -98,13 +98,34 @@ presence is not a round trip.
 
 ## Build
 
-GitHub Actions macOS (build-official-shell.yml): Keel generates
-OpenCode.xcodeproj from Project.swift (APP_STORE=1), xcodebuild
-Release iphoneos unsigned, fixed framework embedded into
-Frameworks/, ad-hoc sign, IPA zipped, linkage verified in CI
+GitHub Actions (build-official-shell.yml) on the xcode-27 image:
+Keel generates OpenCode.xcodeproj from Project.swift (APP_STORE=1),
+xcodebuild Release iphoneos unsigned (incremental Swift, capped
+compile concurrency for the 7 GB runner), fixed framework embedded
+into Frameworks/, ad-hoc sign, IPA zipped, linkage verified in CI
 (defined engine symbols, zero runtime load commands, bundle id,
 MinimumOSVersion 26.0, loopback gate absent), release
 official-shell-<sha> published.
+
+First green build: commit 79509d3, run 47576024442 (2026-12-05).
+Release official-shell-79509d3: OpenCode-Official-79509d3.ipa,
+52,826,112 bytes, SHA-256
+8d70fb099526d32fff130e8043eea06d3ff89b019e273993705be9a90e05c19d.
+Embedded framework binary SHA-256 verified locally after download:
+5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de.
+CI linkage step: OK _OBJC_CLASS_$_OCEngine, _OCKernGlue,
+_OCLocalhostProxy, _OCVsockBridge; no KRuntime load command;
+bundle dev.spyboy.opencode; MinimumOSVersion 26.0.
+
+Build fixes on the way (each its own commit): -skipMacroValidation
+for SPM macro trust; runner-limit survival (disk, incremental,
+concurrency cap, error capture); explicit DeferredRetries init
+(memberwise init is private under Xcode 26.6); EngineHost Swift
+names for OCEngine (importer strips the Engine base name);
+ShareSender capture rename; xcode-27 image (upstream targets
+Swift 6.3; Xcode 26.6 rejects macro CasePathable conformances
+under default MainActor isolation); Xcode symlink-safe disk
+cleanup; OC_KERNARIUM_LINKED defined for the engine glue.
 
 ## Device test
 
