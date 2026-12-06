@@ -1,9 +1,11 @@
 #!/bin/bash
-# Build the first-boot tool bundle (release t1): OpenCode
+# Build the first-boot tool bundle (release t2): OpenCode
 # 2.3.0 + Node 22 + the vsock proxy units, as tools.tar.xz.
 # The base image is the plain TermX slim fix10; the boot
-# script (opencode-boot-v2.sh, published as boot.sh on t1)
+# script (opencode-boot-v2.sh, published as boot.sh on t2)
 # installs this bundle into the guest overlay on first boot.
+# The app downloads both files host-side and pushes them to
+# the guest; t1 stays published untouched for build 96e29b7.
 #
 # Pins: node v22.23.5 linux-arm64 tarball SHA-256
 # 8bd3dc69... (nodejs.org SHASUMS256), opencode v2.3.0
@@ -64,5 +66,7 @@ chmod 644 stage/tools/units/*.service
 (cd stage && tar -cJf ../tools.tar.xz tools)
 ls -la tools.tar.xz
 sha256sum tools.tar.xz
-echo "Pin this SHA-256 in opencode-boot-v2.sh (OC_BUNDLE_SHA256),"
-echo "then publish: gh release upload t1 tools.tar.xz boot.sh"
+echo "Pin this SHA-256 in opencode-boot-v2.sh (OC_BUNDLE_SHA256)"
+echo "and in OCToolsInstall.m, then publish a NEW release tag"
+echo "(never replace assets an older build pins):"
+echo "gh release create tN tools.tar.xz boot.sh SHA256SUMS-tN"

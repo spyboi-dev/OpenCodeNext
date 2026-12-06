@@ -4,23 +4,31 @@
 # (148 MB); the OpenCode tools live in a bundle this script
 # installs into the persistent overlay on first boot:
 #
-#   1. Tools: download the bundle (OpenCode + Node + vsock
-#      units), verify its SHA-256, extract to /opt/opencode-tools,
-#      link the binaries into /usr/local/bin, apt-install the
-#      small package set (git, jq, ripgrep, socat, python3),
-#      start the vsock proxies, and write the bundle marker.
-#      Later boots see the marker and skip straight to serve,
-#      so they work offline.
+#   1. Tools: receive the bundle (OpenCode + Node + vsock
+#      units) from the app over the vsock bridge, verify its
+#      SHA-256, extract to /opt/opencode-tools, link the
+#      binaries into /usr/local/bin, apt-install the small
+#      package set (git, jq, ripgrep, socat, python3), start
+#      the vsock proxies, and write the bundle marker. The
+#      app downloads the bundle itself and pushes it in, so
+#      first boot never depends on guest DNS (2026-12-07:
+#      a guest-side curl ran before networking settled, DNS
+#      failed, and the boot hung). Later boots see the
+#      marker and skip straight to serve, so they work
+#      offline.
 #   2. The browser recipe: a global AGENTS.md teaching the
 #      agent to install Chromium + playwright-core on demand.
 #   3. Home and config migration, the service config, and
 #      the serve launch with its listening check.
 #
-# The app fetches this script once (hash-checked in the typed
-# line), keeps it at /usr/local/bin/opencode-boot.sh in the
-# overlay, and invokes it with short typed lines, because
-# typed multi-line scripts lose whole groups on the serial
-# console while the shell is busy (device logs 2026-12-06).
+# The app downloads this script itself, keeps it at
+# /usr/local/bin/opencode-boot.sh in the overlay, and
+# pushes it in over the vsock bridge when the overlay
+# copy is stale (hash-checked in the typed line before it
+# replaces the live script). It invokes the script with
+# short typed lines, because typed multi-line scripts lose
+# whole groups on the serial console while the shell is
+# busy (device logs 2026-12-06).
 #
 # The server password arrives in OPENCODE_SERVER_PASSWORD,
 # exported by the app with echo off; it is never typed here.
@@ -43,8 +51,15 @@ OC_BIN_DIR="${OC_BIN_DIR:-/usr/local/bin}"
 OC_SYSTEMD_DIR="${OC_SYSTEMD_DIR:-/etc/systemd/system}"
 OC_TMP_DIR="${OC_TMP_DIR:-/tmp}"
 OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-1}"
-OC_BUNDLE_URL="${OC_BUNDLE_URL:-https://github.com/spyboi-dev/opencode-ios/releases/download/t1/tools.tar.xz}"
 OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece}"
+OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-121046012}"
+# Guest TCP port the bundle receiver listens on. The app
+# pushes the bundle here through tx-vsock-bridge (vsock
+# 5999 -> this port) when it sees the OC-RECV line.
+OC_RECV_PORT="${OC_RECV_PORT:-4098}"
+# Seconds the network wait allows before apt is attempted
+# anyway is none: no network by then is a named failure.
+OC_NET_WAIT_SECONDS="${OC_NET_WAIT_SECONDS:-60}"
 OC_APT_PACKAGES="${OC_APT_PACKAGES:-git jq ripgrep socat python3}"
 OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-2}"
 
@@ -69,6 +84,84 @@ link_tools() {
   sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack"
 }
 
+# Receive the tool bundle from the app. A one-connection
+# perl listener (perl ships in the base image; python3 and
+# socat do not) writes whatever the app pushes to the
+# bundle path, then exits. The OC-RECV line is the signal
+# the app watches for: it connects through tx-vsock-bridge
+# and streams the bundle it already downloaded and
+# verified host-side. Arrival is proven by size + SHA-256,
+# never by the stream closing: a push that dies mid-file
+# leaves a short file whose size stops moving, which the
+# wait below names instead of hanging on.
+recv_bundle() {
+  local bundle="$OC_TMP_DIR/tools.tar.xz"
+  rm -f "$bundle"
+  # The receiver's stdout/stderr go to a file, never the
+  # boot log pipe: a receiver still blocked in accept()
+  # would otherwise hold the tee pipe open after a failed
+  # receive, the boot script would never exit, and the
+  # shell prompt Try Again waits for would never return.
+  perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>$ARGV[1],Listen=>1,ReuseAddr=>1)or die;$c=$s->accept;open(F,">",$ARGV[0])or die;binmode F;while(sysread($c,$b,65536)){syswrite(F,$b)}close F' "$bundle" "$OC_RECV_PORT" >"$OC_TMP_DIR/tools-recv.log" 2>&1 &
+  local recv_pid=$!
+  echo "OC-RECV tools.tar.xz $OC_RECV_PORT"
+  echo "PROGRESS 25 Receiving tools"
+  local prev=-1 stable=0 i size
+  for i in $(seq "${OC_RECV_WAIT_TRIES:-120}"); do
+    size=$(stat -c %s "$bundle" 2>/dev/null || echo 0)
+    if [ "$size" = "$OC_BUNDLE_SIZE" ]; then
+      echo "PROGRESS 35 Verifying tools"
+      if echo "$OC_BUNDLE_SHA256  $bundle" | sha256sum -c - >/dev/null 2>&1; then
+        kill "$recv_pid" 2>/dev/null
+        echo "Tools bundle received ($size bytes, hash verified)"
+        return 0
+      fi
+      kill "$recv_pid" 2>/dev/null
+      rm -f "$bundle"
+      echo "ERROR The tools download is damaged — tap Try Again"
+      return 1
+    fi
+    if [ "$size" -gt 0 ] && [ "$size" = "$prev" ]; then
+      stable=$((stable + 1))
+    else
+      stable=0
+    fi
+    prev=$size
+    # Size stopped moving short of the full bundle: the
+    # push died. Name it now instead of waiting out the
+    # whole window.
+    if [ "$stable" -ge 5 ]; then
+      kill "$recv_pid" 2>/dev/null
+      echo "ERROR Couldn't download the tools — the guest didn't receive them. Tap Try Again"
+      return 1
+    fi
+    sleep 2
+  done
+  kill "$recv_pid" 2>/dev/null
+  echo "ERROR Couldn't download the tools — the guest didn't receive them. Tap Try Again"
+  return 1
+}
+
+# Guest networking settles a few seconds after the login
+# prompt (DHCP + the SLiRP resolver). apt is the one
+# first-boot step that still needs the guest network, so
+# it waits for a default route and a resolving name
+# server, bounded, and a network that never comes is a
+# named failure — not a hang and not a bare apt error.
+wait_for_network() {
+  echo "PROGRESS 60 Waiting for network"
+  local tries=$((OC_NET_WAIT_SECONDS / 2)) i
+  for i in $(seq "$tries"); do
+    if ip route show default 2>/dev/null | grep -q . && getent hosts deb.debian.org >/dev/null 2>&1; then
+      echo "Network ready"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "ERROR Couldn't download packages — the guest has no network connection. Check your connection and tap Try Again"
+  return 1
+}
+
 install_tools() {
   local marker="$OC_TOOLS_DIR/.installed-v$OC_BUNDLE_VERSION"
   if [ -f "$marker" ]; then
@@ -78,24 +171,7 @@ install_tools() {
   fi
   echo "PROGRESS 15 Installing tools"
   local bundle="$OC_TMP_DIR/tools.tar.xz"
-  local attempt
-  for attempt in 1 2 3; do
-    if curl -fsSL "$OC_BUNDLE_URL" -o "$bundle"; then
-      break
-    fi
-    echo "Tools download attempt $attempt failed"
-    sleep 5
-  done
-  if [ ! -s "$bundle" ]; then
-    echo "ERROR Couldn't download the tools — check your connection and tap Try Again"
-    return 1
-  fi
-  echo "PROGRESS 35 Verifying tools"
-  if ! echo "$OC_BUNDLE_SHA256  $bundle" | sha256sum -c - >/dev/null 2>&1; then
-    rm -f "$bundle"
-    echo "ERROR The tools download is damaged — tap Try Again"
-    return 1
-  fi
+  recv_bundle || return 1
   echo "PROGRESS 50 Extracting tools"
   sudo mkdir -p "$OC_TOOLS_DIR" || { echo "ERROR Couldn't create $OC_TOOLS_DIR"; return 1; }
   if ! sudo tar -xJf "$bundle" -C "$OC_TOOLS_DIR" --strip-components=1; then
@@ -106,16 +182,25 @@ install_tools() {
   link_tools
   sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service"
   sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service"
+  wait_for_network || return 1
   echo "PROGRESS 65 Installing packages"
   export DEBIAN_FRONTEND=noninteractive
-  if ! sudo apt-get update -o Acquire::Queue-Mode=access; then
-    sudo apt-get update -o Acquire::Queue-Mode=access || {
-      echo "ERROR Couldn't download packages — check your connection and tap Try Again"
-      return 1
-    }
+  local attempt
+  local update_ok=0
+  for attempt in 1 2; do
+    if sudo apt-get update -o Acquire::Queue-Mode=access; then
+      update_ok=1
+      break
+    fi
+    echo "Package list attempt $attempt failed"
+    sleep 5
+  done
+  if [ "$update_ok" != 1 ]; then
+    echo "ERROR Couldn't download packages — check your connection and tap Try Again"
+    return 1
   fi
   local apt_ok=0
-  for attempt in 1 2 3; do
+  for attempt in 1 2; do
     if sudo apt-get install -o Acquire::Queue-Mode=access -y --no-install-recommends $OC_APT_PACKAGES; then
       apt_ok=1
       break
@@ -296,6 +381,10 @@ main() {
   # 127.0.0.1: every consumer (vsock bridge, TUI, the curl
   # loop below) reaches the server on loopback.
   cd "$OC_HOME" || { echo "ERROR cannot enter $OC_HOME"; return 1; }
+  # A Try Again after a failed boot re-runs this script on
+  # a guest whose earlier serve may still hold port 4096;
+  # stop it first so the launch below is the only serve.
+  sudo pkill -f 'opencode serve' 2>/dev/null && sleep 1 || true
   nohup sudo env HOME="$OC_ROOT_HOME" OPENCODE_SERVER_PASSWORD="$OPENCODE_SERVER_PASSWORD" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_CONFIG_CONTENT="$OPENCODE_CONFIG_CONTENT" opencode serve --service --port 4096 --hostname 127.0.0.1 >"$OC_SERVE_LOG" 2>&1 &
 
   # The curl wait loop proves the server answers in the
