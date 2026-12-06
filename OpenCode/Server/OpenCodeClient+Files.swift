@@ -401,8 +401,14 @@ nonisolated extension OpenCodeClient {
       do { try FileManager.default.removeItem(at: scratch) }
       catch { AppLog.network.notice("System file scratch cleanup failed: \(error.localizedDescription)") }
     }
-    for try await event in uploadSystemFile(server, path: path, file: scratch) {
-      if case .finished = event { return }
+    do {
+      for try await event in uploadSystemFile(server, path: path, file: scratch) {
+        if case .finished = event { return }
+      }
+    } catch let error as OpenCodeClientError {
+      throw error
+    } catch {
+      throw OpenCodeClientError(message: error.localizedDescription)
     }
     throw OpenCodeClientError(message: "The server didn’t confirm the write.")
   }
@@ -446,7 +452,7 @@ nonisolated extension OpenCodeClient {
     }
     return try await NetworkRetry.run(
       NetworkRetry.currentPolicy,
-      idempotency: .nonIdempotent,
+      idempotency: .unsafe,
       label: "POST /api/experimental/fs/write",
       reachable: { await ServerContact.shared.next(from: server.persistenceID) }
     ) { _ throws(OpenCodeClientError) in
