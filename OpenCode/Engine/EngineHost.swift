@@ -23,7 +23,6 @@ final class EngineHost: ObservableObject {
   @Published private(set) var phase: Phase = .starting
   @Published private(set) var progress: Double = 0
   @Published private(set) var statusText: String = "Starting"
-  @Published var gateDismissed = false
 
   private let engine = OCEngine.shared()
   private var stateToken: Any?
@@ -31,7 +30,7 @@ final class EngineHost: ObservableObject {
   private var startInFlight = false
   private var installInFlight = false
 
-  var gateVisible: Bool { phase != .running && !gateDismissed }
+  var gateVisible: Bool { phase != .running }
   var isRunning: Bool { phase == .running }
 
   private init() {}
@@ -93,10 +92,6 @@ final class EngineHost: ObservableObject {
     phase = .starting
     statusText = "Starting"
     startEngine()
-  }
-
-  func continueTapped() {
-    gateDismissed = true
   }
 
   func engineLogText() -> String {
@@ -205,7 +200,7 @@ final class EngineHost: ObservableObject {
         if done {
           self.startEngine()
         } else {
-          self.phase = .failed(error?.localizedDescription ?? "Couldn't download the system image.")
+          self.phase = .failed(error?.localizedDescription ?? "Couldn’t download the system image")
         }
       }
     }

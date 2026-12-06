@@ -54,6 +54,8 @@ struct AppView: View {
     }
     // The playground and the app swap on the same frame.
     .animation(Motion.swap.animation(reduceMotion: reduceMotion), value: TuningAccess.isAvailable && tuning.activePlayground != nil)
+    // The startup gate crossfades out on the frame the app enters.
+    .animation(Motion.swap.animation(reduceMotion: reduceMotion), value: engine.gateVisible)
     .launchBloomColdStart(
       isContentReady: isColdLaunchContentReady || engine.gateVisible,
       isPlaygroundMode: TuningAccess.isAvailable && tuning.activePlayground != nil
