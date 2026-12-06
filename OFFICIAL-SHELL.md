@@ -838,3 +838,111 @@ it: first run installs (minutes), the screenshot appears in
 the project; second run reuses the install. Startup
 background visibly moves in a 5-second look, light and dark.
 Return engine.log + guest.log either way.
+
+96e29b7 device result (2026-12-07 01:54 IST): fresh install
+failed, startup stuck at 5%. The base image download, extract
+and install were clean (2 parts verified); the guest booted
+(EVA uncapped). Root cause in the guest console:
+`curl: (6) Could not resolve host: github.com` — phase 1's
+boot-script fetch ran about a second after the login prompt,
+before guest networking and DNS settled; one attempt, no
+retry, the boot script never landed and serve never started.
+The startup window showed no named error: guest ERROR lines
+only set status text, and nothing bounded a boot that had
+stopped making progress. The same log showed the RAM sizing
+bug: memoryMiB=4608 chosen with budgetAvailable=4206491688
+and reserve=1073741824, shortOfFloor=1 — sizing came from
+physical RAM and ignored the process budget.
+
+## Fix build 1c345aa (2026-12-07)
+
+Host-side tool delivery. The app downloads boot.sh and
+tools.tar.xz itself (OCToolsInstall: background session,
+resume, SHA-256 against pins, MB progress) into
+Documents/Engine/tools during setup or before a start that
+finds them stale. At boot the guest asks with an OC-RECV
+console line — phase 1 starts a one-connection perl receiver
+on guest TCP 4097 for the boot script, the boot script
+receives the bundle on 4098 — and the host pushes the bytes
+through tx-vsock-bridge (vsock 5999). The guest cannot pull
+instead: SLiRP host isolation refuses host addresses, and
+the runtime API has no guest-initiated vsock listen. First
+boot needs no guest DNS; guest internet is only for apt
+extras and provider calls. Release t2 carries the new
+boot.sh (18,463 bytes, SHA-256
+bf911688b4f0fd6801166a43cb1f2fcd9a578cd2fa48c162820236a5ef6c58b1)
+and the unchanged bundle (06ba24c2…); t1 stays published
+untouched because 96e29b7 pins its script. Phase 1 is 963
+typed bytes in 2 prompt-awaited groups (475, 488), every
+line under 256; the bootstrap check now asserts no URL or
+curl in phase 1 and the overlay hash check before the
+receiver starts.
+
+Boot script t2: receives the bundle from the host (size +
+SHA-256 proof; a push that dies mid-file is named by its
+stopped size), waits for network before apt (default route
++ DNS, 60 s bound, PROGRESS "Waiting for network"), apt
+retries twice, and a network that never comes is the named
+error "Couldn't download packages". The receiver is killed
+on failure and its output goes to a file: a receiver blocked
+in accept() held the boot log pipe open, the script never
+exited, and the shell prompt Try Again waits for never
+returned — the fixture test caught it.
+
+Error surfacing: a guest ERROR line during boot, or 180 s
+without boot activity (console line, PROGRESS, push chunk),
+fails the boot by name instead of freezing the percent.
+Tools failures title "Couldn't download the tools" with the
+reason under the stages; Try Again re-enters delivery
+(setup re-entry after an install-stage failure, start
+re-entry after a boot-stage one). Download stages show MB
+progress in both phases.
+
+RAM sizing: guest + engine bytes (runtime GPU budget plan)
++ 512 MiB reserve ≤ os_proc_available_memory() +
+phys_footprint, rounded down to 64 MiB steps, capped by
+the address-space measurement and the runtime ceiling,
+floored at 1024 MiB; a plan short_of_floor verdict steps
+the size down 256 MiB at a time before boot. The log prints
+the arithmetic ("Guest RAM: budget … + footprint … -
+engine … - reserve … = … available -> N MiB") and the
+Guest resources line now carries footprint= and
+addressCap=. On the test phone's numbers (budget
+4,206,491,688, engine 286,261,248) the choice lands near
+3264 MiB, not 4608.
+
+Build: commit 1c345aa, CI run 47700638399 green (all
+source checks, linkage incl. _OBJC_CLASS_$_OCToolsInstall).
+Release official-shell-1c345aa: OpenCode-Official-1c345aa.ipa,
+60,092,085 bytes, SHA-256
+124fc05b6f80ef442def8293323b9f28566226f099e133a1557b69f91ef7efad.
+Verified locally after download: hash matches the release
+digest, bundle dev.spyboy.opencode, MinimumOSVersion 26.0,
+four framework hashes match the e1358dd90 pins, no .appex,
+t2 URL / OC-RECV / boot pin / "Guest RAM: budget" strings
+present, no t1 URL. Guest tooling on kernarium-engine
+d0eeb3c: fixture test passes (push receive, hash verify,
+network wait, failure names, idempotent), and the qemu
+fix10-userland test passes (phase-1 receiver with a 5 s
+late push and guest sha256sum hash wait; recv_bundle +
+wait_for_network under the real base userland). CI-and-local
+verification only; device proof pending.
+
+1c345aa device test: fresh install — base image downloads,
+then "Downloading tools" with MB progress, first boot
+reaches "server listening" (engine.log: Tools push lines,
+OC-RECV, "Tools bundle received", Guest RAM arithmetic
+line near 3264 MiB). Airplane mode before first start:
+startup names "Couldn't download the tools" with a reason;
+turn airplane mode off, tap Try Again, boot completes
+without relaunching the app. Second boot with Wi-Fi off
+works. Update over 96e29b7/f87cc4e keeps sessions, keys
+and projects. "hey" on Big Pickle and DeepSeek streams to
+completion; header Connected within seconds and after a
+1-minute background. Still owed from before: browser
+screenshot task, drawer/delete/model picker/tool call,
+localhost 5000 in Safari, stop→start same process after
+clean power-off, startup look (light/dark, Dynamic Type,
+Reduce Motion/Transparency), Voice row state, background
+motion 5-second look. Return engine.log + guest.log either
+way.
