@@ -357,16 +357,7 @@ struct SessionFeature {
     @Presents var importProject: ImportProjectFeature.State?
     /// Export Project, from a project row in the Project sheet.
     @Presents var exportProject: ExportProjectFeature.State?
-    /// When each guest project was last exported to Files, by
-    /// guest path (`Documents/Engine/project-exports.json`).
-    var projectExports: [String: Date] = [:]
-    /// Guest paths with a phone folder that was never exported.
-    var createdProjects: Set<String> = []
-    /// Folder names in `Documents/Projects` (Files › OpenCode ›
-    /// Projects), rescanned when the project list opens and on
-    /// foreground. A name with no matching guest project lists
-    /// as "In Files".
-    var phoneProjectFolders: [String] = []
+
     /// Session Media: what the session shared, open with its sheet
     /// (`activePicker == .media`).
     @Presents var sessionMedia: SessionMediaFeature.State?
@@ -733,7 +724,6 @@ struct SessionFeature {
     case projectPicked(OpenCodeProject)
     case importProjectTapped
     case exportProjectTapped(OpenCodeProject)
-    case phoneProjectTapped(String)
     case importProject(PresentationAction<ImportProjectFeature.Action>)
     case exportProject(PresentationAction<ExportProjectFeature.Action>)
     /// A recent project above a draft's composer was tapped.

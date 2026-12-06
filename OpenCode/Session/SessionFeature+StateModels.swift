@@ -44,17 +44,6 @@ extension SessionFeature.State {
       uniqueProjects.filtered(by: projectFilter) { [$0.name, $0.directory] }
     }
 
-    /// Phone folders with no matching guest project: they list
-    /// as "In Files" and import on tap. Matching is by folder
-    /// name against `/home/termx/Projects/<name>`.
-    var phoneOnlyProjectFolders: [String] {
-      let guestDirectories = Set(uniqueProjects.map(\.directory))
-      let names = phoneProjectFolders.filter {
-        !guestDirectories.contains(ProjectTransfer.guestProjectPath(name: $0))
-      }
-      guard !projectFilter.isEmpty else { return names }
-      return names.filter { $0.localizedStandardContains(projectFilter) }
-    }
 
     /// Each folder once, most recent first: the server can list one folder
     /// under more than one project.

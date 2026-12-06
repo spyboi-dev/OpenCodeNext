@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Import Project sheet: pick a folder in Files, watch it copy
-/// to this iPhone and into OpenCode, then open it.
+/// into OpenCode, then open it.
 struct ImportProjectView: View {
   @Bindable var store: StoreOf<ImportProjectFeature>
   @EnvironmentObject private var engineHost: EngineHost
@@ -60,7 +60,7 @@ struct ImportProjectView: View {
         ContentUnavailableView {
           Label("Import a Project", systemImage: "folder.badge.plus")
         } description: {
-          Text("Choose a folder in Files. It copies to Files › OpenCode › Projects, then into OpenCode.")
+          Text("Choose a folder in Files. It copies into OpenCode as a project.")
         } actions: {
           Button("Choose Folder…") { picking = true }
             .openCodePrimaryButton()
@@ -92,13 +92,6 @@ struct ImportProjectView: View {
           Button("Cancel") { store.send(.cancelTapped) }
             .openCodeSecondaryButton()
         }
-      case .copyingPhone:
-        progressView(
-          title: "Copying to This iPhone",
-          detail: "\(store.doneFiles) of \(store.totalFiles) files",
-          fraction: store.progress,
-          cancellable: true
-        )
       case .copyingGuest:
         progressView(
           title: "Copying into OpenCode",
@@ -112,7 +105,7 @@ struct ImportProjectView: View {
         ContentUnavailableView {
           Label("Project Imported", systemImage: "checkmark.circle")
         } description: {
-          Text("“\(store.targetName)” is ready. Its files are also in Files › OpenCode › Projects.")
+          Text("“\(store.targetName)” is ready in OpenCode.")
         } actions: {
           Button("Open Project") { store.send(.openTapped) }
             .openCodePrimaryButton()
@@ -135,7 +128,7 @@ struct ImportProjectView: View {
         ContentUnavailableView {
           Label("Import Cancelled", systemImage: "folder")
         } description: {
-          Text("The partial import was kept at \(ProjectTransfer.guestProjectsRoot)/\(store.targetName) and in Files › OpenCode › Projects.")
+          Text("The partial import was kept at \(ProjectTransfer.guestProjectsRoot)/\(store.targetName).")
         } actions: {
           Button("Done") { dismiss() }
             .openCodePrimaryButton()
@@ -196,12 +189,11 @@ private struct ProjectShareSheet: UIViewControllerRepresentable {
   }
 }
 
-/// Export Project sheet: copy the guest project back into
-/// Files › OpenCode › Projects, then open or share it.
+/// Export Project sheet: fetch the guest project into a
+/// staging folder, then share it (Save to Files picks the
+/// destination).
 struct ExportProjectView: View {
   @Bindable var store: StoreOf<ExportProjectFeature>
-  @Environment(\.dismiss) private var dismiss
-  @State private var sharing = false
 
   var body: some View {
     NavigationStack {
@@ -210,36 +202,33 @@ struct ExportProjectView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) {
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { store.send(.dismissTapped) }
           }
         }
     }
     .task { store.send(.task) }
-    .sheet(isPresented: $sharing) {
-      ProjectShareSheet(url: store.phoneCopyURL) { sharing = false }
+    .sheet(isPresented: sharePresented) {
+      if let staging = store.stagingURL {
+        ProjectShareSheet(url: staging) { store.send(.shareDismissed) }
+      }
     }
     .presentationDetents([.medium, .large])
   }
 
+  private var sharePresented: Binding<Bool> {
+    Binding(
+      get: { store.sharePresented },
+      set: { if !$0 { store.send(.shareDismissed) } }
+    )
+  }
+
   @ViewBuilder private var content: some View {
     switch store.phase {
-    case .checking, .listing:
+    case .listing:
       progressView(title: "Reading Project…", detail: store.projectName)
-    case .confirmReplace:
-      ContentUnavailableView {
-        Label("Replace the Copy in Files?", systemImage: "folder")
-      } description: {
-        Text("Files › OpenCode › Projects already has “\(store.projectName)”. Exporting replaces it with the guest’s current files.")
-      } actions: {
-        Button("Replace") { store.send(.replaceConfirmed) }
-          .openCodePrimaryButton()
-          .accessibilityIdentifier("export-project-replace")
-        Button("Cancel") { dismiss() }
-          .openCodeSecondaryButton()
-      }
     case .copying:
       progressView(
-        title: "Copying to This iPhone",
+        title: "Copying Project…",
         detail: "\(store.doneFiles) of \(store.totalFiles) files · \(store.currentName)",
         fraction: store.progress,
         cancellable: true
@@ -248,19 +237,14 @@ struct ExportProjectView: View {
       progressView(title: "Checking the Copy…", detail: store.projectName)
     case .done:
       ContentUnavailableView {
-        Label("Project Exported", systemImage: "checkmark.circle")
+        Label("Project Ready", systemImage: "checkmark.circle")
       } description: {
-        Text("“\(store.projectName)” is in Files › OpenCode › Projects. It is a snapshot from now; export again after the agent changes files.")
+        Text("“\(store.projectName)” is ready to share. Save to Files lets you pick where it goes.")
       } actions: {
-        Link(destination: URL(string: "shareddocuments://")!) {
-          Text("Open in Files")
-        }
-        .openCodePrimaryButton()
-        .accessibilityIdentifier("export-project-open-files")
-        Button("Share") { sharing = true }
-          .openCodeSecondaryButton()
+        Button("Share") { store.send(.shareTapped) }
+          .openCodePrimaryButton()
           .accessibilityIdentifier("export-project-share")
-        Button("Done") { dismiss() }
+        Button("Done") { store.send(.dismissTapped) }
           .openCodeSecondaryButton()
       }
     case .failed:
@@ -271,16 +255,16 @@ struct ExportProjectView: View {
       } actions: {
         Button("Try Again") { store.send(.retryTapped) }
           .openCodePrimaryButton()
-        Button("Cancel") { dismiss() }
+        Button("Cancel") { store.send(.dismissTapped) }
           .openCodeSecondaryButton()
       }
     case .cancelled:
       ContentUnavailableView {
         Label("Export Cancelled", systemImage: "folder")
       } description: {
-        Text("The copy in Files was left unchanged.")
+        Text("Nothing was shared.")
       } actions: {
-        Button("Done") { dismiss() }
+        Button("Done") { store.send(.dismissTapped) }
           .openCodePrimaryButton()
       }
     }

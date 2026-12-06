@@ -148,21 +148,13 @@ jobs:
           grep -q '"export-project"' OpenCode/Session/DraftProjects.swift
           grep -q "Import project:" OpenCode/Session/ProjectTransfer.swift
           grep -q "Export project:" OpenCode/Session/ProjectTransfer.swift
-          grep -q "project-exports.json" OpenCode/Session/ProjectTransfer.swift
-          grep -q "Last exported" OpenCode/Session/DraftProjects.swift
-          grep -q "In Files · Tap to import" OpenCode/Session/DraftProjects.swift
-          grep -q "Not exported yet" OpenCode/Session/DraftProjects.swift
-          grep -q "phoneProjectTapped" OpenCode/Session/DraftProjects.swift
-          grep -q "Projects: phone folders=" OpenCode/Session/ProjectTransfer.swift
-          grep -q "rescanPhoneFolders" OpenCode/Session/SessionFeature+Models.swift
-          grep -q "rescanPhoneProjects" OpenCode/Session/SessionFeature+Stream.swift
-          grep -q "mirrorCreatedProject" OpenCode/Session/SessionFeature+Models.swift
-          grep -q "mirrorCreatedProject" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
-          grep -q "sourceIsPhoneCopy" OpenCode/Session/ImportProjectFeature.swift
-          grep -q "Copying to This iPhone" OpenCode/Session/ProjectTransferViews.swift
           grep -q "Copying into OpenCode" OpenCode/Session/ProjectTransferViews.swift
-          grep -q "Replace the Copy in Files?" OpenCode/Session/ProjectTransferViews.swift
           grep -q "Downloading from iCloud" OpenCode/Session/ProjectTransferViews.swift
+          grep -q "export-project-share" OpenCode/Session/ProjectTransferViews.swift
+          ! grep -rq "project-exports.json" OpenCode
+          ! grep -rq "In Files · Tap to import" OpenCode
+          ! grep -rq "phoneProjectFolders" OpenCode
+          ! grep -rq "phoneProjectsURL" OpenCode
           # No Shared sync anywhere: the user cancelled it for
           # manual import/export.
           if grep -R "SharedSync\|shared-sync-manifest" OpenCode --include='*.swift' | grep -q .; then echo "FAIL Shared sync present"; exit 1; fi

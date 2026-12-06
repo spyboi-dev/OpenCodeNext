@@ -45,18 +45,6 @@ final class EngineHost: ObservableObject {
     guard !started else { return }
     started = true
     OCCrashLogInstallEarly()
-    // The phone-side Projects folder (Files › OpenCode ›
-    // Projects): import copies land here, export writes here.
-    if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-      do {
-        try FileManager.default.createDirectory(
-          at: documents.appendingPathComponent("Projects", isDirectory: true),
-          withIntermediateDirectories: true
-        )
-      } catch {
-        AppLog.app.notice("Projects folder create failed: \(error.localizedDescription)")
-      }
-    }
     seedLocalServer()
     engine.appendLogSync("Engine host: app launch, official shell build")
     stateToken = engine.addStateChangeObserver { [weak self] _ in

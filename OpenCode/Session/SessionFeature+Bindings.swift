@@ -176,20 +176,13 @@ extension SessionFeature {
 
     case let .importProject(.presented(.delegate(.imported(directory)))):
       state.importProject = nil
-      // The phone copy is a fresh snapshot from the import.
-      ProjectTransfer.recordExport(guestPath: directory, at: date.now)
-      state.projectExports[directory] = date.now
-      state.createdProjects.remove(directory)
-      rescanPhoneProjects(&state)
       return .send(.projectPicked(.folder(directory, among: state.projects)))
 
     case .importProject:
       return .none
 
-    case let .exportProject(.presented(.delegate(.exported(directory, date)))):
-      state.projectExports[directory] = date
-      state.createdProjects.remove(directory)
-      rescanPhoneProjects(&state)
+    case .exportProject(.presented(.delegate(.dismissed))):
+      state.exportProject = nil
       return .none
 
     case .exportProject:
@@ -219,7 +212,7 @@ extension SessionFeature {
          .transcriptResponse, .modelButtonTapped, .modelListOpened, .modelListClosed, .modelsResponse, .catalogChanged,
          .modelPicked, .modelPickedWithLevel, .modelLevelPicked, .modelRowLevelChanged,
          .variantPicked, .toggleFavoriteModel, .showAllModelsToggled, .agentsRequested, .agentsResponse, .agentPicked, .agentApplied,
-         .projectButtonTapped, .projectPicked, .importProjectTapped, .exportProjectTapped, .phoneProjectTapped,
+         .projectButtonTapped, .projectPicked, .importProjectTapped, .exportProjectTapped,
          .draftProjectTapped, .starterPromptTapped, .familyPicked, .subagentTapped, .familyRefreshRequested, .familyResponse, .sessionSnapshotUpdated,
          .familyRunStateChanged, .activeSessionsRead, .familySessionRenamed, .familySessionDeleted, .shellsResponse,
          .shellStarted, .shellEnded, .jobsResponse, .jobUpdated, .stopScriptTapped, .stopSubagentTapped, .stopFinished, .shellOutputTapped, .shellOutput, .backgroundHintElapsed,

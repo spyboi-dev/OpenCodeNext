@@ -413,8 +413,6 @@ struct SystemFilesFeature {
             case let .newFolder(parent):
               guard let path = parent.appending(name) else { throw FileBackendError.server(status: nil, message: "That path can’t be used.") }
               try await backend.mkdir(server, path)
-              // A new project folder gets its Files mirror.
-              ProjectTransfer.mirrorCreatedProject(guestPath: path.rawValue)
               await cache.invalidate(parent)
               await send(.mutationFinished(.success(MutationOutcome(refreshPath: parent, openEntry: nil))))
             case let .newFile(parent):

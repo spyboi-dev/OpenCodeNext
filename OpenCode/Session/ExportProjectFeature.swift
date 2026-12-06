@@ -1,12 +1,12 @@
 import ComposableArchitecture
 import Foundation
 
-/// Export Project: copy a guest project back into
-/// `Documents/Projects` (Files › OpenCode › Projects) through
-/// the shared `FileOperations` engine. The copy lands in a
-/// temporary sibling first and swaps into place only after
-/// its file count matches the plan, so a failed or cancelled
-/// export never replaces the good phone copy.
+/// Export Project: fetch a guest project into a temporary
+/// staging folder through the shared `FileOperations` engine,
+/// verify the file count, then present the system share sheet
+/// for the folder (Save to Files lets the user pick the
+/// destination). No fixed app-folder destination is kept;
+/// cancel or failure cleans the staging folder.
 @Reducer
 struct ExportProjectFeature {
   @ObservableState
@@ -14,19 +14,17 @@ struct ExportProjectFeature {
     var server: OpenCodeServer
     var projectName: String
     var guestPath: String
-    var phase: Phase = .checking
+    var phase: Phase = .listing
     var totalFiles = 0
     var doneFiles = 0
     var totalBytes: Int64 = 0
     var currentName = ""
     var failure: String?
-    var exportedAt: Date?
+    var sharePresented = false
     @ObservationStateIgnored var plan: FileOperations.GuestPlan?
-    @ObservationStateIgnored var tempURL: URL?
+    @ObservationStateIgnored var stagingURL: URL?
 
     nonisolated enum Phase: Equatable, Sendable {
-      case checking
-      case confirmReplace
       case listing
       case copying
       case verifying
@@ -41,10 +39,6 @@ struct ExportProjectFeature {
       self.guestPath = project.directory
     }
 
-    var phoneCopyURL: URL {
-      ProjectTransfer.phoneProjectsURL.appendingPathComponent(projectName, isDirectory: true)
-    }
-
     var progress: Double {
       totalFiles > 0 ? Double(doneFiles) / Double(totalFiles) : 0
     }
@@ -52,18 +46,20 @@ struct ExportProjectFeature {
 
   enum Action: Equatable, Sendable {
     case task
-    case replaceConfirmed
     case listed(Result<FileOperations.GuestPlan, ExportFailure>)
     case progress(done: Int, name: String)
     case copied(Result<Int64, ExportFailure>)
     case verified(Result<Int, ExportFailure>)
     case cancelTapped
     case retryTapped
+    case shareTapped
+    case shareDismissed
+    case dismissTapped
     case delegate(Delegate)
 
     @CasePathable
     enum Delegate: Equatable, Sendable {
-      case exported(String, Date)
+      case dismissed
     }
   }
 
@@ -73,7 +69,6 @@ struct ExportProjectFeature {
 
   @Dependency(\.fileBackend) var backend
   @Dependency(\.haptics) var haptics
-  @Dependency(\.date.now) var now
 
   nonisolated private enum CancelID { case work }
 
@@ -89,14 +84,6 @@ struct ExportProjectFeature {
           state.failure = "Couldn’t export project. That project folder can’t be exported."
           return .none
         }
-        if FileManager.default.fileExists(atPath: state.phoneCopyURL.path) {
-          state.phase = .confirmReplace
-          return .none
-        }
-        return list(&state)
-
-      case .replaceConfirmed:
-        ProjectTransfer.logExport("replace confirmed \(state.projectName)")
         return list(&state)
 
       case let .listed(.success(plan)):
@@ -134,56 +121,40 @@ struct ExportProjectFeature {
         .cancellable(id: CancelID.work, cancelInFlight: true)
 
       case let .copied(.failure(failure)):
-        cleanupTemp(&state)
+        cleanupStaging(&state)
         state.phase = .failed
         state.failure = "Couldn’t export project. \(failure.message)"
         ProjectTransfer.logExport("copy failed \(failure.message)")
         return .none
 
       case let .verified(.success(guestCount)):
-        guard let temp = state.tempURL, let plan = state.plan else {
+        guard let staging = state.stagingURL, let plan = state.plan else {
           state.phase = .failed
           state.failure = "Couldn’t export project. The copy was lost."
           return .none
         }
-        let localCount = (try? FileOperations.scanLocal(folder: temp))?.files.count ?? -1
+        let localCount = (try? FileOperations.scanLocal(folder: staging))?.files.count ?? -1
         guard localCount == plan.files.count else {
-          cleanupTemp(&state)
+          cleanupStaging(&state)
           state.phase = .failed
-          state.failure = "Couldn’t export project. Copied \(localCount) of \(plan.files.count) files; the copy in Files was left unchanged."
+          state.failure = "Couldn’t export project. Copied \(localCount) of \(plan.files.count) files."
           ProjectTransfer.logExport("verify failed local=\(localCount) planned=\(plan.files.count) guest=\(guestCount)")
           return .none
         }
-        do {
-          let manager = FileManager.default
-          try manager.createDirectory(at: ProjectTransfer.phoneProjectsURL, withIntermediateDirectories: true)
-          if manager.fileExists(atPath: state.phoneCopyURL.path) {
-            try manager.removeItem(at: state.phoneCopyURL)
-          }
-          try manager.moveItem(at: temp, to: state.phoneCopyURL)
-        } catch {
-          cleanupTemp(&state)
-          state.phase = .failed
-          state.failure = "Couldn’t export project. \(error.localizedDescription)"
-          return .none
-        }
-        state.tempURL = nil
-        let date = now
-        state.exportedAt = date
-        ProjectTransfer.recordExport(guestPath: state.guestPath, at: date)
         ProjectTransfer.logExport("\(state.projectName) files=\(localCount) bytes=\(state.totalBytes)")
         state.phase = .done
+        state.sharePresented = true
         haptics.play(.success)
-        return .send(.delegate(.exported(state.guestPath, date)))
+        return .none
 
       case let .verified(.failure(failure)):
-        cleanupTemp(&state)
+        cleanupStaging(&state)
         state.phase = .failed
         state.failure = "Couldn’t export project. \(failure.message)"
         return .none
 
       case .cancelTapped:
-        cleanupTemp(&state)
+        cleanupStaging(&state)
         state.phase = .cancelled
         ProjectTransfer.logExport("cancelled \(state.projectName) done=\(state.doneFiles)/\(state.totalFiles)")
         return .cancel(id: CancelID.work)
@@ -192,6 +163,18 @@ struct ExportProjectFeature {
         state.failure = nil
         state.doneFiles = 0
         return list(&state)
+
+      case .shareTapped:
+        state.sharePresented = true
+        return .none
+
+      case .shareDismissed:
+        state.sharePresented = false
+        return .none
+
+      case .dismissTapped:
+        cleanupStaging(&state)
+        return .send(.delegate(.dismissed))
       }
     }
   }
@@ -216,13 +199,16 @@ struct ExportProjectFeature {
     state.phase = .copying
     state.doneFiles = 0
     let server = state.server
-    let temp = ProjectTransfer.phoneProjectsURL
-      .appendingPathComponent(".\(state.projectName).exporting-\(UUID().uuidString)", isDirectory: true)
-    state.tempURL = temp
+    // Staging keeps the project's own folder name so the share
+    // sheet saves it under that name.
+    let staging = FileManager.default.temporaryDirectory
+      .appendingPathComponent("opencode-export-\(UUID().uuidString)", isDirectory: true)
+      .appendingPathComponent(state.projectName, isDirectory: true)
+    state.stagingURL = staging
     return .run { send in
       do throws(FileBackendError) {
         let outcome = try await FileOperations.copyGuestToLocal(
-          backend: backend, server: server, plan: plan, destination: temp,
+          backend: backend, server: server, plan: plan, destination: staging,
           fileCapBytes: ProjectTransfer.exportFileCapBytes
         ) { progress in
           await send(.progress(done: progress.doneFiles, name: progress.currentName))
@@ -238,14 +224,14 @@ struct ExportProjectFeature {
     .cancellable(id: CancelID.work, cancelInFlight: true)
   }
 
-  private func cleanupTemp(_ state: inout State) {
-    if let temp = state.tempURL {
+  private func cleanupStaging(_ state: inout State) {
+    if let staging = state.stagingURL {
       do {
-        try FileManager.default.removeItem(at: temp)
+        try FileManager.default.removeItem(at: staging.deletingLastPathComponent())
       } catch {
-        AppLog.app.notice("Export temp cleanup failed: \(error.localizedDescription)")
+        AppLog.app.notice("Export staging cleanup failed: \(error.localizedDescription)")
       }
-      state.tempURL = nil
+      state.stagingURL = nil
     }
   }
 }

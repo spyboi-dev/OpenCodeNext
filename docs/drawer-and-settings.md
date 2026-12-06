@@ -980,8 +980,8 @@ window and every path below is off there (`SceneWindows.isSupported`,
   running, and Always location is granted. iOS can still close OpenCode when memory is
   tight.
 - **Files** row (`settings-files`): opens the Files app at OpenCode's folder
-  (`shareddocuments://`), where `Documents/Engine/` holds the guest data and logs
-  and `Documents/Projects/` holds imported and exported projects. Engine files
+  (`shareddocuments://`), where `Documents/Engine/` holds the guest data and logs.
+  Engine files
   live in Documents only; the server password stays in the Keychain. Deleting
   the guest image there returns the engine to setup (guest data kept); deleting
   the guest data file recreates it fresh on the next start.
@@ -1012,31 +1012,18 @@ window and every path below is off there (`SceneWindows.isSupported`,
   path. The page needs the engine running and shows the engine state with
   Start actions otherwise.
 - **Import Project** (`import-project`, in the Project sheet): copies a folder
-  picked in Files (iCloud folders download first) into
-  `Documents/Projects/<name>`, then into the guest at
-  `/home/termx/Projects/<name>`, and opens it as a project. A name collision
-  offers Replace or Keep Both once for both copies; projects over 500 MB ask
-  first. Progress covers both stages with one Cancel; a cancelled import keeps
+  picked in Files (iCloud folders download first) straight into the guest at
+  `/home/termx/Projects/<name>` and opens it as a project. A name collision
+  offers Replace or Keep Both; projects over 500 MB ask first. Progress shows
+  one stage ("Copying into OpenCode") with Cancel; a cancelled import keeps
   the partial folder and says where. After copying, the guest file count must
   match the source count. `.DS_Store` and symlinks are skipped and logged.
-- **Export Project** (`export-project`, project row menu): copies the guest
-  project back into `Documents/Projects/<name>` through a temporary sibling,
-  verifies the file count, then swaps it into place, so a failed or cancelled
-  export leaves the previous copy untouched. Replacing an existing copy asks
-  first. The project row shows **Last exported** from
-  `Documents/Engine/project-exports.json`. The phone copy is a snapshot from
-  import or export time; nothing syncs in the background.
-- **Merged project list:** the Project sheet merges guest projects with the
-  folders in `Documents/Projects`, rescanned when the sheet opens and on
-  foreground (`Projects: phone folders=<n> guest=<n>` in the engine log). A
-  phone folder with no matching guest project (`/home/termx/Projects/<name>`)
-  lists as **In Files · Tap to import**; tapping runs the import (phone copy
-  → guest, collision prompt as above) and opens the project. Creating a new
-  project in the guest (folder pick, or System Files New Folder under
-  `/home/termx/Projects`) creates the mirror folder in Files at once, shown
-  as **Not exported yet** until the first Export. Deletions stay independent:
-  deleting the phone folder clears only its export state, and deleting a
-  guest project leaves its phone folder listed as importable.
+  No phone-side copy is kept.
+- **Export Project** (`export-project`, project row menu): fetches the guest
+  project into a temporary staging folder, verifies the file count, then
+  presents the share sheet for the folder; Save to Files lets the user pick
+  the destination. Cancel or failure cleans the staging folder. Nothing
+  syncs in the background, and the project list shows guest projects only.
 - **Voice** page (`VoiceSettingsView`, `VoiceSettingsFeature`): the dot scope plays a
   simulated exchange while Voice is on, above the **Voice** switch. For GPT-Live and
   Realtime, one **Voice Provider** row (`VoiceProviderPage.swift`) comes first: who runs

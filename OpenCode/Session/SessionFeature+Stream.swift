@@ -540,10 +540,6 @@ extension SessionFeature {
       state.isHiddenForGlance = false
       let isForegroundResume = visible && !state.isVisible && state.hasRenderedFirstContentFrame && !isGlanceReturn
       state.isVisible = visible
-      if visible {
-        // Folders added in Files while away join the project list.
-        rescanPhoneProjects(&state)
-      }
       if isForegroundResume {
         LabMarks.mark("session_resume", sessionID: state.session?.id)
       }

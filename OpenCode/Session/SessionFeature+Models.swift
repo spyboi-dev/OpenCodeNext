@@ -162,20 +162,12 @@ extension SessionFeature {
 
     case .projectButtonTapped:
       guard state.canChooseProject else { return .none }
-      rescanPhoneProjects(&state)
       state.openProjectPicker()
       return .none
 
     case .importProjectTapped:
       state.importProject = ImportProjectFeature.State(server: state.server)
       return .none
-
-    case let .phoneProjectTapped(name):
-      // A folder that only exists in Files: import it (phone
-      // copy → guest), then the import delegate opens it.
-      state.importProject = ImportProjectFeature.State(server: state.server)
-      let url = ProjectTransfer.phoneProjectsURL.appendingPathComponent(name, isDirectory: true)
-      return .send(.importProject(.presented(.picked(url))))
 
     case let .exportProjectTapped(project):
       state.exportProject = ExportProjectFeature.State(server: state.server, project: project)
@@ -483,29 +475,11 @@ extension SessionFeature {
 
   /// Moves the draft to `project`. A choice made by hand that changes it plays
   /// `.selection`; the project already chosen plays nothing.
-  /// Rescans `Documents/Projects` so folders added in Files
-  /// appear in the merged project list without a restart.
-  func rescanPhoneProjects(_ state: inout State) {
-    state.phoneProjectFolders = ProjectTransfer.rescanPhoneFolders(guestCount: state.projects.count)
-    state.projectExports = ProjectTransfer.loadExports()
-    state.createdProjects = ProjectTransfer.loadCreatedProjects()
-  }
-
   private func pickProject(_ project: OpenCodeProject, byHand: Bool, _ state: inout State) -> Effect<Action> {
     // Once the first send has left, it goes where it was sent.
     guard state.canChooseProject else {
       if state.activePicker == .project { state.activePicker = nil }
       return .none
-    }
-    // A new project under /home/termx/Projects gets its mirror
-    // folder in Files right away (contents move on Export).
-    if !state.projects.contains(where: { $0.directory == project.directory }),
-       let name = ProjectTransfer.mirrorCreatedProject(guestPath: project.directory) {
-      if !state.phoneProjectFolders.contains(name) {
-        state.phoneProjectFolders.append(name)
-        state.phoneProjectFolders.sort()
-      }
-      state.createdProjects.insert(project.directory)
     }
     let changes = state.draftProject.map { $0.id != project.id && $0.directory != project.directory } ?? true
     if byHand, changes { haptics.play(.selection) }

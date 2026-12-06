@@ -309,17 +309,6 @@ struct ProjectPickerSheet: View {
                   .foregroundStyle(.secondary)
                   .lineLimit(1)
                   .truncationMode(.middle)
-                if let exported = store.projectExports[project.directory] {
-                  Text("Last exported \(exported.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                } else if store.createdProjects.contains(project.directory) {
-                  Text("Not exported yet")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
               }
               Spacer()
               Image(systemName: "checkmark")
@@ -354,46 +343,12 @@ struct ProjectPickerSheet: View {
           }
         }
       }
-      if !store.phoneOnlyProjectFolders.isEmpty {
-        Section {
-          ForEach(store.phoneOnlyProjectFolders, id: \.self) { name in
-            Button {
-              store.send(.phoneProjectTapped(name))
-            } label: {
-              HStack(spacing: ProjectPickerTunables.rowInset.value) {
-                VStack(alignment: .leading, spacing: ProjectPickerTunables.pathGap.value) {
-                  Text(name)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                  Text("In Files · Tap to import")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "square.and.arrow.down")
-                  .font(.subheadline.weight(.semibold))
-                  .foregroundStyle(.tint)
-                  .frame(width: ProjectPickerTunables.accessoryWidth.value)
-                  .accessibilityHidden(true)
-              }
-              .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .listRowInsets(rowInsets)
-            .accessibilityLabel(name)
-            .accessibilityValue("In Files. Tap to import.")
-            .accessibilityIdentifier("phone-project-\(name)")
-          }
-        }
-      }
     }
     .listStyle(.insetGrouped)
     .listSectionSpacing(ProjectPickerTunables.sectionGap.value)
     .contentMargins(.top, ProjectPickerTunables.searchGap.value, for: .scrollContent)
     .overlay {
-      if !store.projectFilter.isEmpty, store.filteredProjects.isEmpty, store.phoneOnlyProjectFolders.isEmpty {
+      if !store.projectFilter.isEmpty, store.filteredProjects.isEmpty {
         ContentUnavailableView.search(text: store.projectFilter)
       }
     }

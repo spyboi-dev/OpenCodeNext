@@ -152,7 +152,7 @@ struct SessionSettingsView: View {
         .accessibilityIdentifier("settings-background")
         Link(destination: URL(string: "shareddocuments://")!) {
           SettingsRow("Files", symbol: "folder.fill", color: .blue,
-                      subtitle: "Guest data, logs, and Projects on this iPhone")
+                      subtitle: "Guest data and logs on this iPhone")
         }
         .foregroundStyle(.primary)
         .accessibilityIdentifier("settings-files")

@@ -1,12 +1,11 @@
 import ComposableArchitecture
 import Foundation
 
-/// Import Project: copy a folder from Files into
-/// `Documents/Projects` (visible in Files › OpenCode ›
-/// Projects), then into the guest at `/home/termx/Projects`,
-/// and open it as a project. The guest copy runs on the
-/// shared `FileOperations` engine. Manual copy only — nothing
-/// syncs.
+/// Import Project: copy a folder from Files straight into the
+/// guest at `/home/termx/Projects/<name>` and open it as a
+/// project. The copy runs on the shared `FileOperations`
+/// engine. One stage, manual copy only — nothing syncs and no
+/// phone-side copy is kept.
 @Reducer
 struct ImportProjectFeature {
   @ObservableState
@@ -21,14 +20,10 @@ struct ImportProjectFeature {
     var currentName = ""
     var failure: String?
     var replaceChosen = false
-    var phoneCopyReady = false
-    /// The picked folder already lives in Documents/Projects
-    /// (an "In Files" row): the phone copy is the source, so
-    /// only the guest side is written.
-    var sourceIsPhoneCopy = false
     var guestPath: String?
     @ObservationStateIgnored var sourceURL: URL?
     @ObservationStateIgnored var scan: FileOperations.LocalScan?
+    @ObservationStateIgnored var guestNames: Set<String> = []
 
     nonisolated enum Phase: Equatable, Sendable {
       case picking
@@ -36,7 +31,6 @@ struct ImportProjectFeature {
       case scanning
       case collision
       case sizeWarning
-      case copyingPhone
       case copyingGuest
       case verifying
       case done
@@ -60,7 +54,6 @@ struct ImportProjectFeature {
     case collisionChosen(replace: Bool)
     case sizeConfirmed
     case stageProgress(done: Int, name: String)
-    case phoneCopyFinished(Result<Bool, ImportFailure>)
     case guestCopyFinished(Result<Bool, ImportFailure>)
     case verified(Result<Int, ImportFailure>)
     case cancelTapped
@@ -98,8 +91,6 @@ struct ImportProjectFeature {
         state.sourceURL = url
         state.folderName = url.lastPathComponent
         state.targetName = url.lastPathComponent
-        state.sourceIsPhoneCopy = url.standardizedFileURL.path
-          .hasPrefix(ProjectTransfer.phoneProjectsURL.standardizedFileURL.path + "/")
         state.failure = nil
         ProjectTransfer.logImport("start \(url.lastPathComponent)")
         if Self.needsDownload(url) {
@@ -129,46 +120,24 @@ struct ImportProjectFeature {
 
       case let .scanned(.success(outcome)):
         state.scan = outcome.scan
+        state.guestNames = outcome.guestNames
         state.totalFiles = outcome.scan.files.count
         state.totalBytes = outcome.scan.totalBytes
         for skip in outcome.scan.skipped {
           ProjectTransfer.logImport("skipped \(skip.path) (\(skip.reason))")
         }
-        if state.phoneCopyReady {
-          state.replaceChosen = true
-          return copyToGuest(&state)
-        }
-        if state.sourceIsPhoneCopy {
-          // The phone copy is the source: only a guest-side
-          // name collision needs a choice.
-          state.targetName = state.folderName
-          if outcome.guestNames.contains(state.folderName) {
-            state.phase = .collision
-            ProjectTransfer.logImport("collision \(state.folderName) (phone folder)")
-            return .none
-          }
-          state.phoneCopyReady = true
-          if outcome.scan.totalBytes > ProjectTransfer.sizeWarningBytes {
-            state.phase = .sizeWarning
-            return .none
-          }
-          return copyToGuest(&state)
-        }
-        let name = state.folderName
-        let phoneExists = FileManager.default.fileExists(
-          atPath: ProjectTransfer.phoneProjectsURL.appendingPathComponent(name).path
-        )
-        if phoneExists || outcome.guestNames.contains(name) {
+        if outcome.guestNames.contains(state.folderName) {
           state.phase = .collision
-          ProjectTransfer.logImport("collision \(name)")
+          ProjectTransfer.logImport("collision \(state.folderName)")
           return .none
         }
-        state.targetName = name
+        state.targetName = state.folderName
+        state.replaceChosen = false
         if outcome.scan.totalBytes > ProjectTransfer.sizeWarningBytes {
           state.phase = .sizeWarning
           return .none
         }
-        return copyToPhone(&state, replace: false)
+        return copyToGuest(&state)
 
       case let .scanned(.failure(failure)):
         state.phase = .failed
@@ -179,47 +148,21 @@ struct ImportProjectFeature {
       case let .collisionChosen(replace):
         ProjectTransfer.logImport("collision choice \(replace ? "replace" : "keep both") \(state.folderName)")
         state.replaceChosen = replace
-        if replace {
-          state.targetName = state.folderName
-          if state.sourceIsPhoneCopy {
-            // Replace the guest copy only; the phone folder is
-            // the source and stays untouched.
-            state.phoneCopyReady = true
-            if state.totalBytes > ProjectTransfer.sizeWarningBytes {
-              state.phase = .sizeWarning
-              return .none
-            }
-            return copyToGuest(&state)
-          }
-        } else {
-          state.targetName = ProjectTransfer.freeName(state.folderName, guestNames: [])
-        }
+        state.targetName = replace
+          ? state.folderName
+          : ProjectTransfer.freeName(state.folderName, guestNames: state.guestNames)
         if state.totalBytes > ProjectTransfer.sizeWarningBytes {
           state.phase = .sizeWarning
           return .none
         }
-        return copyToPhone(&state, replace: replace)
+        return copyToGuest(&state)
 
       case .sizeConfirmed:
-        if state.sourceIsPhoneCopy, state.targetName == state.folderName {
-          state.phoneCopyReady = true
-          return copyToGuest(&state)
-        }
-        return copyToPhone(&state, replace: state.replaceChosen)
+        return copyToGuest(&state)
 
       case let .stageProgress(done, name):
         state.doneFiles = done
         state.currentName = name
-        return .none
-
-      case .phoneCopyFinished(.success):
-        state.phoneCopyReady = true
-        return copyToGuest(&state)
-
-      case let .phoneCopyFinished(.failure(failure)):
-        state.phase = .failed
-        state.failure = "Couldn’t import project. \(failure.message)"
-        ProjectTransfer.logImport("phone copy failed \(failure.message)")
         return .none
 
       case .guestCopyFinished(.success):
@@ -242,7 +185,7 @@ struct ImportProjectFeature {
 
       case let .guestCopyFinished(.failure(failure)):
         state.phase = .failed
-        state.failure = "Couldn’t import project. \(failure.message) The folder is in Files › OpenCode › Projects; import can be retried from there."
+        state.failure = "Couldn’t import project. \(failure.message)"
         ProjectTransfer.logImport("guest copy failed \(failure.message)")
         return .none
 
@@ -253,7 +196,7 @@ struct ImportProjectFeature {
         ProjectTransfer.logImport("\(state.targetName) files=\(count) skipped=\(state.scan?.skipped.count ?? 0) bytes=\(state.totalBytes)")
         if count != expected {
           state.phase = .failed
-          state.failure = "Couldn’t import project. The guest has \(count) of \(expected) files. The folder is in Files › OpenCode › Projects; import can be retried from there."
+          state.failure = "Couldn’t import project. The guest has \(count) of \(expected) files."
           return .none
         }
         state.phase = .done
@@ -272,14 +215,12 @@ struct ImportProjectFeature {
 
       case .retryTapped:
         state.failure = nil
-        if state.phoneCopyReady {
-          let phoneCopy = ProjectTransfer.phoneProjectsURL.appendingPathComponent(state.targetName)
-          state.sourceURL = phoneCopy
-          state.phase = .scanning
-          return scan(state)
+        guard state.sourceURL != nil else {
+          state.phase = .picking
+          return .none
         }
-        state.phase = .picking
-        return .none
+        state.phase = .scanning
+        return scan(state)
 
       case .openTapped:
         guard let guestPath = state.guestPath else { return .none }
@@ -309,69 +250,19 @@ struct ImportProjectFeature {
     .cancellable(id: CancelID.work, cancelInFlight: true)
   }
 
-  private func copyToPhone(_ state: inout State, replace: Bool) -> Effect<Action> {
-    guard let source = state.sourceURL, let scan = state.scan else { return .none }
-    // Never copy a phone folder onto itself (Replace would
-    // delete the source first).
-    let destination = ProjectTransfer.phoneProjectsURL.appendingPathComponent(state.targetName, isDirectory: true)
-    if source.standardizedFileURL.path == destination.standardizedFileURL.path {
-      state.phoneCopyReady = true
-      return copyToGuest(&state)
-    }
-    state.phase = .copyingPhone
-    state.doneFiles = 0
-    let targetName = state.targetName
-    return .run { send in
-      do {
-        let scoped = source.startAccessingSecurityScopedResource()
-        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        let manager = FileManager.default
-        let destination = ProjectTransfer.phoneProjectsURL.appendingPathComponent(targetName, isDirectory: true)
-        try manager.createDirectory(at: ProjectTransfer.phoneProjectsURL, withIntermediateDirectories: true)
-        if replace, manager.fileExists(atPath: destination.path) {
-          try manager.removeItem(at: destination)
-        }
-        try manager.createDirectory(at: destination, withIntermediateDirectories: true)
-        for directory in scan.directories {
-          try manager.createDirectory(
-            at: destination.appendingPathComponent(directory, isDirectory: true),
-            withIntermediateDirectories: true
-          )
-        }
-        var done = 0
-        for file in scan.files {
-          try Task.checkCancellation()
-          await send(.stageProgress(done: done, name: file.relativePath))
-          let from = source.appendingPathComponent(file.relativePath)
-          let to = destination.appendingPathComponent(file.relativePath)
-          try manager.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-          if manager.fileExists(atPath: to.path) { try manager.removeItem(at: to) }
-          try manager.copyItem(at: from, to: to)
-          done += 1
-          if done % 100 == 0 { ProjectTransfer.logImport("phone copy \(done)/\(scan.files.count)") }
-        }
-        await send(.phoneCopyFinished(.success(true)))
-      } catch is CancellationError {
-        await send(.phoneCopyFinished(.failure(ImportFailure(message: "Import was cancelled."))))
-      } catch {
-        await send(.phoneCopyFinished(.failure(ImportFailure(message: error.localizedDescription))))
-      }
-    }
-    .cancellable(id: CancelID.work, cancelInFlight: true)
-  }
-
   private func copyToGuest(_ state: inout State) -> Effect<Action> {
-    guard let scan = state.scan,
+    guard let source = state.sourceURL, let scan = state.scan,
           let guestRoot = GuestPath(ProjectTransfer.guestProjectsRoot)?.appending(state.targetName) else { return .none }
     state.phase = .copyingGuest
     state.doneFiles = 0
     let server = state.server
     let replace = state.replaceChosen
-    let phoneCopy = ProjectTransfer.phoneProjectsURL.appendingPathComponent(state.targetName, isDirectory: true)
     return .run { send in
+      let scoped = source.startAccessingSecurityScopedResource()
+      defer { if scoped { source.stopAccessingSecurityScopedResource() } }
       do throws(FileBackendError) {
         _ = try await FileOperations.copyLocalToGuest(
-          backend: backend, server: server, source: phoneCopy, scan: scan,
+          backend: backend, server: server, source: source, scan: scan,
           guestRoot: guestRoot, replace: replace
         ) { progress in
           await send(.stageProgress(done: progress.doneFiles, name: progress.currentName))
