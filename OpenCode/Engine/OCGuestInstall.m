@@ -669,7 +669,7 @@ static BOOL AssembleChunks(NSArray<NSString *> *chunkPaths, NSString *dstPath) {
 @interface OCGuestInstall (Private)
 
 + (void)installGuestToOnQueue:(NSString *)rootfsPath
-                     progress:(void (^)(double, NSString *))progress
+                     progress:(void (^)(double, NSString *, long long, long long, NSInteger, NSInteger))progress
                    completion:(void (^)(BOOL, NSString *))completion;
 + (NSDictionary *)verifiedRootfsFingerprint;
 + (BOOL)verifiedFingerprintMatchesPath:(NSString *)path attrs:(NSDictionary *)attrs;
@@ -899,7 +899,7 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
 }
 
 + (void)installGuestTo:(NSString *)rootfsPath
-              progress:(void (^)(double, NSString *))progress
+              progress:(void (^)(double, NSString *, long long, long long, NSInteger, NSInteger))progress
             completion:(void (^)(BOOL, NSString *))completion {
     // The installed check SHA-256s a 1.78 GB image: never on the main
     // thread (TermX 8c76d48). The whole install runs on a background
@@ -910,7 +910,7 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
 }
 
 + (void)installGuestToOnQueue:(NSString *)rootfsPath
-                     progress:(void (^)(double, NSString *))progress
+                     progress:(void (^)(double, NSString *, long long, long long, NSInteger, NSInteger))progress
                    completion:(void (^)(BOOL, NSString *))completion {
     static BOOL s_installInProgress = NO;
     BOOL alreadyRunning = NO;
