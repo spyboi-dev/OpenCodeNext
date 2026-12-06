@@ -206,17 +206,234 @@ Swift 6.3; Xcode 26.6 rejects macro CasePathable conformances
 under default MainActor isolation); Xcode symlink-safe disk
 cleanup; OC_KERNARIUM_LINKED defined for the engine glue.
 
+Device test (2026-12-06 13:37 IST, ec06304): the startup gate
+reached Settings with the server "This iPhone · 127.0.0.1:4096 ·
+Loopback" connected — the server-start fix is proven on device.
+The same screenshot showed Voice, Notifications and Send
+Feedback missing against the official 1.0.2 Settings, which
+prompted the restore build below.
+
+## Restore build (aea9b9f)
+
+Settings restores, each with its honest limit:
+
+- Voice: the row is back at the official position and
+  EngineHost no longer forces voice mode off. The client calls
+  `/api/experimental/voice/models` and
+  `/api/experimental/voice/session`; both route strings exist in
+  the pinned 2.3.0 server binary (grep on the guest image). The
+  user enters their own provider key in Voice settings.
+  End-to-end voice is device-unproven.
+- Notifications: local-only. Permission status/request plus
+  session finished / needs-input alerts delivered on this
+  iPhone while the app process lives. Push is impossible and
+  stays out: the server has no `/api/rpc/mobile-notifications/pair`
+  route (count 0 in the guest image), ad-hoc/LiveContainer
+  signing has no APNs entitlement, and the upstream relay is
+  AnomalyCo's. Always Notify, the notify-plugin flow, and the
+  relay callback plumbing are removed; events handled while
+  permission is off never retro-post after a later grant.
+- Send Feedback: always visible; the form opens a prefilled
+  GitHub new-issue page for spyboi-dev/opencode-ios (typed
+  text, category, app version/build, friendly server label
+  only — no logs, tokens, or addresses). Nothing is sent until
+  the user submits on GitHub. The Bellhop sender, report key,
+  and capture pipeline are deleted.
+- Running in Background: its own Settings row, on by default.
+  TermX-style keep-alive: CLLocationManager at 3 km accuracy,
+  maximum distance filter, no auto-pause, background updates
+  only while active, every fix discarded (nothing read, stored,
+  or sent). Active only with the toggle on, the engine
+  starting/running, and Always authorization; denial or a
+  downgrade turns it off with the reason on its page.
+  UIBackgroundModes gains `location` beside `audio`.
+
+Restart-after-background fix: the 2026-12-06 14:37 IST device
+log showed a healthy 13:31 run backgrounded at 13:35, a
+foreground probe failing at 14:10:59, and an in-process restart
+at 14:35:05 failing instantly with "Guest run failed (-4)".
+Root cause: no quiesce/resume lifecycle handling, and stopGuest
+never waited for the run() thread to return, so run() hit a
+runtime still holding the previous session (only a clean
+power-off releases resources for another in-process run); cold
+launches after jetsam boot fine. The fix adapts TermX's
+lifecycle discipline to KernGlue: a serial lifecycle queue
+orders boot/quiesce/resume/stop; background quiesces via
+quiesce_resident (skipped while keep-alive is active) and sets
+the quiesced flag only when the settle report confirms
+suspension; foreground resumes, verifies with a 2 s
+console-answer wait, re-probes the server, rebinds bridges and
+re-probes once, and restarts only when the guest shows no
+activity; stop waits for run-thread exit (bounded, logged);
+a boot failure in -4..-1 before login retries once after
+teardown; boot logs the previous session end state from
+session.json by name.
+
+Guest rename: the New Session project folder showed "termux"
+because the image build renamed the TermX base's user termx to
+termux (and hostname iphone to termx). The image is rebuilt on
+the TermX slim fix10 base (gz SHA-256
+58a52f4d6a88ea4ae7ce9d9e6aab44f97870f9b0d6c164768694590ca74d3990,
+ext4 SHA-256
+1d90a9d5cd5194925c495643de2732fa33544f8cd82bd589b1bb2ab3d17d0089,
+both verified against TermX's GuestInstall.m) with the rename
+block deleted: user termx, /home/termx, hostname iphone,
+prompt termx@iphone. The baked-in tool failing the on-device
+tools check was bun (npm lands it root-only 0770); the image
+now chmods bun 755 and verifies every tool as termx at build
+time. Phase 1 migrates existing overlays: /home/termux contents
+move to /home/termx and the old path becomes a symlink, so old
+sessions keep resolving (their project label may still read
+termux; that is history). New image release rootfs-20261206-slim:
+ext4 1,795,162,112 bytes SHA-256
+3b5087d25d8a1ce727170adbbc6117634031aa136796d45395700f68355e5905;
+gz 474,994,797 bytes SHA-256
+5beaf03374af03fe51d1cb83816ea1974182c62524a88f16906898e07526fc59;
+5 parts (104,857,600 x4 + 55,564,397) with per-part SHA-256 in
+the app manifest; parts reassemble to the gz hash. Verified by
+debugfs on the packed ext4: passwd termx with /home/termx, no
+/home/termux, autologin termx, sudoers termx, hostname iphone,
+vsock units enabled, opencode binary present. Installed apps
+offer Update (rootfs only; the overlay is kept). The previous
+release rootfs-20261126-slim is untouched.
+
+Files visibility (TermX parity): UIFileSharingEnabled and
+LSSupportsOpeningDocumentsInPlace, so Documents appears as the
+app folder in Files. Every engine-owned path resolves under
+Documents (guest rootfs/overlay/session.json, logs,
+localhost-ports.json, download staging under guest/downloads —
+the last two moved there with one-time migrations); the server
+password stays in the Keychain. The Settings Files row opens
+shareddocuments://. A rootfs deleted in Files returns the app
+to the install state with guest data kept; a missing overlay is
+recreated fresh and logged. Documents/Projects is created at
+engine start.
+
+System Files: a full guest-disk browser from `/`, opening in
+the agent folder /root/.config/opencode (agents and skills
+visible at once), with a tappable path bar, a ".." parent row
+at the top of every listing (dimmed at `/`), back walking
+parents to `/`, shortcut chips (Skills, Agents, Config, Data,
+Home, Projects, Root), Name/Date sort, refresh, and
+type-badge rows ("MD · 56 KB") with per-file menus (Open, Edit,
+Share, Copy Path, Rename, Delete). It is built on layered
+OpenCode/Files code (GuestPath, FileEntry, FileBackend,
+DirectoryCache, FileOperations, TextBuffer) — the backend is
+the only layer that knows routes or shell quoting. Route
+findings for 2.3.0: /api/fs/list, /api/fs/read (Range),
+/api/experimental/fs/write, /api/fs/find, and /api/shell exist;
+there is no fs/delete, fs/move, or fs/mkdir route, so stat,
+mkdir, rename, delete, copy, symlink listing, and file counts
+run as validated shell commands built only from GuestPath
+values. Recursive search stays out of v1 (the folder filter is
+local). Top-level system folders (/, /etc, /usr, /bin, /sbin,
+/lib, /home, /root, /proc, /sys, /dev) refuse rename/delete;
+Data deletes warn about sessions and sign-ins.
+
+Serve as root: phase 1 launches serve via `sudo env HOME=/root
+...` from cwd /home/termx, so fs/write and the shell have full
+read/write natively (no sudo prompts in System Files;
+ /etc/shadow opens directly). Config, data, and state migrate
+to /root/.config/opencode, /root/.local/share/opencode, and
+/root/.local/state/opencode on first boot, with the termx paths
+symlinked to them; provider auth and sessions move with the
+data dir. The log line "Serve user: root" confirms the launch;
+terminal shells run as root (prompt root@iphone:/home/termx#);
+cli-diag stays at /home/termx/cli-diag.txt. Risk, plainly: the
+agent now runs as root in the guest, so a bad agent command can
+break guest system files; Reset guest data / image update
+recovers.
+
+Import/Export Project: Import Project in the Project sheet
+copies a picked folder into Documents/Projects, then into guest
+/home/termx/Projects, verifies the guest file count, and opens
+the project (Replace/Keep Both on collision, 500 MB warning,
+iCloud download state, progress + cancel; a cancel keeps the
+partial folder and says where). Export Project copies the
+guest project back through a verified temp swap (a failed or
+cancelled export never touches the previous phone copy), with
+Open in Files / Share on success. Export times live in
+Documents/Engine/project-exports.json; the phone copy is a
+snapshot, nothing syncs. The project list merges guest
+projects with Documents/Projects folders, rescanned when the
+sheet opens and on foreground ("Projects: phone folders=<n>
+guest=<n>" in the log): a phone-only folder lists as "In Files
+· Tap to import" and imports on tap (only the guest side is
+written); a new guest project mirrors its folder into Files at
+once ("Not exported yet" until the first Export); deletions
+stay independent on both sides.
+
+Build: commit aea9b9f on main (93dff33 the feature commit,
+then four compile-fix commits), run 47649163307 green
+(bootstrap payload check, Settings restores, lifecycle/identity/
+Files, System Files/import-export checks, linkage, @rpath
+closure, framework hashes). Release official-shell-aea9b9f:
+OpenCode-Official-aea9b9f.ipa, 60,054,686 bytes, SHA-256
+a53e818c01b06f9207289521ba6c32dcaeb3dce28c873795a559ff9314030b75.
+Verified locally after download: Payload/OpenCode.app present;
+Frameworks contains KRuntime_6_18_4K, MesaEGL, MesaGallium,
+KosmicKrisp and WebRTC with the four engine/GPU binary hashes
+matching the verified assets; no app extensions. CI proves
+compilation and linkage, not device behavior: voice, background
+longevity, the lifecycle fix, both migrations, System Files
+operations, import/export, and root serve are device-test
+territory.
+
 ## Device test
 
-Install over f114063; the guest image is already on the
-device, so no re-download is expected. Do not delete the old
-fallback app yet. Confirm the startup gate reaches the
-official UI connected, and judge the new startup window (no
-Continue button, no clock).
-Send "hey" on DeepSeek and on Big Pickle. Check the session
-drawer, delete a chat, open the model picker, run a tool call.
-Localhost: in a session run `python3 -m http.server 5000`, then
-open 127.0.0.1:5000 in Safari. Send back screenshots or a
-recording plus the OpenCode engine.log — it should show
-"server listening", PERF lines with real status codes, and
-Net:/Chat: lines.
+Install over ec06304 and accept the image Update. Boot: the log
+shows the home and config migration lines, "Serve user: root",
+and the prompt termx@iphone; New Session shows folder "termx";
+old sessions still open and "hey" works without re-entering
+provider keys. A fresh install (no overlay) boots with no
+migration needed.
+Settings shows Voice, Notifications, Localhost, Running in
+Background, Files, System Files, Send Feedback.
+Voice: turn voice on, pick a provider, add a key, start a call
+and speak; report what happens plus engine.log.
+Notifications: allow notifications, start a session, background
+the app, confirm a local notification on finish/needs-input.
+Send Feedback: write a test note, send, confirm the prefilled
+GitHub issue page opens with the text.
+Running in Background: fresh install shows On and asks for
+location once the engine runs; grant Always; start a session,
+background 2+ minutes — session keeps working, local
+notification arrives, Safari still opens 127.0.0.1:5000 with
+the test server running (location arrow may show); turn it off
+and confirm the old background behavior returns.
+Lifecycle: background 2+ minutes, foreground — engine resumes,
+chat works, log shows quiesce/resume/probe lines; swipe-close
+fully and relaunch — clean boot, log names the previous session
+end; repeat background/foreground 3 times quickly — no Engine
+error, no "Guest run failed (-4)". Any failed restart: return
+engine.log (it now names the failed step).
+Files: Files app > On My iPhone > OpenCode shows Engine (guest
+data and logs) and Projects; Settings > Files lands there;
+delete nothing; engine still boots, hey works.
+System Files: opens in /root/.config/opencode showing agents +
+skills; path bar segments navigate; ".." and back walk to `/`
+(etc/usr/var visible, ".." dimmed at `/`, back at `/` exits);
+import a SKILL.md, edit/save/reopen; find-in-file jumps; Data
+sizes show; share a file out; create a folder and agent.md;
+edit /etc/hostname and save with no prompt; create and delete
+/etc/test-opencode.txt; /etc/shadow opens directly; deleting
+/etc itself is refused. Report which operations the 2.3.0
+routes actually support (delete/rename especially).
+Import/Export: import a small project; Files > OpenCode >
+Projects/<name> shows the files and the project opens; import
+again for the Replace/Keep Both prompt; cancel a large import
+midway for the partial-keep message; edit via the agent, Export
+Project, confirm the edit in the Files copy and "Last exported"
+updating; share the exported folder. Merged list: create a
+folder with a file in Files > OpenCode > Projects, open the
+project list — it appears as In Files; tap it — import + open;
+create a new project in the app — its folder appears in Files;
+delete the phone folder — the project stays listed without
+export state. Return engine.log Import/Export/Projects lines.
+Serve as root: terminal `whoami` prints root, prompt
+root@iphone:/home/termx#.
+Still owed from before: "hey" on DeepSeek and Big Pickle;
+session drawer, delete a chat, model picker, one tool call;
+localhost check (`python3 -m http.server 5000`, then
+127.0.0.1:5000 in Safari); startup window look judgment;
+screenshots/recording + OpenCode engine.log.
