@@ -184,6 +184,7 @@ struct EngineStartupView: View {
   /// itself rides in the footnote under the stages.
   private var statusLine: String {
     if isFailed {
+      if engine.lastFailureWasTools { return "Couldn’t download the tools" }
       return engine.lastFailureWasInstall ? "Couldn’t install the system image" : "Couldn’t start"
     }
     return engine.statusText.isEmpty ? "Starting" : engine.statusText
@@ -289,10 +290,11 @@ struct EngineStartupView: View {
     .accessibilityIdentifier("startup-progress")
   }
 
-  /// Bytes are moving: the download reports real totals and the
-  /// install is in flight. The shimmer lives only here.
+  /// Bytes are moving: a download reports real totals (the
+  /// image install, or the tools download during start).
+  /// The shimmer lives only here.
   private var isDownloading: Bool {
-    engine.phase == .installing && engine.downloadBytesTotal > 0
+    (engine.phase == .installing || engine.phase == .starting) && engine.downloadBytesTotal > 0
   }
 
   private var progressBar: some View {

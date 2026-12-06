@@ -48,6 +48,16 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 // failure (Try Again resumes the install) from a boot failure.
 @property (nonatomic, readonly, nullable) NSString *lastFailureReason;
 @property (nonatomic, readonly) BOOL lastFailureWasInstall;
+// YES when the failure was delivering the tools (the host
+// download of boot.sh / tools.tar.xz, or the guest never
+// receiving them): the startup window titles it "Couldn't
+// download the tools" and Try Again re-enters delivery.
+@property (nonatomic, readonly) BOOL lastFailureWasTools;
+// Real byte counts while the tools download host-side;
+// zero outside that stage. The startup window shows them
+// as MB progress beside the stage text.
+@property (nonatomic, readonly) long long toolsDownloadBytesReceived;
+@property (nonatomic, readonly) long long toolsDownloadBytesTotal;
 @property (nonatomic, readonly) BOOL guestCoreLinked; // NO when the engine framework did not load
 // The engine has not been loaded yet, so the executor is not
 // installed — but it CAN load on the first Start (see

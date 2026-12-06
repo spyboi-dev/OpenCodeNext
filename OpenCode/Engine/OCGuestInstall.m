@@ -911,6 +911,16 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     [OCChunkedDownload reconnectBackgroundSessionWithCompletionHandler:handler];
 }
 
++ (void)downloadFileAtURL:(NSString *)urlString
+                   toPath:(NSString *)dstPath
+                 progress:(void (^)(double))progress
+               completion:(void (^)(BOOL, NSString * _Nullable))completion {
+    [[OCChunkedDownload sharedDownload] downloadPartAtURL:urlString
+                                                   toPath:dstPath
+                                                 progress:progress
+                                               completion:completion];
+}
+
 + (void)installGuestTo:(NSString *)rootfsPath
               progress:(void (^)(double, NSString *, long long, long long, NSInteger, NSInteger))progress
             completion:(void (^)(BOOL, NSString *))completion {

@@ -96,6 +96,16 @@ extern const long long kOCGuestImageSize;     // bytes of the extracted image
               progress:(void (^ _Nullable)(double fraction, NSString *step, long long bytesReceived, long long bytesTotal, NSInteger part, NSInteger partTotal))progress
             completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
 
+// Download one file (any URL) to dstPath through the same
+// background session the image parts use: daemon-owned
+// transfer, validated resume data, progress 0..1 within the
+// file. Completion exactly once; safe from any thread.
+// OCToolsInstall uses this for boot.sh / tools.tar.xz.
++ (void)downloadFileAtURL:(NSString *)urlString
+                   toPath:(NSString *)dstPath
+                 progress:(void (^ _Nullable)(double fraction))progress
+               completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
+
 // Re-attach to the background download session after the system
 // relaunched the app for background URL events: creates the
 // session (if needed) so the daemon delivers its pending events,

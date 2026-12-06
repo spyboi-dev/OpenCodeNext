@@ -134,6 +134,23 @@ NS_ASSUME_NONNULL_BEGIN
 // display activity within the last three minutes.
 @property (nonatomic, readonly) BOOL guestShowsActivity;
 
+// Push a host file to a guest TCP listener through
+// tx-vsock-bridge (vsock 5999 -> guest 127.0.0.1:port).
+// This is how boot.sh and the tool bundle reach the guest:
+// the app downloads them itself, and the guest's receiver
+// (a perl one-liner phase 1 starts, or the boot script's
+// bundle receiver) accepts one stream and writes it to
+// disk. The guest cannot pull from the host instead:
+// SLiRP host isolation refuses host addresses, and the
+// runtime API has no guest-initiated vsock listen.
+// Connect retries for up to 60 s (the receiver may still
+// be starting); progress (sent, total) runs on a
+// background queue, completion on the main queue.
+- (void)pushFileAtPath:(NSString *)path
+     toGuestTCPPort:(uint16_t)port
+           progress:(void (^ _Nullable)(long long sent, long long total))progress
+         completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
+
 // Restart the localhost proxy with the current configured ports
 // (after the user edits them in Settings). No-op when the guest is
 // not running.

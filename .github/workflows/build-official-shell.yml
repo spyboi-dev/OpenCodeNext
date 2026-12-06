@@ -90,17 +90,29 @@ jobs:
           if grep -q "termux@termx" OpenCode/Engine/OCEngine.m; then echo "FAIL old prompt marker present"; exit 1; fi
           if grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration" | grep -q .; then echo "FAIL termux outside home migration"; grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration"; exit 1; fi
           if grep -R "termux" OpenCode/Engine --include='*.swift' --include='*.h' | grep -q .; then echo "FAIL termux in Engine Swift/headers"; exit 1; fi
-          # Boot logic lives in the boot script (fetched by
-          # phase 1 into the overlay, fixture-tested in
+          # Boot logic lives in the boot script (delivered by
+          # the host into the overlay, fixture-tested in
           # rootfs-build); the base image is the plain TermX
-          # slim fix10 (TermX pin hashes).
+          # slim fix10 (TermX pin hashes). The app downloads
+          # boot.sh + tools.tar.xz itself (OCToolsInstall,
+          # t2 pins) and pushes them to the guest over the
+          # vsock bridge; phase 1 never fetches over the
+          # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t1/boot.sh" OpenCode/Engine/OCEngine.m
+          grep -q "releases/download/t2" OpenCode/Engine/OCToolsInstall.m
+          grep -q "bf911688b4f0fd6801166a43cb1f2fcd9a578cd2fa48c162820236a5ef6c58b1" OpenCode/Engine/OCToolsInstall.m
+          grep -q "06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece" OpenCode/Engine/OCToolsInstall.m
+          grep -q "OC-RECV" OpenCode/Engine/OCEngine.m
+          grep -q "pushFileAtPath" OpenCode/Engine/KernGlue.m
+          grep -q "failBootWithReason" OpenCode/Engine/OCEngine.m
           grep -q "rootfs-termx-fix10" OpenCode/Engine/OCGuestInstall.m
           grep -q "58a52f4d6a88ea4ae7ce9d9e6aab44f97870f9b0d6c164768694590ca74d3990" OpenCode/Engine/OCGuestInstall.m
           grep -q "1d90a9d5cd5194925c495643de2732fa33544f8cd82bd589b1bb2ab3d17d0089" OpenCode/Engine/OCGuestInstall.m
           grep -q "Guest resources: memoryMiB=" OpenCode/Engine/KernGlue.m
           grep -q "budgetAvailable=" OpenCode/Engine/KernGlue.m
+          grep -q "footprint=" OpenCode/Engine/KernGlue.m
+          grep -q "phys_footprint" OpenCode/Engine/KernGlue.m
+          grep -q "Guest RAM: budget" OpenCode/Engine/KernGlue.m
           grep -q "stepping down to" OpenCode/Engine/KernGlue.m
           # Files visibility: Documents exposure, Files row, and no
           # engine data paths outside Documents (the legacy tmp
@@ -281,7 +293,7 @@ jobs:
           if otool -L "$BIN" | grep -qi "KRuntime"; then echo "FAIL: runtime framework is a load command"; exit 1; fi
           echo "--- defined engine symbols ---"
           nm "$BIN" > /tmp/symbols.txt
-          for sym in _OBJC_CLASS_$_OCEngine _OBJC_CLASS_$_OCKernGlue _OBJC_CLASS_$_OCLocalhostProxy _OBJC_CLASS_$_OCVsockBridge; do
+          for sym in _OBJC_CLASS_$_OCEngine _OBJC_CLASS_$_OCKernGlue _OBJC_CLASS_$_OCLocalhostProxy _OBJC_CLASS_$_OCVsockBridge _OBJC_CLASS_$_OCToolsInstall; do
             if grep -q "$sym" /tmp/symbols.txt; then echo "OK $sym"; else echo "FAIL missing $sym"; exit 1; fi
           done
           echo "--- bundle identity ---"

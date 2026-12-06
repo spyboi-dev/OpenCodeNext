@@ -3,6 +3,7 @@
 #import "OCServerClient.h"
 #import "OCSettings.h"
 #import "OCGuestInstall.h"
+#import "OCToolsInstall.h"
 
 #ifdef OC_KERNARIUM_LINKED
 #import "KernGlue.h"
@@ -147,6 +148,24 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 @property (nonatomic, assign) long long updateDownloadBytes;
 @property (nonatomic, copy, nullable) NSString *lastFailureReason;
 @property (nonatomic, assign) BOOL lastFailureWasInstall;
+@property (nonatomic, assign) BOOL lastFailureWasTools;
+// Real byte counts while the tools download host-side
+// (OCToolsInstall progress); zero outside that stage.
+@property (nonatomic, assign) long long toolsDownloadBytesReceived;
+@property (nonatomic, assign) long long toolsDownloadBytesTotal;
+// Boot watchdog: the last sign of boot life (a console
+// line, a PROGRESS line, a tools-push chunk). Starting
+// with 180 s of silence is a named failure, never a
+// frozen percent (2026-12-07: the startup window sat at
+// 5% with no error while the guest waited on a fetch
+// that had already failed).
+@property (nonatomic, strong, nullable) NSDate *bootActivityAt;
+@property (nonatomic, strong, nullable) NSTimer *bootWatchdogTimer;
+@property (nonatomic, strong, nullable) NSDate *bootWatchdogFailAt;
+// Tools pushes already started for this serve generation,
+// by file name, so a repeated OC-RECV line cannot push
+// twice into a one-connection receiver.
+@property (nonatomic, strong, nullable) NSMutableSet<NSString *> *toolsPushStarted;
 @property (nonatomic, assign) BOOL launchUpdateCheckInFlight;
 @property (nonatomic, assign) BOOL launchUpdateCheckStarted;
 - (void)startServeWithCompletion:(void (^)(BOOL, NSError * _Nullable))completion;
@@ -196,6 +215,23 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // shell (df597d2), so the file is the delivery now.
 - (void)checkForImageUpdateForLaunch;
 - (void)noteAutoStartFailed:(NSString *)reason;
+// The start flow after the tools gate: runtime load, boot,
+// serve. startEngineWithCompletion ensures the host tools
+// copies first, then calls this.
+- (void)startEngineAfterToolsWithCompletion:(void (^)(BOOL, NSError * _Nullable))completion;
+// Fail a boot in flight with a named reason: Error state,
+// timers stopped, generation bumped so stale callbacks
+// stand down. Tools failures wait for Try Again; other
+// boot failures keep the automatic retry.
+- (void)failBootWithReason:(NSString *)reason wasTools:(BOOL)wasTools;
+// Push one tools file to the guest receiver that asked
+// for it (an OC-RECV console line).
+- (void)pushToolsFileNamed:(NSString *)name toGuestPort:(uint16_t)port;
+// Boot watchdog tick (15 s while Starting): 180 s without
+// boot activity types the recovery lines, then fails the
+// boot by name 15 s later.
+- (void)startBootWatchdogIfNeeded;
+- (void)bootWatchdogTick;
 @end
 
 @implementation OCEngine
@@ -304,10 +340,20 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
             strongSelf2.updateAvailable = !current;
             if (!current) {
                 // Name the download honestly: the base image
-                // archive. The startup window shows this size.
-                strongSelf2.updateDownloadBytes = [OCGuestInstall fullDownloadSize];
-                [strongSelf2 appendEngineLogSync:[NSString stringWithFormat:@"Update download: base image (%lld bytes)",
-                    strongSelf2.updateDownloadBytes]];
+                // archive plus whichever tools files are
+                // stale. The startup window shows this size.
+                long long toolsBytes = [OCToolsInstall toolsDownloadBytes];
+                strongSelf2.updateDownloadBytes = [OCGuestInstall fullDownloadSize] + toolsBytes;
+                [strongSelf2 appendEngineLogSync:[NSString stringWithFormat:@"Update download: base image (%lld bytes) + tools (%lld bytes)",
+                    [OCGuestInstall fullDownloadSize], toolsBytes]];
+            } else {
+                // Tools-only staleness needs no Update gate:
+                // the start flow downloads the stale files
+                // host-side and pushes them at boot.
+                long long toolsBytes = [OCToolsInstall toolsDownloadBytes];
+                if (toolsBytes > 0) {
+                    [strongSelf2 appendEngineLogSync:[NSString stringWithFormat:@"Tools update pending: %lld bytes download at start", toolsBytes]];
+                }
             }
             [strongSelf2 appendEngineLogSync:[NSString stringWithFormat:@"Image update check: installed image is %@", current ? @"the current release" : @"an older release — update available"]];
             if (current) {
@@ -409,6 +455,124 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         [strongSelf appendEngineLogSync:@"Automatic retry: starting engine"];
         [strongSelf maybeAutoStartEngine];
     }];
+}
+
+- (void)failBootWithReason:(NSString *)reason wasTools:(BOOL)wasTools {
+    if (self.state != OCEngineStateStarting) return;
+    [self appendEngineLogSync:[NSString stringWithFormat:@"Boot failed: %@", reason]];
+    self.lastFailureReason = reason;
+    self.lastFailureWasInstall = NO;
+    self.lastFailureWasTools = wasTools;
+    [self.healthTimer invalidate];
+    self.healthTimer = nil;
+    [self.bootWatchdogTimer invalidate];
+    self.bootWatchdogTimer = nil;
+    self.bootWatchdogFailAt = nil;
+    // Bump the generation so phase-1 group sends and
+    // recovery timers from this boot stand down; Try Again
+    // starts a fresh generation.
+    self.serveGeneration++;
+    [self setState:OCEngineStateError];
+    // Tools failures wait for Try Again: re-running the
+    // same delivery automatically would loop against the
+    // same dead network. Other boot failures keep the
+    // 60 s automatic retry.
+    if (!wasTools) [self noteAutoStartFailed:reason];
+}
+
+- (void)pushToolsFileNamed:(NSString *)name toGuestPort:(uint16_t)port {
+    NSString *path = nil;
+    if ([name isEqualToString:@"boot.sh"]) path = [OCToolsInstall bootScriptPath];
+    else if ([name isEqualToString:@"tools.tar.xz"]) path = [OCToolsInstall bundlePath];
+    if (!path || port == 0) {
+        [self appendEngineLogSync:[NSString stringWithFormat:@"Tools push: ignoring OC-RECV for %@ port %u", name, port]];
+        return;
+    }
+    if (!self.toolsPushStarted) self.toolsPushStarted = [NSMutableSet set];
+    if ([self.toolsPushStarted containsObject:name]) return;
+    [self.toolsPushStarted addObject:name];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        // The tools gate verified this file before boot;
+        // missing now means storage trouble. Fail by name
+        // instead of leaving the guest waiting.
+        [self failBootWithReason:@"The tools are missing on this iPhone" wasTools:YES];
+        return;
+    }
+    BOOL isBundle = [name isEqualToString:@"tools.tar.xz"];
+    [self setServeProgress:isBundle ? 0.15 : 0.10
+                    status:isBundle ? @"Receiving tools" : @"Installing tools"];
+    self.bootActivityAt = [NSDate date];
+    __weak typeof(self) weakSelf = self;
+    [[OCKernGlue shared] pushFileAtPath:path toGuestTCPPort:port progress:^(long long sent, long long total) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.state != OCEngineStateStarting) return;
+            strongSelf.bootActivityAt = [NSDate date];
+            if (isBundle && total > 0) {
+                double fraction = (double)sent / (double)total;
+                [strongSelf setServeProgress:0.15 + 0.20 * fraction
+                                      status:[NSString stringWithFormat:@"Receiving tools · %lld MB of %lld MB",
+                                              sent / 1000000, total / 1000000]];
+            }
+        });
+    } completion:^(BOOL ok, NSString *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (ok) {
+            strongSelf.bootActivityAt = [NSDate date];
+            return;
+        }
+        // The guest receiver names this failure itself when
+        // its wait expires; the push error is logged here
+        // so the two halves of the story sit together.
+        [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"Tools push failed for %@: %@", name, error ?: @"unknown"]];
+        if (strongSelf.state == OCEngineStateStarting) {
+            [strongSelf setServeProgress:strongSelf.serveProgressValue status:@"Couldn't download the tools"];
+        }
+    }];
+}
+
+- (void)startBootWatchdogIfNeeded {
+    if (self.bootWatchdogTimer) return;
+    self.bootActivityAt = [NSDate date];
+    self.bootWatchdogFailAt = nil;
+    __weak typeof(self) weakSelf = self;
+    self.bootWatchdogTimer = [NSTimer scheduledTimerWithTimeInterval:15.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf bootWatchdogTick];
+    }];
+}
+
+- (void)bootWatchdogTick {
+    if (self.state != OCEngineStateStarting || self.serverListening) {
+        [self.bootWatchdogTimer invalidate];
+        self.bootWatchdogTimer = nil;
+        return;
+    }
+    NSDate *now = [NSDate date];
+    if (self.bootWatchdogFailAt) {
+        // Activity after the recovery lines means the boot
+        // came back to life: stand down and re-arm.
+        NSDate *typedAt = [self.bootWatchdogFailAt dateByAddingTimeInterval:-15];
+        if (self.bootActivityAt && [self.bootActivityAt compare:typedAt] == NSOrderedDescending) {
+            self.bootWatchdogFailAt = nil;
+            return;
+        }
+        if ([now compare:self.bootWatchdogFailAt] != NSOrderedAscending) {
+            BOOL toolsStage = self.serveProgressValue >= 0.10 && self.serveProgressValue < 0.90;
+            [self failBootWithReason:toolsStage ? @"The guest didn't finish installing the tools"
+                                                : @"The server didn't come up in the guest"
+                            wasTools:toolsStage];
+        }
+        return;
+    }
+    NSDate *activity = self.bootActivityAt ?: now;
+    if ([now timeIntervalSinceDate:activity] > 180) {
+        [self appendEngineLogSync:@"Boot watchdog: no boot activity for 180 s — typing recovery lines"];
+        [self scheduleServeRecoveryCheck:self.serveGeneration];
+        self.bootWatchdogFailAt = [NSDate dateWithTimeIntervalSinceNow:15];
+    }
 }
 
 - (void)maybeAutoStartEngine {
@@ -787,6 +951,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
 
 - (void)handleGuestConsoleLine:(NSString *)line {
     if (!line.length) return;
+    // Any console line is boot activity for the watchdog.
+    if (self.state == OCEngineStateStarting) self.bootActivityAt = [NSDate date];
     // Clean the line first: strip ANSI escapes, then trim. The
     // bare marker lines arrive with a bracketed-paste prefix
     // (ESC[?2004l), so the prefix checks below must run on the
@@ -898,8 +1064,61 @@ static NSString *OCEngineStripANSI(NSString *line) {
         [self appendEngineLogSync:clean];
         return;
     }
+    if ([clean hasPrefix:@"OC-RECV "]) {
+        // A guest receiver is listening for a tools file:
+        // phase 1's perl one-liner (boot.sh) or the boot
+        // script's bundle receiver. Push the host copy.
+        NSArray<NSString *> *parts = [clean componentsSeparatedByString:@" "];
+        if (parts.count >= 3) {
+            [self pushToolsFileNamed:parts[1] toGuestPort:(uint16_t)[parts[2] intValue]];
+        }
+        return;
+    }
     if ([clean hasPrefix:@"ERROR "]) {
-        [self setServeProgress:self.serveProgressValue status:clean];
+        // A guest ERROR line during boot is fatal: the boot
+        // script prints it and exits, so waiting longer
+        // only freezes the startup percent (2026-12-07:
+        // the fetch failed in the guest, the window sat at
+        // 5% with no named error). Name the failure and
+        // stop. After the server is listening, ERROR lines
+        // stay status text (a TUI or tool complaint is not
+        // a boot failure).
+        if (self.state == OCEngineStateStarting && !self.serverListening) {
+            NSString *body = [clean substringFromIndex:6];
+            BOOL tools = [body containsString:@"tools"] || [body containsString:@"packages"] ||
+                         [body containsString:@"boot script"] || [body containsString:@"socat"] ||
+                         [body containsString:@"vsock proxies"];
+            // "Couldn't download the tools — the guest
+            // didn't receive them. Tap Try Again": the
+            // detail after the dash is the reason; the
+            // Try Again tail is the button's job, not
+            // text. "The tools download is damaged — tap
+            // Try Again" has no detail after the dash, so
+            // the head is the reason.
+            NSString *reason = body;
+            NSRange dash = [body rangeOfString:@" — "];
+            if (dash.location != NSNotFound) {
+                NSString *tail = [body substringFromIndex:dash.location + dash.length];
+                reason = [tail.lowercaseString hasPrefix:@"tap try again"]
+                    ? [body substringToIndex:dash.location] : tail;
+            }
+            for (NSString *suffix in @[@" and tap Try Again", @" — tap Try Again", @" Tap Try Again", @". Tap Try Again", @" tap Try Again"]) {
+                if ([reason hasSuffix:suffix]) reason = [reason substringToIndex:reason.length - suffix.length];
+            }
+            if (reason.length) {
+                reason = [[[reason substringToIndex:1] uppercaseString] stringByAppendingString:[reason substringFromIndex:1]];
+            }
+            if ([body isEqualToString:@"boot script missing"]) {
+                reason = @"The boot script didn't reach the guest";
+                tools = YES;
+            }
+            if ([body isEqualToString:@"Server did not start"]) {
+                reason = @"The server didn't start in the guest";
+            }
+            [self failBootWithReason:reason.length ? reason : body wasTools:tools];
+        } else {
+            [self setServeProgress:self.serveProgressValue status:clean];
+        }
         return;
     }
 }
@@ -1012,24 +1231,58 @@ static NSString *OCEngineStripANSI(NSString *line) {
             stringByAppendingPathComponent:kOCGuestImageName];
 #endif
     __weak typeof(self) weakSelf = self;
-    [OCGuestInstall installGuestTo:imagePath progress:progress completion:^(BOOL ok, NSString *error) {
+    // The image is 85% of setup; the host-side tools download
+    // (boot.sh + tools.tar.xz) is the rest, so the startup
+    // percent keeps moving through both downloads.
+    void (^imageProgress)(double, NSString *, long long, long long, NSInteger, NSInteger) =
+        ^(double fraction, NSString *step, long long received, long long total, NSInteger part, NSInteger partTotal) {
+            if (progress) progress(fraction * 0.85, step, received, total, part, partTotal);
+        };
+    [OCGuestInstall installGuestTo:imagePath progress:imageProgress completion:^(BOOL ok, NSString *error) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
-        @synchronized (strongSelf) { strongSelf.setupInFlight = NO; }
         if (ok) {
-            strongSelf.lastFailureReason = nil;
-            strongSelf.lastFailureWasInstall = NO;
-            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kGuestImageInstalled];
-            // The new image is the current release: the update is
-            // done, so clear the flag BEFORE the state flips to
-            // Installed — the observer auto-starts from there, and
-            // a still-set flag would hold the fresh install.
-            self.updateAvailable = NO;
-            self.updateDownloadBytes = 0;
-            [strongSelf appendEngineLogSync:@"First-launch setup done: guest image downloaded and verified"];
-            [strongSelf setState:OCEngineStateInstalled];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
+            // Image in place: download the tools host-side
+            // before setup completes, so the first boot
+            // never needs the guest's network for them.
+            [OCToolsInstall ensureToolsWithProgress:^(double fraction, NSString *step, long long received, long long total) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    strongSelf.toolsDownloadBytesReceived = received;
+                    strongSelf.toolsDownloadBytesTotal = total;
+                    if (progress) progress(0.85 + 0.15 * fraction, step, received, total, 0, 0);
+                });
+            } completion:^(BOOL toolsOk, NSString *toolsError) {
+                @synchronized (strongSelf) { strongSelf.setupInFlight = NO; }
+                strongSelf.toolsDownloadBytesReceived = 0;
+                strongSelf.toolsDownloadBytesTotal = 0;
+                if (toolsOk) {
+                    strongSelf.lastFailureReason = nil;
+                    strongSelf.lastFailureWasInstall = NO;
+                    strongSelf.lastFailureWasTools = NO;
+                    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kGuestImageInstalled];
+                    // The new image is the current release: the update is
+                    // done, so clear the flag BEFORE the state flips to
+                    // Installed — the observer auto-starts from there, and
+                    // a still-set flag would hold the fresh install.
+                    strongSelf.updateAvailable = NO;
+                    strongSelf.updateDownloadBytes = 0;
+                    [strongSelf appendEngineLogSync:@"First-launch setup done: guest image and tools downloaded and verified"];
+                    [strongSelf setState:OCEngineStateInstalled];
+                    dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
+                } else {
+                    [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"First-launch setup failed at tools: %@", toolsError ?: @"unknown"]];
+                    strongSelf.lastFailureReason = toolsError ?: @"The tools couldn't be downloaded. Try again";
+                    // Try Again re-enters setup (the image
+                    // stage fast-paths) and retries delivery.
+                    strongSelf.lastFailureWasInstall = YES;
+                    strongSelf.lastFailureWasTools = YES;
+                    [strongSelf setState:OCEngineStateError];
+                    NSError *e = [OCEngine setupErrorWithCode:7 message:toolsError ?: @"Tools download failed"];
+                    dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
+                }
+            }];
         } else {
+            @synchronized (strongSelf) { strongSelf.setupInFlight = NO; }
             // Backstop: the installer's own in-flight guard can
             // still answer "install already in progress" if a
             // second install was started out of band. That is not
@@ -1068,6 +1321,49 @@ static NSString *OCEngineStripANSI(NSString *line) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
         return;
     }
+    // Tools gate: the host copies of boot.sh + tools.tar.xz
+    // must be current before any boot, because the guest
+    // receives them from the host at boot and never fetches
+    // them over its own network (2026-12-07: the guest-side
+    // fetch died on DNS seconds after the login prompt).
+    // Current tools make this a fingerprint check; stale
+    // tools download here, with MB progress on the startup
+    // window, before the guest boots.
+    if ([OCToolsInstall toolsCurrent]) {
+        [self startEngineAfterToolsWithCompletion:completion];
+        return;
+    }
+    [self appendEngineLogSync:@"Tools download needed before start"];
+    self.lastFailureReason = nil;
+    self.lastFailureWasTools = NO;
+    [self setState:OCEngineStateStarting];
+    [self setServeProgress:0.02 status:@"Downloading tools"];
+    __weak typeof(self) weakSelf = self;
+    [OCToolsInstall ensureToolsWithProgress:^(double fraction, NSString *step, long long received, long long total) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.toolsDownloadBytesReceived = received;
+            strongSelf.toolsDownloadBytesTotal = total;
+            [strongSelf setServeProgress:0.02 + 0.10 * fraction status:step];
+        });
+    } completion:^(BOOL toolsOk, NSString *toolsError) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.toolsDownloadBytesReceived = 0;
+        strongSelf.toolsDownloadBytesTotal = 0;
+        if (toolsOk) {
+            [strongSelf startEngineAfterToolsWithCompletion:completion];
+        } else {
+            [strongSelf failBootWithReason:toolsError ?: @"The tools couldn't be downloaded" wasTools:YES];
+            NSError *e = [NSError errorWithDomain:@"OCEngine" code:8
+                                         userInfo:@{NSLocalizedDescriptionKey: toolsError ?: @"Tools download failed"}];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
+        }
+    }];
+}
+
+- (void)startEngineAfterToolsWithCompletion:(void (^)(BOOL, NSError * _Nullable))completion {
 #ifdef OC_KERNARIUM_LINKED
     // Lazy runtime load: the framework is dlopen'd here, on the
     // first real start — never at app launch, so a framework that
@@ -1103,6 +1399,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     if (![OCKernGlue shared].booted) {
         [self setState:OCEngineStateStarting];
         [self setServeProgress:0.05 status:@"Starting…"];
+        [self startBootWatchdogIfNeeded];
         [self appendEngineLogSync:@"Guest boot started"];
         // A fresh boot means a fresh console: the shell prompt
         // sighting from any earlier boot is stale, so phase 1
@@ -1164,7 +1461,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.phase1Complete = NO;
     self.serveRecoverySent = NO;
     self.postServeBootstrapSent = NO;
+    self.toolsPushStarted = [NSMutableSet set];
+    self.lastFailureWasTools = NO;
     [self setState:OCEngineStateStarting];
+    [self startBootWatchdogIfNeeded];
     [self setServeProgress:0.05 status:@"Starting terminal..."];
     [self appendEngineLogSync:@"Serve launch started"];
     // The phase 1 lines are built fresh in sendPhase1IfPending
@@ -1239,6 +1539,9 @@ static NSString *OCEngineStripANSI(NSString *line) {
         if (!watchdogSelf.phase1Pending || watchdogSelf.phase1Sent) return;
         watchdogSelf.phase1Pending = NO;
         [watchdogSelf appendEngineLog:@"ERROR: no shell prompt on the guest console after 30 s — the guest is at a login prompt, so the bootstrap was not sent"];
+        // The guest never reached a shell: a named failure,
+        // not a frozen percent.
+        [watchdogSelf failBootWithReason:@"The guest didn't reach a shell prompt" wasTools:NO];
     });
     dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
 #else
@@ -1393,7 +1696,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     return groups;
 }
 
-// Phase 1: short typed lines that fetch (when stale) and
+// Phase 1: short typed lines that receive (when stale) and
 // invoke the boot script. All boot logic — the first-boot
 // tool install, home migration, config migration, the
 // service config, the serve launch and its listening check
@@ -1403,7 +1706,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // is busy with a slow line: device logs 2026-12-06 show
 // the mkdir/config group and the serve launch swallowed, so
 // the server never started. Each line here stays under 256
-// bytes and groups are prompt-awaited, so a slow fetch
+// bytes and groups are prompt-awaited, so a slow receive
 // cannot swallow the invocation behind it. Typed at the
 // autologin shell (serial console ttyS0) after the shell
 // prompt ("termx@iphone"); typing before the prompt eats
@@ -1411,7 +1714,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // can wait until the server is healthy — the tools check,
 // the socat tuning swap, app.py, the PERF probes — lives in
 // postServeBootstrap, delivered as a file. CI asserts each
-// line stays under 256 bytes, the total under 640, and the
+// line stays under 256 bytes, groups under 512, and the
 // payload parses with bash -n
 // (scripts/check-engine-bootstrap.py).
 //
@@ -1425,23 +1728,33 @@ static NSString *OCEngineStripANSI(NSString *line) {
     NSString *quotedPw = [pw stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
     // The base image is the plain TermX slim image and carries
     // no boot script; the script lives in the overlay at
-    // /usr/local/bin/opencode-boot.sh, fetched once from the
-    // t1 release. The hash compare doubles as the version and
-    // integrity check: a current script needs no network, so
-    // later boots work offline, and a stale or missing one is
-    // re-fetched. The fetched copy replaces the live script
-    // only after its hash verifies, so a failed fetch never
-    // breaks a working boot. Script-only fixes ship as a new
-    // release tag (t2, ...) and a new pin here.
-    NSString *hash = @"3b26824547c79dd9bb0389e97491d2c9ead1946afa2bfd3cb6182a23ee2c9d70";
+    // /usr/local/bin/opencode-boot.sh. The app downloads it
+    // host-side (OCToolsInstall, pinned hash below) and pushes
+    // it to the guest over the vsock bridge when the overlay
+    // copy is missing or stale: phase 1 starts a one-connection
+    // perl receiver on guest port 4097, echoes OC-RECV, and
+    // the host pushes the bytes (see pushToolsFileNamed). The
+    // guest never fetches the script over its own network —
+    // 2026-12-07 the guest-side GitHub fetch ran ~1 s after
+    // the login prompt, before DNS settled, and the boot died
+    // silently. The hash compare doubles as the version and
+    // integrity check: a current script needs no transfer, so
+    // later boots work offline, and the received copy replaces
+    // the live script only after its hash verifies. Script
+    // fixes ship as a new release tag and a new pin in
+    // OCToolsInstall.
     return @[
         @"stty -echo\n",
         [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
         @"stty echo\n",
-        [NSString stringWithFormat:@"cd /usr/local/bin;H=%@\n", hash],
-        @"[ \"$(sha256sum opencode-boot.sh 2>/dev/null|cut -d' ' -f1)\" = $H ]||sudo curl -fsSL https://github.com/spyboi-dev/opencode-ios/releases/download/t1/boot.sh -o opencode-boot.sh.new\n",
-        @"[ -f opencode-boot.sh.new ]&&{ [ \"$(sha256sum opencode-boot.sh.new|cut -d' ' -f1)\" = $H ]&&sudo mv opencode-boot.sh.new opencode-boot.sh||sudo rm -f opencode-boot.sh.new; };sudo chmod +x opencode-boot.sh;:\n",
-        @"[ -x opencode-boot.sh ]&&./opencode-boot.sh||echo \"ERROR boot script missing\"\n",
+        [NSString stringWithFormat:@"cd /usr/local/bin;H=%@;R=0\n", kOCBootScriptSHA256],
+        @"[ \"$(sha256sum opencode-boot.sh 2>/dev/null|cut -d' ' -f1)\" = $H ]||R=1\n",
+        @"[ $R = 1 ]&&perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>4097,Listen=>1,ReuseAddr=>1)or die;$c=$s->accept;open(F,\">\",\"/tmp/boot.sh.new\")or die;binmode F;while(sysread($c,$b,65536)){syswrite(F,$b)}close F' &\n",
+        @"[ $R = 1 ]&&echo OC-RECV boot.sh 4097\n",
+        @"[ $R = 1 ]&&for i in $(seq 90);do [ \"$(sha256sum /tmp/boot.sh.new 2>/dev/null|cut -d' ' -f1)\" = $H ]&&break;sleep 2;done\n",
+        @"[ $R = 1 ]&&{ [ \"$(sha256sum /tmp/boot.sh.new 2>/dev/null|cut -d' ' -f1)\" = $H ]&&sudo mv /tmp/boot.sh.new opencode-boot.sh&&R=0||echo \"ERROR Couldn't download the tools — the guest didn't receive the boot script\"; }\n",
+        @"sudo chmod +x opencode-boot.sh 2>/dev/null;:\n",
+        @"[ $R = 0 ]&&./opencode-boot.sh||echo \"ERROR boot script missing\"\n",
     ];
 }
 
@@ -1836,6 +2149,11 @@ static NSString *OCEngineStripANSI(NSString *line) {
 - (void)stopEngine {
     [self.healthTimer invalidate];
     self.healthTimer = nil;
+    [self.bootWatchdogTimer invalidate];
+    self.bootWatchdogTimer = nil;
+    self.bootWatchdogFailAt = nil;
+    self.toolsDownloadBytesReceived = 0;
+    self.toolsDownloadBytesTotal = 0;
     // A stop means a start is being driven explicitly (health
     // restart): cancel any pending automatic retry.
     [self.autoStartRetryTimer invalidate];

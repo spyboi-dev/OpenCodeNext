@@ -5,10 +5,14 @@ Extracts every bootstrap shell payload from the ObjC string
 literals (phase 1 lines in order, the post-serve script, the
 diagnostics script, the terminal script), parses each with
 bash -n, and asserts the phase 1 typed payload stays tiny:
-each line under 256 bytes, under 640 total, with the password
-export bracketed by stty -echo / stty echo in one group. All
-boot logic lives in the boot script; phase 1 only fetches it
-(when the overlay copy is stale, hash-checked) and invokes it.
+each line under 256 bytes, groups under 512, under 1024
+total, with the password export bracketed by stty -echo /
+stty echo in one group. All boot logic lives in the boot
+script; phase 1 only receives it from the host when the
+overlay copy is stale (hash-checked; the guest never
+fetches over its own network — 2026-12-07 the guest-side
+fetch died on DNS seconds after the login prompt) and
+invokes it.
 Typed multi-line scripts lost whole groups on the serial
 console twice (f114063: ~3 KB typed, bytes dropped while the
 shell blocked; 2026-12-06: prompt-awaited groups still
@@ -87,8 +91,13 @@ def main() -> None:
 
     total = len(phase1_payload.encode())
     print(f"phase1 typed payload: {total} bytes, {len(phase1)} lines")
-    if total >= 640:
-        print(f"FAIL: phase1 payload is {total} bytes, at or over the 640 byte budget (boot logic belongs in the boot script)")
+    # 1024 total: the host-receive lines (perl receiver,
+    # OC-RECV, hash wait) replaced the one-line curl fetch.
+    # The load-bearing guards are per-line <256 and
+    # prompt-awaited groups <=512 below; the total cap
+    # keeps boot logic from creeping back into phase 1.
+    if total >= 1024:
+        print(f"FAIL: phase1 payload is {total} bytes, at or over the 1024 byte budget (boot logic belongs in the boot script)")
         sys.exit(1)
     for line in phase1:
         if len(fill(line).encode()) >= 256:
@@ -98,17 +107,22 @@ def main() -> None:
     if "opencode-boot.sh" not in phase1_payload:
         print("FAIL: phase1 does not invoke opencode-boot.sh")
         sys.exit(1)
-    # The overlay copy wins: the hash compare runs before any
-    # fetch, so a current script boots offline; the fetch is
-    # hash-verified before it replaces the live script.
-    for needle in ("sha256sum opencode-boot.sh", "curl -fsSL", "releases/download/t1/boot.sh", "sha256sum opencode-boot.sh.new", "opencode-boot.sh.new"):
+    # The overlay copy wins: the hash compare runs before the
+    # receiver starts, so a current script boots offline; the
+    # received copy is hash-verified before it replaces the
+    # live script. The guest never fetches over its own
+    # network: no URL may appear in phase 1.
+    for needle in ("sha256sum opencode-boot.sh", "LocalPort=>4097", "OC-RECV boot.sh 4097", "sha256sum /tmp/boot.sh.new", "/tmp/boot.sh.new"):
         if needle not in phase1_payload:
-            print(f"FAIL: phase1 missing {needle!r} (overlay-first fetch with hash verify)")
+            print(f"FAIL: phase1 missing {needle!r} (overlay-first host receive with hash verify)")
             sys.exit(1)
-    if phase1_payload.index("sha256sum opencode-boot.sh") > phase1_payload.index("curl -fsSL"):
-        print("FAIL: phase1 fetches before checking the overlay copy (offline boot would break)")
+    if "github.com" in phase1_payload or "curl" in phase1_payload:
+        print("FAIL: phase1 fetches over the guest network (the host delivers the script; guest DNS at boot is the 2026-12-07 failure)")
         sys.exit(1)
-    print("OK phase1 prefers the overlay boot script, fetches hash-verified when stale")
+    if phase1_payload.index("sha256sum opencode-boot.sh") > phase1_payload.index("LocalPort=>4097"):
+        print("FAIL: phase1 starts the receiver before checking the overlay copy (offline boot would break)")
+        sys.exit(1)
+    print("OK phase1 prefers the overlay boot script, receives hash-verified from the host when stale")
 
     groups: list[str] = []
     current = ""

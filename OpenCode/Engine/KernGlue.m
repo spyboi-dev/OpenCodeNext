@@ -11,7 +11,11 @@
 #import <mach/mach.h>
 #import <os/proc.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <limits.h>
+#import <poll.h>
+#import <sys/socket.h>
+#import <unistd.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
@@ -21,14 +25,23 @@
 // not as a function-pointer type.
 typedef const kernarium_runtime_api *(*OCKernariumGetApi)(void);
 
-// The Linux guest's RAM is decided by the device, TermX-style
-// (KernEngine.m TXComputeGuestMemoryMiB): physical RAM minus a
-// 1 GiB reserve for iOS and the app itself, rounded down to
-// the runtime's admitted 64 MiB steps, capped by the process
-// address-space measurement and by the runtime's own ceiling
-// (min(9152 MiB window, physical RAM), stepped; see
-// guest_memory_budget.hpp process_guest_memory_ceiling_mib).
-// Floor 1024 MiB. vCPUs scale with the host, clamped to 2..4:
+// The Linux guest's RAM is decided by the device from the
+// process's own memory budget: os_proc_available_memory()
+// plus the current footprint is the total the process may
+// hold; the guest gets what is left after the runtime
+// engine's bytes and a reserve for the app and GPU growth,
+// rounded down to the runtime's admitted 64 MiB steps,
+// capped by the process address-space measurement and by
+// the runtime's own ceiling (min(9152 MiB window, physical
+// RAM), stepped; see guest_memory_budget.hpp
+// process_guest_memory_ceiling_mib). The runtime's GPU
+// budget plan then double-checks the choice: a size the
+// plan calls short of its floor steps down until it
+// clears. Floor 1024 MiB. (96e29b7 sized from physical
+// RAM alone and picked 4608 MiB against a 4011 MiB budget
+// on the user's phone; the arithmetic below is the fix,
+// and the boot log prints every input.) vCPUs scale with
+// the host, clamped to 2..4:
 // with 2, serve alone saturated both cores (119-136% CPU)
 // while the TUI and tool shells queued behind it, and simple
 // chat requests timed out. The host has 6 cores, so 4 guest
@@ -36,7 +49,25 @@ typedef const kernarium_runtime_api *(*OCKernariumGetApi)(void);
 // feeds plan_gpu_budget, whose gadget cache cap follows the
 // vCPU count.
 static const uint32_t kGuestMemoryFloorMiB = 1024;
-static const uint64_t kGuestMemoryReserveBytes = 1ULL << 30;
+// Reserve for the app's own growth (UI, GPU surfaces) beyond
+// the engine bytes the runtime plan reports. The plan's
+// short-of-floor check is the second guard, so the reserve
+// covers app-side spikes, not the whole safety margin.
+static const uint64_t kGuestMemoryReserveBytes = 512ULL << 20;
+
+// The process's current memory footprint (phys_footprint
+// via task_info). os_proc_available_memory() reports what
+// is left under the process limit; budget + footprint is
+// the total the process may hold, which is the number the
+// guest size must fit inside.
+static uint64_t OCPhysFootprintBytes(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (uint64_t)info.phys_footprint;
+    }
+    return 0;
+}
 
 // The native kernel window the runtime must reserve for a
 // guest of guestBytes: the RAM, an auxiliary allowance of the
@@ -131,15 +162,30 @@ static uint32_t OCGuestMemoryCeilingMiB(uint64_t physicalMiB) {
     return (uint32_t)(512 + (top - 512) / 64 * 64);
 }
 
-// Device-decided guest RAM: physical RAM minus the 1 GiB
-// reserve, capped by the address-space measurement and the
-// runtime ceiling, floored at 1024 MiB. Logs the inputs so
-// the choice is auditable from engine.log.
-static uint32_t OCComputeGuestMemoryMiB(uint64_t *outBudgetAvailable, uint32_t *outCeilingMiB) {
+// Device-decided guest RAM. The process may hold
+// budgetAvailable + footprint bytes in total; the guest
+// must satisfy guest + engineBytes + reserve <= that
+// total, so the guest gets the remainder, rounded down
+// to an admitted 64 MiB step, capped by the
+// address-space measurement and the runtime ceiling,
+// floored at 1024 MiB. engineBytes comes from the
+// runtime's GPU budget plan (the gadget cache follows
+// the vCPU count, so the plan's engine bytes do not
+// depend on the guest size being chosen). Every input
+// is logged at the call site so the choice is auditable
+// from engine.log.
+static uint32_t OCComputeGuestMemoryMiB(uint64_t engineBytes,
+                                        uint64_t *outBudgetAvailable,
+                                        uint64_t *outFootprint,
+                                        uint32_t *outCeilingMiB,
+                                        uint32_t *outAddressCapMiB) {
     uint64_t physicalMiB = [NSProcessInfo processInfo].physicalMemory >> 20;
     uint32_t ceilingMiB = OCGuestMemoryCeilingMiB(physicalMiB);
     uint64_t budgetAvailable = (uint64_t)os_proc_available_memory();
-    uint64_t guestMiB = physicalMiB > 1024 ? physicalMiB - 1024 : 0;
+    uint64_t footprint = OCPhysFootprintBytes();
+    uint64_t total = budgetAvailable + footprint;
+    uint64_t committed = engineBytes + kGuestMemoryReserveBytes;
+    uint64_t guestMiB = total > committed ? (total - committed) >> 20 : 0;
     guestMiB = (guestMiB / 64) * 64;
     if (guestMiB > ceilingMiB) guestMiB = ceilingMiB;
     uint32_t capMiB = OCAddressSpaceGuestMemoryCapMiB();
@@ -151,9 +197,19 @@ static uint32_t OCComputeGuestMemoryMiB(uint64_t *outBudgetAvailable, uint32_t *
             guestMiB = capMiB;
         }
     }
-    if (guestMiB < kGuestMemoryFloorMiB && capMiB != 0) guestMiB = kGuestMemoryFloorMiB;
+    if (guestMiB < kGuestMemoryFloorMiB && capMiB != 0) {
+        // The floor overrides the arithmetic: the guest
+        // cannot run smaller, and the runtime's refusal
+        // step-down is the backstop if even the floor
+        // does not fit.
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest RAM: budget arithmetic gives %llu MiB, below the %u MiB floor — using the floor",
+            (unsigned long long)guestMiB, kGuestMemoryFloorMiB]];
+        guestMiB = kGuestMemoryFloorMiB;
+    }
     if (outBudgetAvailable) *outBudgetAvailable = budgetAvailable;
+    if (outFootprint) *outFootprint = footprint;
     if (outCeilingMiB) *outCeilingMiB = ceilingMiB;
+    if (outAddressCapMiB) *outAddressCapMiB = capMiB;
     return (uint32_t)guestMiB;
 }
 
@@ -830,31 +886,59 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     [self startBridges];
     // Guest RAM is decided by the device at each boot; a
     // step-down retry keeps its lowered size instead of
-    // re-measuring back up. Then the runtime says whether the
-    // process is likely to be killed for the size we ask for.
+    // re-measuring back up. The runtime's GPU budget plan
+    // supplies the engine bytes for the sizing arithmetic
+    // and then double-checks the chosen size: a size the
+    // plan calls short of its floor steps down until it
+    // clears, so the guest never asks for memory the
+    // process limit cannot hold.
     uint64_t budgetAvailable = 0;
+    uint64_t footprint = 0;
     uint32_t ceilingMiB = 0;
-    if (_memoryStepDowns == 0) {
-        _bootMemoryMiB = OCComputeGuestMemoryMiB(&budgetAvailable, &ceilingMiB);
-    } else {
-        budgetAvailable = (uint64_t)os_proc_available_memory();
-        ceilingMiB = OCGuestMemoryCeilingMiB([NSProcessInfo processInfo].physicalMemory >> 20);
-    }
+    uint32_t addressCapMiB = UINT32_MAX;
+    uint32_t guestCPUs = OCGuestCPUCount();
     kernarium_runtime_gpu_budget budget;
     memset(&budget, 0, sizeof(budget));
     budget.struct_size = (uint32_t)sizeof(budget);
-    uint32_t guestCPUs = OCGuestCPUCount();
+    if (_api->plan_gpu_budget) {
+        _api->plan_gpu_budget(kGuestMemoryFloorMiB, guestCPUs, 0, 0, 0, &budget);
+    }
+    if (_memoryStepDowns == 0) {
+        _bootMemoryMiB = OCComputeGuestMemoryMiB(budget.engine_bytes, &budgetAvailable, &footprint, &ceilingMiB, &addressCapMiB);
+    } else {
+        budgetAvailable = (uint64_t)os_proc_available_memory();
+        footprint = OCPhysFootprintBytes();
+        ceilingMiB = OCGuestMemoryCeilingMiB([NSProcessInfo processInfo].physicalMemory >> 20);
+    }
     if (_api->plan_gpu_budget) {
         _api->plan_gpu_budget(_bootMemoryMiB, guestCPUs, 0, 0, 0, &budget);
+        NSUInteger planSteps = 0;
+        while (budget.short_of_floor && _bootMemoryMiB > kGuestMemoryFloorMiB && planSteps < 4) {
+            _bootMemoryMiB -= 256;
+            planSteps++;
+            _api->plan_gpu_budget(_bootMemoryMiB, guestCPUs, 0, 0, 0, &budget);
+        }
+        if (planSteps > 0) {
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest RAM: budget plan short of floor — stepped down to %u MiB", _bootMemoryMiB]];
+        }
         if (budget.short_of_floor) {
             [[OCEngine shared] appendEngineLogSync:@"Warning: low memory headroom for the guest — booting anyway"];
         }
     }
-    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest resources: memoryMiB=%u budgetAvailable=%llu reserve=%llu ceiling=%u vCPUs=%u engineBytes=%llu shortOfFloor=%d",
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest RAM: budget %llu + footprint %llu - engine %llu - reserve %llu = %llu available -> %u MiB",
+        (unsigned long long)budgetAvailable,
+        (unsigned long long)footprint,
+        (unsigned long long)budget.engine_bytes,
+        (unsigned long long)kGuestMemoryReserveBytes,
+        (unsigned long long)(budgetAvailable + footprint > budget.engine_bytes + kGuestMemoryReserveBytes
+            ? budgetAvailable + footprint - budget.engine_bytes - kGuestMemoryReserveBytes : 0),
+        _bootMemoryMiB]];
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest resources: memoryMiB=%u budgetAvailable=%llu footprint=%llu reserve=%llu ceiling=%u addressCap=%u vCPUs=%u engineBytes=%llu shortOfFloor=%d",
         _bootMemoryMiB,
         (unsigned long long)budgetAvailable,
+        (unsigned long long)footprint,
         (unsigned long long)kGuestMemoryReserveBytes,
-        ceilingMiB, guestCPUs,
+        ceilingMiB, addressCapMiB, guestCPUs,
         (unsigned long long)budget.engine_bytes,
         budget.short_of_floor ? 1 : 0]];
     _api->set_console_output_callback(ConsoleOutput, (__bridge void *)self);
@@ -1131,6 +1215,145 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     _serverBridge = nil;
     [_appBridge stop];
     _appBridge = nil;
+}
+
+// One push attempt: connect vsock 5999, send the 2-byte
+// guest TCP port, and probe for the bridge's refusal.
+// tx-vsock-bridge closes the vsock stream at once when
+// the guest TCP connect fails, and the file receiver
+// never sends bytes back, so an immediate EOF means
+// "receiver not listening yet" and silence means the
+// guest accepted. Returns a connected fd ready for the
+// file bytes, or -1 with *refused set when the guest
+// side refused (retryable) vs a hard failure.
+- (int)connectGuestTCPPort:(uint16_t)port refused:(BOOL *)refused {
+    *refused = NO;
+    int fd = _api->connect_vsock(5999, 2000);
+    if (fd < 0) {
+        *refused = YES;
+        return -1;
+    }
+    uint8_t header[2] = { (uint8_t)(port >> 8), (uint8_t)(port & 0xff) };
+    ssize_t sent = write(fd, header, 2);
+    if (sent != 2) {
+        close(fd);
+        *refused = YES;
+        return -1;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int ready = poll(&pfd, 1, 300);
+    if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+        char probe;
+        ssize_t n = read(fd, &probe, 1);
+        if (n <= 0) {
+            close(fd);
+            *refused = YES;
+            return -1;
+        }
+        // The receiver never sends; a byte here is a
+        // protocol surprise, but the stream is live.
+    }
+    return fd;
+}
+
+- (void)pushFileAtPath:(NSString *)path
+     toGuestTCPPort:(uint16_t)port
+           progress:(void (^)(long long, long long))progress
+         completion:(void (^)(BOOL, NSString * _Nullable))completion {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        typeof(self) strongSelf = weakSelf;
+        void (^finish)(BOOL, NSString *) = ^(BOOL ok, NSString *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok, error); });
+        };
+        if (!strongSelf || !strongSelf->_api || !strongSelf->_api->connect_vsock) {
+            finish(NO, @"the guest bridge is not available");
+            return;
+        }
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        if (!file || !attrs) {
+            finish(NO, @"the file to send is missing");
+            return;
+        }
+        long long total = (long long)[attrs fileSize];
+        NSString *name = path.lastPathComponent;
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ %lld bytes to guest port %u", name, total, port]];
+        NSDate *started = [NSDate date];
+
+        int fd = -1;
+        NSDate *connectDeadline = [NSDate dateWithTimeIntervalSinceNow:60];
+        while ([[NSDate date] compare:connectDeadline] == NSOrderedAscending) {
+            BOOL refused = NO;
+            fd = [strongSelf connectGuestTCPPort:port refused:&refused];
+            if (fd >= 0) break;
+            if (!refused) break;
+            [NSThread sleepForTimeInterval:1.0];
+        }
+        if (fd < 0) {
+            [file closeFile];
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ — guest receiver on port %u never accepted", name, port]];
+            finish(NO, @"the guest didn't accept the tools");
+            return;
+        }
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        long long sentTotal = 0;
+        BOOL failed = NO;
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:300];
+        while (!failed) {
+            @autoreleasepool {
+                NSData *chunk = [file readDataOfLength:65536];
+                if (chunk.length == 0) break;
+                const uint8_t *bytes = chunk.bytes;
+                NSUInteger offset = 0;
+                while (offset < chunk.length) {
+                    if ([[NSDate date] compare:deadline] != NSOrderedAscending) { failed = YES; break; }
+                    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+                    int ready = poll(&pfd, 1, 10000);
+                    if (ready <= 0) { failed = YES; break; }
+                    ssize_t n = write(fd, bytes + offset, chunk.length - offset);
+                    if (n > 0) {
+                        offset += (NSUInteger)n;
+                        sentTotal += n;
+                    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                        continue;
+                    } else {
+                        failed = YES;
+                        break;
+                    }
+                }
+                if (progress && !failed) progress(sentTotal, total);
+            }
+        }
+        [file closeFile];
+        if (failed) {
+            close(fd);
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ failed at %lld of %lld bytes", name, sentTotal, total]];
+            finish(NO, @"the tools transfer to the guest failed");
+            return;
+        }
+        // Half-close: the receiver sees EOF, finishes the
+        // file, and closes; drain until the bridge reports
+        // the guest's close so a truncated stream cannot
+        // read as delivered.
+        shutdown(fd, SHUT_WR);
+        NSDate *drainDeadline = [NSDate dateWithTimeIntervalSinceNow:30];
+        while ([[NSDate date] compare:drainDeadline] == NSOrderedAscending) {
+            struct pollfd pfd = { .fd = fd, .events = POLLIN };
+            int ready = poll(&pfd, 1, 1000);
+            if (ready > 0) {
+                char buf[4096];
+                ssize_t n = read(fd, buf, sizeof(buf));
+                if (n <= 0) break;
+            }
+        }
+        close(fd);
+        NSTimeInterval ms = [[NSDate date] timeIntervalSinceDate:started] * 1000;
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ delivered in %.0f ms", name, ms]];
+        finish(YES, nil);
+    });
 }
 
 // Restart the localhost proxy with the current configured ports

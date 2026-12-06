@@ -65,6 +65,14 @@ final class EngineHost: ObservableObject {
         if self.phase == .starting || self.phase == .installing {
           self.progress = progress
           if let status, !status.isEmpty { self.statusText = status }
+          // The tools download reports its bytes through the
+          // engine while starting; surface them so the
+          // startup window shows MB progress, not a bare
+          // percent.
+          if self.phase == .starting {
+            self.downloadBytesReceived = self.engine.toolsDownloadBytesReceived
+            self.downloadBytesTotal = self.engine.toolsDownloadBytesTotal
+          }
         }
       }
     }
@@ -129,6 +137,11 @@ final class EngineHost: ObservableObject {
   /// furthest verified stage instead of booting into the same
   /// failure.
   var lastFailureWasInstall: Bool { engine.lastFailureWasInstall }
+
+  /// Whether the failure on screen was delivering the tools:
+  /// the startup window titles it "Couldn't download the
+  /// tools" and Try Again re-enters delivery.
+  var lastFailureWasTools: Bool { engine.lastFailureWasTools }
 
   func retryTapped() {
     if engine.lastFailureWasInstall {
