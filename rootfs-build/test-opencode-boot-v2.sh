@@ -30,19 +30,27 @@ cat > "$FIX/bundle/tools/node/bin/node" <<'EOF'
 #!/bin/bash
 echo "v99.0.0-fixture"
 EOF
-cat > "$FIX/bundle/tools/node/bin/npm" <<'EOF'
+# npm/npx/corepack mirror the real Node layout: relative
+# symlinks into ../lib/node_modules, so a boot script that
+# links the symlink instead of its target fails here.
+mkdir -p "$FIX/bundle/tools/node/lib/node_modules/npm/bin" "$FIX/bundle/tools/node/lib/node_modules/corepack/dist"
+cat > "$FIX/bundle/tools/node/lib/node_modules/npm/bin/npm-cli.js" <<'EOF'
 #!/bin/bash
 echo "npm-fixture"
 EOF
-cat > "$FIX/bundle/tools/node/bin/npx" <<'EOF'
+cat > "$FIX/bundle/tools/node/lib/node_modules/npm/bin/npx-cli.js" <<'EOF'
 #!/bin/bash
 echo "npx-fixture"
 EOF
-cat > "$FIX/bundle/tools/node/bin/corepack" <<'EOF'
+cat > "$FIX/bundle/tools/node/lib/node_modules/corepack/dist/corepack.js" <<'EOF'
 #!/bin/bash
 echo "corepack-fixture"
 EOF
-chmod +x "$FIX/bundle/tools/opencode" "$FIX/bundle/tools/node/bin/"*
+chmod +x "$FIX/bundle/tools/node/lib/node_modules/npm/bin/"* "$FIX/bundle/tools/node/lib/node_modules/corepack/dist/"*
+ln -s ../lib/node_modules/npm/bin/npm-cli.js "$FIX/bundle/tools/node/bin/npm"
+ln -s ../lib/node_modules/npm/bin/npx-cli.js "$FIX/bundle/tools/node/bin/npx"
+ln -s ../lib/node_modules/corepack/dist/corepack.js "$FIX/bundle/tools/node/bin/corepack"
+chmod +x "$FIX/bundle/tools/opencode" "$FIX/bundle/tools/node/bin/node"
 echo "[Service]" > "$FIX/bundle/tools/units/opencode-vsock-proxy.service"
 echo "[Service]" > "$FIX/bundle/tools/units/opencode-vsock-proxy-8000.service"
 (cd "$FIX/bundle" && tar -cJf "$FIX/tools.tar.xz" tools)
@@ -125,11 +133,14 @@ grep -q "Tools installed (bundle v1)" "$OUT" || fail "tools installed line missi
 [ -f "$FIX/tools/.installed-v1" ] || fail "bundle marker missing"
 [ -L "$FIX/bin/opencode" ] || fail "opencode symlink missing"
 [ -L "$FIX/bin/node" ] || fail "node symlink missing"
+[ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "npm symlink does not resolve to its target"
+[ "$("$FIX/bin/npx")" = "npx-fixture" ] || fail "npx symlink does not resolve to its target"
+[ "$("$FIX/bin/corepack")" = "corepack-fixture" ] || fail "corepack symlink does not resolve to its target"
 [ -f "$FIX/systemd/opencode-vsock-proxy.service" ] || fail "4096 unit not installed"
 [ -f "$FIX/systemd/opencode-vsock-proxy-8000.service" ] || fail "8000 unit not installed"
 grep -q "apt-get install .*git jq ripgrep socat python3" "$OC_STUB_LOG" || fail "apt packages not installed"
 grep -q "systemctl enable --now opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service" "$OC_STUB_LOG" || fail "units not enabled"
-grep -q "Browser recipe installed (v1)" "$OUT" || fail "browser recipe not installed"
+grep -q "Browser recipe installed (v2)" "$OUT" || fail "browser recipe not installed"
 [ -f "$FIX/root/.config/opencode/AGENTS.md" ] || fail "AGENTS.md missing"
 grep -q "playwright-core" "$FIX/root/.config/opencode/AGENTS.md" || fail "AGENTS.md lacks recipe"
 grep -q "PROGRESS 90 Starting server" "$OUT" || fail "progress 90 missing"
@@ -137,11 +148,15 @@ grep -q "^server listening$" "$OUT" || fail "server listening marker missing"
 grep -q "opencode serve --service --port 4096 --hostname 127.0.0.1" "$OC_STUB_LOG" || fail "serve command not assembled"
 
 # Second run: tools skipped, recipe kept, server still starts.
+# Break the npm link first: the boot must repair it even
+# though the bundle marker is present.
+ln -sf /nonexistent/npm "$FIX/bin/npm"
 echo "user edit" >> "$FIX/root/.config/opencode/AGENTS.md"
 : > "$OC_STUB_LOG"
 run_boot
 grep -q "Tools already installed (bundle v1)" "$OUT" || fail "second run did not skip tool install"
-grep -q "Browser recipe already installed (v1)" "$OUT" || fail "second run recipe not idempotent"
+[ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "second run did not repair the npm link"
+grep -q "Browser recipe already installed (v2)" "$OUT" || fail "second run recipe not idempotent"
 grep -q "user edit" "$FIX/root/.config/opencode/AGENTS.md" || fail "user AGENTS.md edit clobbered"
 if grep -q "apt-get install" "$OC_STUB_LOG"; then fail "second run re-ran apt install"; fi
 grep -q "^server listening$" "$OUT" || fail "second run did not reach listening"

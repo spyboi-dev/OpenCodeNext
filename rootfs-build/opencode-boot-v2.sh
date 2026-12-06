@@ -46,7 +46,7 @@ OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-1}"
 OC_BUNDLE_URL="${OC_BUNDLE_URL:-https://github.com/spyboi-dev/opencode-ios/releases/download/t1/tools.tar.xz}"
 OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece}"
 OC_APT_PACKAGES="${OC_APT_PACKAGES:-git jq ripgrep socat python3}"
-OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-1}"
+OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-2}"
 
 # First-boot tool install. Everything lands in the overlay
 # (the base image is read-only), so it persists across boots
@@ -55,10 +55,25 @@ OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-1}"
 # every step here is idempotent. A failure names itself and
 # stops the boot — serve without its tools would only fail
 # later and quieter.
+# The tool links are (re)made on every boot, marker or not:
+# a link fix in a script update must reach installs that
+# already carry the marker.
+link_tools() {
+  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode"
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node"
+  # npm/npx/corepack are relative symlinks inside node/bin
+  # (../lib/node_modules/...): link their real targets, or
+  # the link resolves against $OC_BIN_DIR and breaks.
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npm-cli.js" "$OC_BIN_DIR/npm"
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npx-cli.js" "$OC_BIN_DIR/npx"
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack"
+}
+
 install_tools() {
   local marker="$OC_TOOLS_DIR/.installed-v$OC_BUNDLE_VERSION"
   if [ -f "$marker" ]; then
     echo "Tools already installed (bundle v$OC_BUNDLE_VERSION)"
+    link_tools
     return 0
   fi
   echo "PROGRESS 15 Installing tools"
@@ -88,11 +103,7 @@ install_tools() {
     return 1
   fi
   rm -f "$bundle"
-  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode"
-  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node"
-  sudo ln -sf "$OC_TOOLS_DIR/node/bin/npm" "$OC_BIN_DIR/npm"
-  sudo ln -sf "$OC_TOOLS_DIR/node/bin/npx" "$OC_BIN_DIR/npx"
-  sudo ln -sf "$OC_TOOLS_DIR/node/bin/corepack" "$OC_BIN_DIR/corepack"
+  link_tools
   sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service"
   sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service"
   echo "PROGRESS 65 Installing packages"
@@ -171,11 +182,14 @@ When a task needs a real browser (JS-heavy pages, clicking, forms, screenshots),
 
 \`\`\`sh
 command -v chromium >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends chromium; }
-command -v playwright-core >/dev/null 2>&1 || npm ls -g playwright-core >/dev/null 2>&1 || npm install -g playwright-core
+npm ls -g playwright-core >/dev/null 2>&1 || npm install -g playwright-core
 \`\`\`
 
-The install persists in the guest overlay, so later tasks reuse it. Drive the browser with playwright-core and the system Chromium:
+The install persists in the guest overlay, so later tasks reuse it. Drive the browser with playwright-core and the system Chromium. Run scripts with NODE_PATH set to the global modules folder, or the require will not resolve:
 
+\`\`\`sh
+NODE_PATH=\$(npm root -g) node browser-task.js
+\`\`\`\n
 \`\`\`js
 const { chromium } = require('playwright-core');
 const browser = await chromium.launch({
