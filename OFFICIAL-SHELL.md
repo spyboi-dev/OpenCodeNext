@@ -213,7 +213,7 @@ The same screenshot showed Voice, Notifications and Send
 Feedback missing against the official 1.0.2 Settings, which
 prompted the restore build below.
 
-## Restore build (aea9b9f)
+## Restore build (d27a4d9)
 
 Settings restores, each with its honest limit:
 
@@ -345,39 +345,47 @@ break guest system files; Reset guest data / image update
 recovers.
 
 Import/Export Project: Import Project in the Project sheet
-copies a picked folder into Documents/Projects, then into guest
+copies a picked folder straight into guest
 /home/termx/Projects, verifies the guest file count, and opens
 the project (Replace/Keep Both on collision, 500 MB warning,
 iCloud download state, progress + cancel; a cancel keeps the
-partial folder and says where). Export Project copies the
-guest project back through a verified temp swap (a failed or
-cancelled export never touches the previous phone copy), with
-Open in Files / Share on success. Export times live in
-Documents/Engine/project-exports.json; the phone copy is a
-snapshot, nothing syncs. The project list merges guest
-projects with Documents/Projects folders, rescanned when the
-sheet opens and on foreground ("Projects: phone folders=<n>
-guest=<n>" in the log): a phone-only folder lists as "In Files
-· Tap to import" and imports on tap (only the guest side is
-written); a new guest project mirrors its folder into Files at
-once ("Not exported yet" until the first Export); deletions
-stay independent on both sides.
+partial folder and says where). Export Project fetches the
+guest project into a temporary staging folder, verifies the
+count, and presents the share sheet (Save to Files picks the
+destination); cancel or failure cleans staging. Nothing syncs,
+and the project list shows guest projects only. Scope reversal
+(user, 2026-12-06 18:12 IST, "just keep Import or Export. no
+need to app folder code its not have real rw access"): an
+earlier cut of this build (aea9b9f, run 47649163307) also
+merged Documents/Projects folders into the project list with
+mirror folders and export timestamps; that app-folder project
+code was removed before delivery (d27a4d9) — no merged list,
+no mirror creation, no project-exports.json, no phone copy.
+Existing Documents/Projects content on device is untouched;
+the app simply stops reading it. Files exposure (guest data
+and logs) stays.
 
-Build: commit aea9b9f on main (93dff33 the feature commit,
-then four compile-fix commits), run 47649163307 green
-(bootstrap payload check, Settings restores, lifecycle/identity/
-Files, System Files/import-export checks, linkage, @rpath
-closure, framework hashes). Release official-shell-aea9b9f:
-OpenCode-Official-aea9b9f.ipa, 60,054,686 bytes, SHA-256
-a53e818c01b06f9207289521ba6c32dcaeb3dce28c873795a559ff9314030b75.
+Build: commit d27a4d9 on main (93dff33 the feature commit,
+four compile-fix commits to aea9b9f, docs da86a9c, then the
+app-folder removal d27a4d9), run 47651218875 green (bootstrap
+payload check, Settings restores, lifecycle/identity/Files,
+System Files/import-export checks including absence assertions
+for the removed app-folder symbols, linkage, @rpath closure,
+framework hashes). Release official-shell-d27a4d9:
+OpenCode-Official-d27a4d9.ipa, 60,020,728 bytes, SHA-256
+a4b74891e67a9e7ab251789cb8f91c7d09735f1a39f026ee54933dfb57a1bf74.
 Verified locally after download: Payload/OpenCode.app present;
 Frameworks contains KRuntime_6_18_4K, MesaEGL, MesaGallium,
 KosmicKrisp and WebRTC with the four engine/GPU binary hashes
-matching the verified assets; no app extensions. CI proves
-compilation and linkage, not device behavior: voice, background
-longevity, the lifecycle fix, both migrations, System Files
-operations, import/export, and root serve are device-test
-territory.
+matching the verified assets; no app extensions. The
+rootfs-20261206-slim release carries the gz, the 5 parts, and
+SHA256SUMS (the app's download path, same shape as
+rootfs-20261126-slim); the standalone ext4 asset upload failed
+repeatedly on this uplink (stream resets) and is not required
+by the app. CI proves compilation and linkage, not device
+behavior: voice, background longevity, the lifecycle fix, both
+migrations, System Files operations, import/export, and root
+serve are device-test territory.
 
 ## Device test
 
@@ -419,17 +427,14 @@ edit /etc/hostname and save with no prompt; create and delete
 /etc/test-opencode.txt; /etc/shadow opens directly; deleting
 /etc itself is refused. Report which operations the 2.3.0
 routes actually support (delete/rename especially).
-Import/Export: import a small project; Files > OpenCode >
-Projects/<name> shows the files and the project opens; import
-again for the Replace/Keep Both prompt; cancel a large import
-midway for the partial-keep message; edit via the agent, Export
-Project, confirm the edit in the Files copy and "Last exported"
-updating; share the exported folder. Merged list: create a
-folder with a file in Files > OpenCode > Projects, open the
-project list — it appears as In Files; tap it — import + open;
-create a new project in the app — its folder appears in Files;
-delete the phone folder — the project stays listed without
-export state. Return engine.log Import/Export/Projects lines.
+Import/Export: import a folder from the Files picker — the
+project opens and hey works; import again for the Replace/Keep
+Both prompt; cancel a large import midway for the partial-keep
+message. Edit a file via the agent, Export Project — the share
+sheet presents; Save to Files to a chosen place and confirm
+the folder there carries the agent's edits. The project list
+shows guest projects only (no In Files rows, no Last exported).
+Return engine.log Import/Export lines.
 Serve as root: terminal `whoami` prints root, prompt
 root@iphone:/home/termx#.
 Still owed from before: "hey" on DeepSeek and Big Pickle;
