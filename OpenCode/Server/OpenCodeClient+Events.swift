@@ -419,6 +419,15 @@ actor EventBatcher {
 nonisolated final class EventStreamWatchdog: Sendable {
   static let connectDeadline: Duration = .milliseconds(4_500)
   static let idleDeadline: Duration = .seconds(45)
+  /// A loopback server is on this device (the on-phone guest): its
+  /// route cannot strand, but it can be slow to open the stream and
+  /// to heartbeat while it is busy, so it gets room a network route
+  /// does not need.
+  static let loopbackConnectDeadline: Duration = .seconds(20)
+  static let loopbackIdleDeadline: Duration = .seconds(90)
+
+  let connectDeadline: Duration
+  let idleDeadline: Duration
 
   enum Expiry: String, Sendable {
     case connect, idle
@@ -436,7 +445,13 @@ nonisolated final class EventStreamWatchdog: Sendable {
   private let sleep: @Sendable (Duration) async throws -> Void
   private let elapsed: @Sendable () -> Duration
 
-  init<C: Clock<Duration>>(clock: C) {
+  init<C: Clock<Duration>>(
+    clock: C,
+    connectDeadline: Duration = EventStreamWatchdog.connectDeadline,
+    idleDeadline: Duration = EventStreamWatchdog.idleDeadline
+  ) {
+    self.connectDeadline = connectDeadline
+    self.idleDeadline = idleDeadline
     let origin = clock.now
     sleep = { try await clock.sleep(for: $0) }
     elapsed = { origin.duration(to: clock.now) }
@@ -449,7 +464,7 @@ nonisolated final class EventStreamWatchdog: Sendable {
   func start(expire: @escaping @Sendable () -> Void) {
     let timer = Task { [weak self, sleep] in
       // A sleep that throws was cancelled: the stream ended first.
-      guard (try? await sleep(Self.connectDeadline)) != nil else { return }
+      guard (try? await sleep(self?.connectDeadline ?? Self.connectDeadline)) != nil else { return }
       while let self {
         guard let lastLine = self.state.withLock({ $0.lastLine }) else {
           self.fire(.connect, expire)
@@ -457,7 +472,7 @@ nonisolated final class EventStreamWatchdog: Sendable {
         }
         // Measured from the last line, so silence ends it at the deadline
         // however the lines before it fell.
-        let remaining = Self.idleDeadline - (self.elapsed() - lastLine)
+        let remaining = self.idleDeadline - (self.elapsed() - lastLine)
         guard remaining > .zero else {
           self.fire(.idle, expire)
           return
@@ -561,7 +576,12 @@ nonisolated extension OpenCodeClient {
     AsyncThrowingStream(bufferingPolicy: .bufferingNewest(EventBatcher.bufferCapacity)) { continuation in
       // On the retry clock, which a test can set (`NetworkRetry.clock`).
       let clock: any Clock<Duration> = NetworkRetry.clock ?? ContinuousClock()
-      let watchdog = EventStreamWatchdog(clock: clock)
+      let loopback = OpenCodeServer.isLoopback(server.url)
+      let watchdog = EventStreamWatchdog(
+        clock: clock,
+        connectDeadline: loopback ? EventStreamWatchdog.loopbackConnectDeadline : EventStreamWatchdog.connectDeadline,
+        idleDeadline: loopback ? EventStreamWatchdog.loopbackIdleDeadline : EventStreamWatchdog.idleDeadline
+      )
       @Dependency(\.serverLink) var link
       let poolReset = PoolResetWatch(link: link)
       let task = Task {

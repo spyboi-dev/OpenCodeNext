@@ -7,26 +7,26 @@
 #import <mach/mach.h>
 #import <zlib.h>
 
-// Guest image published 2026-12-06 as release
-// rootfs-20261206-slim-r2 (opencode-debian-trixie-arm64.ext4.gz,
-// 474,995,340 bytes), built on the TermX slim fix10 base: guest
-// user termx, home /home/termx, hostname iphone (the pre-rename
-// image renamed the user to termux; the in-image boot script
-// migrates old overlays' homes). r2 adds
-// /usr/local/bin/opencode-boot.sh: all boot logic lives in the
-// image and phase 1 invokes it with one short line.
-// Hashes from rootfs-build/SHA256SUMS. A version difference is an
-// update, not a failure: an installed image from an older release
-// boots as-is (see guestInstalledAt:), and only a file that cannot
-// be a guest image at all is damaged.
+// Guest image: the plain TermX slim fix10 base, mirrored
+// 2026-12-06 as release rootfs-termx-fix10
+// (termx-slim-fix10.ext4.gz, 148,018,654 bytes, identical bytes
+// to TermX's rootfs-20261129-slim-fix10): guest user termx,
+// home /home/termx, hostname iphone. The image carries no
+// OpenCode tools: the boot script (fetched by phase 1 into the
+// overlay) installs the tool bundle on first boot, so the base
+// download is 148 MB and tool updates never re-download it.
+// Hashes are TermX's pin (GuestInstall.m). A version difference
+// is an update, not a failure: an installed image from an older
+// release boots as-is (see guestInstalledAt:), and only a file
+// that cannot be a guest image at all is damaged.
 //
-// Chunked delivery: the 451 MB .gz is split into 5 ~100 MiB parts
-// (rootfs-build/CHUNKS-SHA256SUMS). The app downloads each part,
-// verifies its SHA-256, and only then reassembles the .gz and verifies
-// the whole archive hash. A part that fails verification is deleted
-// and re-downloaded; already-verified parts are kept, so a killed
-// Install resumes at the first missing part instead of restarting
-// from zero.
+// Chunked delivery: the 141 MB .gz is split into 2 parts
+// (100 MiB + remainder). The app downloads each part, verifies
+// its SHA-256, and only then reassembles the .gz and verifies
+// the whole archive hash. A part that fails verification is
+// deleted and re-downloaded; already-verified parts are kept,
+// so a killed Install resumes at the first missing part instead
+// of restarting from zero.
 //
 // Download design (2026-11-24, the download crash): the transfer
 // runs in a BACKGROUND NSURLSession (OCChunkedDownload below), so it
@@ -78,31 +78,29 @@
 // gunzip cleanly instead of being frozen mid-write and killed
 // while suspended.
 NSString *const kOCGuestImageChunkBaseURL =
-    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-20261206-slim-r2/";
+    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-termx-fix10/";
+// The on-disk name stays stable across base releases: the
+// fingerprint and the update flow key on this path, and an
+// older release's image at the same path is an update, not a
+// missing install.
 NSString *const kOCGuestImageName = @"opencode-debian-trixie-arm64.ext4";
-NSString *const kOCGuestImageGzSHA256 = @"754bbed4daadf1ea6c101c0b0ee2c70ccfd0c15693ecb5825aa684637043383f";
-NSString *const kOCGuestImageSHA256 = @"5577fbda1db2755d5166d54c97cde32d97e3525027f2c51294c585e1d32f0073";
-const long long kOCGuestImageSize = 1795162112; // extracted .ext4 size in bytes
+NSString *const kOCGuestImageGzSHA256 = @"58a52f4d6a88ea4ae7ce9d9e6aab44f97870f9b0d6c164768694590ca74d3990";
+NSString *const kOCGuestImageSHA256 = @"1d90a9d5cd5194925c495643de2732fa33544f8cd82bd589b1bb2ab3d17d0089";
+const long long kOCGuestImageSize = 1073741824; // extracted .ext4 size in bytes
 
-// Chunk table: 5 parts, 100 MiB each except the last (55,564,940 bytes).
-// Names and SHA-256 from rootfs-build/CHUNKS-SHA256SUMS.
-static const NSInteger kOCGuestImageChunkCount = 5;
+// Chunk table: 2 parts, 100 MiB + 43,161,054 bytes. Reassembly
+// hashes to kOCGuestImageGzSHA256 (verified at build time).
+static const NSInteger kOCGuestImageChunkCount = 2;
 static NSString *const kOCGuestImageChunkNames[] = {
-    @"opencode-debian-trixie-arm64.ext4.gz.part00",
-    @"opencode-debian-trixie-arm64.ext4.gz.part01",
-    @"opencode-debian-trixie-arm64.ext4.gz.part02",
-    @"opencode-debian-trixie-arm64.ext4.gz.part03",
-    @"opencode-debian-trixie-arm64.ext4.gz.part04",
+    @"termx-slim-fix10.ext4.gz.part00",
+    @"termx-slim-fix10.ext4.gz.part01",
 };
 static NSString *const kOCGuestImageChunkSHA256[] = {
-    @"c710aae1d873ad132da9632daa3ffa7857ca5953ae3105a8567520d724acca5d",
-    @"2d9a373d0979eb7ee3964298d56646b9c54a0ad034fa973e66209e40af222cdc",
-    @"3e32e62e010c5cf16dd33e0042cf98b3d4d9f7bb5d6860a5fe453a3bc35250c9",
-    @"b132e4ba1c119caf0396db8dc25a9792972b348cd33b67891701fa75b18ef9a5",
-    @"fb2f5e009bad05165a8dfea2b78f1a59b629c49cc04a34b70a63a71bb5c0d838",
+    @"e8ef9a0c745cf3a73e0acf8e7d0ac96d11e0212f52d5e512dea5019767280683",
+    @"0a788be2046f7d8ce633fe7f6ddc41038e6bd12680e632a4f03c8e67efd9d7f4",
 };
 static const long long kOCGuestImageChunkSizes[] = {
-    104857600, 104857600, 104857600, 104857600, 55564940,
+    104857600, 43161054,
 };
 
 // Stop flag for the extraction: set by the install pipeline's
@@ -759,7 +757,13 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
 + (BOOL)verifiedFingerprintMatchesPath:(NSString *)path attrs:(NSDictionary *)attrs {
     NSDictionary *fp = [self verifiedRootfsFingerprint];
     if (!fp) return NO;
-    if (![fp[@"path"] isEqualToString:path]) return NO;
+    // Compare canonicalized: the fingerprint is recorded with
+    // the install path (/var/...), while the boot path is
+    // canonicalized to /private/var/... before run(), so an
+    // exact compare missed and the Boot config line logged
+    // rootfsSHA256=unrecorded for a verified image.
+    NSString *recorded = [fp[@"path"] isKindOfClass:[NSString class]] ? [fp[@"path"] stringByResolvingSymlinksInPath] : nil;
+    if (![recorded isEqualToString:[path stringByResolvingSymlinksInPath]]) return NO;
     if ([fp[@"size"] unsignedLongLongValue] != [attrs fileSize]) return NO;
     NSDate *mtime = fp[@"mtime"];
     if (![mtime isKindOfClass:[NSDate class]]) return NO;
@@ -784,6 +788,12 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     if (![self verifiedFingerprintMatchesPath:rootfsPath attrs:attrs]) return nil;
     NSString *hash = [self verifiedRootfsFingerprint][@"sha256"];
     return [hash isKindOfClass:[NSString class]] ? hash : nil;
+}
+
++ (long long)fullDownloadSize {
+    long long total = 0;
+    for (NSInteger i = 0; i < kOCGuestImageChunkCount; i++) total += kOCGuestImageChunkSizes[i];
+    return total;
 }
 
 // Cheap: is the installed image already this build's release? Only

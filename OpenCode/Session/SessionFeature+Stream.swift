@@ -143,6 +143,17 @@ extension SessionFeature {
     return result + (buckets[merged.endIndex] ?? []) + trailing
   }
 
+  /// The newest run error/retry row's ID, for spotting one a read just landed.
+  nonisolated static func latestRunErrorID(in items: [OpenCodeTranscriptItem]) -> String? {
+    for item in items.reversed() {
+      switch item {
+      case let .runError(id, _), let .runRetry(id, _): return id
+      default: continue
+      }
+    }
+    return nil
+  }
+
   nonisolated static func messageID(for item: OpenCodeTranscriptItem) -> String {
     if let promptID = TranscriptEntry.promptID(for: item) { return promptID }
     switch item {
@@ -422,6 +433,7 @@ extension SessionFeature {
         let watchedMessage: MessageRows? = if case let .message(messageID) = refresh.scope,
           state.watchesTranscript, state.newMessagesBaseline != nil { MessageRows(messageID) } else { nil }
         let messageRowsBefore = watchedMessage.map { rows in Set(state.items.lazy.filter(rows.contains).map(\.id)) } ?? []
+        let priorRunErrorID = Self.latestRunErrorID(in: state.items)
         switch refresh.scope {
         case .page:
           applyAuthoritative(refresh.items, pageCursor: refresh.pageCursor, to: &state, preserveProjection: preserveProjection)
@@ -488,8 +500,17 @@ extension SessionFeature {
           }
         }
         state.updateObservedSession(observed)
+        // A run error or retry this read just landed: capture the
+        // guest's serve-log tail into engine.log while it still
+        // names the failure (the provider error the server logged
+        // is otherwise invisible from the phone).
+        let landedRunError = Self.latestRunErrorID(in: state.items).map { $0 != priorRunErrorID } ?? false
+        let diagnostics: Effect<Action> = landedRunError
+          ? .run { _ in await MainActor.run { OCEngine.shared().fetchGuestDiagnosticsNow() } }
+          : .none
         return .merge(
           settleCue,
+          diagnostics,
           .send(.acceptedTranscriptUpdated(sessionID: sessionID, items: state.cacheableItems)),
           acknowledgeViewed(refresh.observed, in: &state),
           followup,

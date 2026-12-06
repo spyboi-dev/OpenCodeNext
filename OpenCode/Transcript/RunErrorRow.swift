@@ -47,6 +47,8 @@ struct RunErrorRow: View {
         .accessibilityHidden(true)
       Text(error.line)
         .foregroundStyle(.secondary)
+        .lineLimit(3)
+        .truncationMode(.tail)
         .fixedSize(horizontal: false, vertical: true)
     }
     .accessibilityElement(children: .ignore)

@@ -30,6 +30,9 @@ final class EngineHost: ObservableObject {
   @Published private(set) var downloadBytesTotal: Int64 = 0
   @Published private(set) var downloadPart: Int = 0
   @Published private(set) var downloadPartTotal: Int = 0
+  /// The pending update's download size; the startup window
+  /// names it.
+  @Published private(set) var updateDownloadBytes: Int64 = 0
 
   private let engine = OCEngine.shared()
   @Dependency(\.pasteboard) private var pasteboard
@@ -179,6 +182,7 @@ final class EngineHost: ObservableObject {
       if engine.updateAvailable {
         phase = .updateAvailable
         statusText = "Update available"
+        updateDownloadBytes = engine.updateDownloadBytes
       } else if !engine.launchUpdateCheckInFlight {
         startEngine()
       } else {

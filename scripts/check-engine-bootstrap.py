@@ -5,15 +5,15 @@ Extracts every bootstrap shell payload from the ObjC string
 literals (phase 1 lines in order, the post-serve script, the
 diagnostics script, the terminal script), parses each with
 bash -n, and asserts the phase 1 typed payload stays tiny:
-under 256 bytes total, with the password export bracketed by
-stty -echo / stty echo in one group. All boot logic lives in
-the guest image (/usr/local/bin/opencode-boot.sh); phase 1 is
-one short invocation of it. Typed multi-line scripts lost
-whole groups on the serial console twice (f114063: ~3 KB
-typed, bytes dropped while the shell blocked; 2026-12-06:
-prompt-awaited groups still swallowed the serve launch);
-this check makes that regression fail the build instead of
-reaching a device.
+each line under 256 bytes, under 640 total, with the password
+export bracketed by stty -echo / stty echo in one group. All
+boot logic lives in the boot script; phase 1 only fetches it
+(when the overlay copy is stale, hash-checked) and invokes it.
+Typed multi-line scripts lost whole groups on the serial
+console twice (f114063: ~3 KB typed, bytes dropped while the
+shell blocked; 2026-12-06: prompt-awaited groups still
+swallowed the serve launch); this check makes that regression
+fail the build instead of reaching a device.
 """
 
 import re
@@ -77,23 +77,43 @@ def main() -> None:
     src = ENGINE.read_text()
 
     phase1 = payload_lines(method_body(src, "- (NSArray<NSString *> *)phase1Lines {"))
-    phase1_payload = "".join(phase1).replace("%@", "0" * 32)
+
+    def fill(line: str) -> str:
+        # The password is 32 hex chars; the boot-script hash is 64.
+        return line.replace("%@", "0" * 32) if "OPENCODE_SERVER_PASSWORD=" in line else line.replace("%@", "0" * 64)
+
+    phase1_payload = "".join(fill(line) for line in phase1)
     bash_n("phase1", phase1_payload)
 
     total = len(phase1_payload.encode())
     print(f"phase1 typed payload: {total} bytes, {len(phase1)} lines")
-    if total >= 256:
-        print(f"FAIL: phase1 payload is {total} bytes, at or over the 256 byte budget (boot logic belongs in opencode-boot.sh)")
+    if total >= 640:
+        print(f"FAIL: phase1 payload is {total} bytes, at or over the 640 byte budget (boot logic belongs in the boot script)")
         sys.exit(1)
-    if "/usr/local/bin/opencode-boot.sh" not in phase1_payload:
-        print("FAIL: phase1 does not invoke /usr/local/bin/opencode-boot.sh")
+    for line in phase1:
+        if len(fill(line).encode()) >= 256:
+            print(f"FAIL: phase1 line at or over 256 bytes: {line[:80]!r}")
+            sys.exit(1)
+    print("OK every phase1 line under 256 bytes")
+    if "opencode-boot.sh" not in phase1_payload:
+        print("FAIL: phase1 does not invoke opencode-boot.sh")
         sys.exit(1)
-    print("OK phase1 invokes the in-image boot script")
+    # The overlay copy wins: the hash compare runs before any
+    # fetch, so a current script boots offline; the fetch is
+    # hash-verified before it replaces the live script.
+    for needle in ("sha256sum opencode-boot.sh", "curl -fsSL", "releases/download/t1/boot.sh", "sha256sum opencode-boot.sh.new", "opencode-boot.sh.new"):
+        if needle not in phase1_payload:
+            print(f"FAIL: phase1 missing {needle!r} (overlay-first fetch with hash verify)")
+            sys.exit(1)
+    if phase1_payload.index("sha256sum opencode-boot.sh") > phase1_payload.index("curl -fsSL"):
+        print("FAIL: phase1 fetches before checking the overlay copy (offline boot would break)")
+        sys.exit(1)
+    print("OK phase1 prefers the overlay boot script, fetches hash-verified when stale")
 
     groups: list[str] = []
     current = ""
     for line in phase1:
-        line = line.replace("%@", "0" * 32)
+        line = fill(line)
         if len(line.encode()) > 512:
             print(f"FAIL: phase1 line over 512 bytes: {line[:80]!r}")
             sys.exit(1)
@@ -114,7 +134,7 @@ def main() -> None:
         sys.exit(1)
     print("OK password group keeps stty -echo / stty echo around the export")
 
-    for marker in ("systemctl stop opencode-vsock-proxy", "PERF guest", "app.py started", "A baked-in tool is missing"):
+    for marker in ("systemctl stop opencode-vsock-proxy", "PERF guest", "app.py started", "A tool is missing"):
         if marker in phase1_payload:
             print(f"FAIL: {marker!r} is back in phase1; it belongs in postServeBootstrap")
             sys.exit(1)
@@ -122,7 +142,7 @@ def main() -> None:
 
     post_serve = "".join(payload_lines(method_body(src, "- (NSString *)postServeBootstrap {")))
     bash_n("postServe", post_serve)
-    for marker in ("systemctl stop opencode-vsock-proxy", "vsock proxy 4096 tuned", "app.py started", "PERF guest", "ERROR A baked-in tool is missing"):
+    for marker in ("systemctl stop opencode-vsock-proxy", "vsock proxy 4096 tuned", "app.py started", "PERF guest", "ERROR A tool is missing"):
         if marker not in post_serve:
             print(f"FAIL: {marker!r} missing from postServeBootstrap")
             sys.exit(1)

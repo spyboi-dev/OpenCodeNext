@@ -18,6 +18,11 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // this date are ignored so the engine is not restarted while the
 // guest is still coming up.
 @property (nonatomic, strong, nullable) NSDate *healthGraceUntil;
+// Last PROGRESS line from the guest boot script. The first
+// boot installs the tool bundle and can run for minutes;
+// each PROGRESS line extends the health grace, and the serve
+// recovery check waits while progress is recent.
+@property (nonatomic, strong, nullable) NSDate *lastProgressAt;
 @property (nonatomic, assign) double serveProgressValue;
 @property (nonatomic, strong, nullable) NSString *serveStatusValue;
 @property (nonatomic, assign) BOOL serveProgressDone;
@@ -139,6 +144,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // release. Readwrite here so the check can set them; the header
 // exposes them readonly.
 @property (nonatomic, assign) BOOL updateAvailable;
+@property (nonatomic, assign) long long updateDownloadBytes;
 @property (nonatomic, copy, nullable) NSString *lastFailureReason;
 @property (nonatomic, assign) BOOL lastFailureWasInstall;
 @property (nonatomic, assign) BOOL launchUpdateCheckInFlight;
@@ -254,6 +260,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         NSString *recordedHash = [OCGuestInstall installedImageVerifiedHashAt:imagePath];
         BOOL answered = recordedHash != nil;
         BOOL current = answered && [recordedHash isEqualToString:kOCGuestImageSHA256];
+        NSString *installedHash = recordedHash;
         if (!answered) {
             // No fingerprint hash to answer from (image installed
             // by an older build, or the fingerprint predates the
@@ -265,6 +272,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
             // image the repeated hash costs too much to copy.)
             NSString *hash = [OCGuestInstall SHA256OfImageAt:imagePath];
             if (hash) {
+                installedHash = hash;
                 current = [hash isEqualToString:kOCGuestImageSHA256];
                 NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:imagePath error:nil];
                 if (attrs) [OCGuestInstall recordVerifiedFingerprintForPath:imagePath attrs:attrs hash:hash];
@@ -294,6 +302,13 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
                 [strongSelf2 setState:OCEngineStateStopped];
             }
             strongSelf2.updateAvailable = !current;
+            if (!current) {
+                // Name the download honestly: the base image
+                // archive. The startup window shows this size.
+                strongSelf2.updateDownloadBytes = [OCGuestInstall fullDownloadSize];
+                [strongSelf2 appendEngineLogSync:[NSString stringWithFormat:@"Update download: base image (%lld bytes)",
+                    strongSelf2.updateDownloadBytes]];
+            }
             [strongSelf2 appendEngineLogSync:[NSString stringWithFormat:@"Image update check: installed image is %@", current ? @"the current release" : @"an older release — update available"]];
             if (current) {
                 // Current release: the auto-start that waited for
@@ -853,6 +868,14 @@ static NSString *OCEngineStripANSI(NSString *line) {
         return;
     }
     if ([clean hasPrefix:@"PROGRESS "]) {
+        // The guest is working (first boot installs the tool
+        // bundle): push the health grace out so a long install
+        // is never read as a failed boot.
+        self.lastProgressAt = [NSDate date];
+        NSDate *extended = [NSDate dateWithTimeIntervalSinceNow:180];
+        if (!self.healthGraceUntil || [extended compare:self.healthGraceUntil] == NSOrderedDescending) {
+            self.healthGraceUntil = extended;
+        }
         NSArray<NSString *> *parts = [clean componentsSeparatedByString:@" "];
         if (parts.count >= 3) {
             double pct = [parts[1] doubleValue] / 100.0;
@@ -1002,6 +1025,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
             // Installed — the observer auto-starts from there, and
             // a still-set flag would hold the fresh install.
             self.updateAvailable = NO;
+            self.updateDownloadBytes = 0;
             [strongSelf appendEngineLogSync:@"First-launch setup done: guest image downloaded and verified"];
             [strongSelf setState:OCEngineStateInstalled];
             dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
@@ -1331,6 +1355,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
             [strongSelf scheduleServeRecoveryCheck:generation];
             return;
         }
+        // The boot script is still reporting progress (the
+        // first-boot tool install): recovery diagnostics would
+        // queue behind it and name nothing. Wait for quiet.
+        if (strongSelf.lastProgressAt && [[NSDate date] timeIntervalSinceDate:strongSelf.lastProgressAt] < 90) {
+            [strongSelf scheduleServeRecoveryCheck:generation];
+            return;
+        }
         strongSelf.serveRecoverySent = YES;
         [strongSelf appendEngineLog:@"Serve recovery: no server listening marker, asking the guest for the boot and serve logs"];
         [[OCKernGlue shared] sendConsoleText:@"tail -n 50 /tmp/opencode-boot.log\n"];
@@ -1362,23 +1393,26 @@ static NSString *OCEngineStripANSI(NSString *line) {
     return groups;
 }
 
-// Phase 1: one short typed invocation. All boot logic —
-// home migration, config migration, the service config, the
-// serve launch and its listening check — lives in the guest
-// image at /usr/local/bin/opencode-boot.sh (fixture-tested
-// at image build). Typed multi-line scripts lose whole
-// groups on the serial console while the shell is busy with
-// a slow line: device logs 2026-12-06 show the mkdir/config
-// group and the serve launch swallowed, so the server never
-// started. Prompt-awaited grouping did not save it; a
-// single short line has nothing to lose. Typed at the
+// Phase 1: short typed lines that fetch (when stale) and
+// invoke the boot script. All boot logic — the first-boot
+// tool install, home migration, config migration, the
+// service config, the serve launch and its listening check
+// — lives in /usr/local/bin/opencode-boot.sh in the overlay
+// (fixture-tested in rootfs-build). Typed multi-line scripts
+// lose whole groups on the serial console while the shell
+// is busy with a slow line: device logs 2026-12-06 show
+// the mkdir/config group and the serve launch swallowed, so
+// the server never started. Each line here stays under 256
+// bytes and groups are prompt-awaited, so a slow fetch
+// cannot swallow the invocation behind it. Typed at the
 // autologin shell (serial console ttyS0) after the shell
 // prompt ("termx@iphone"); typing before the prompt eats
 // the script as login attempts (dceea4c). Everything that
 // can wait until the server is healthy — the tools check,
 // the socat tuning swap, app.py, the PERF probes — lives in
-// postServeBootstrap, delivered as a file. CI asserts this
-// payload stays under 256 bytes and parses with bash -n
+// postServeBootstrap, delivered as a file. CI asserts each
+// line stays under 256 bytes, the total under 640, and the
+// payload parses with bash -n
 // (scripts/check-engine-bootstrap.py).
 //
 // Password: typed with echo off (`stty -echo` first), so the
@@ -1389,14 +1423,25 @@ static NSString *OCEngineStripANSI(NSString *line) {
 - (NSArray<NSString *> *)phase1Lines {
     NSString *pw = [[OCSettings shared] ensureServerPassword];
     NSString *quotedPw = [pw stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+    // The base image is the plain TermX slim image and carries
+    // no boot script; the script lives in the overlay at
+    // /usr/local/bin/opencode-boot.sh, fetched once from the
+    // t1 release. The hash compare doubles as the version and
+    // integrity check: a current script needs no network, so
+    // later boots work offline, and a stale or missing one is
+    // re-fetched. The fetched copy replaces the live script
+    // only after its hash verifies, so a failed fetch never
+    // breaks a working boot. Script-only fixes ship as a new
+    // release tag (t2, ...) and a new pin here.
+    NSString *hash = @"f0cd3f15d20bee2990a99d3adeca9e54d61f0c4816f03be8d6d7632e137076af";
     return @[
         @"stty -echo\n",
         [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
         @"stty echo\n",
-        // An image without the boot script (pre-r2) names the
-        // cause instead of failing silently: the update flow
-        // installs the current image, whose script this is.
-        @"[ -x /usr/local/bin/opencode-boot.sh ] && /usr/local/bin/opencode-boot.sh || echo \"ERROR boot script missing (update the system image)\"\n",
+        [NSString stringWithFormat:@"cd /usr/local/bin;H=%@\n", hash],
+        @"[ \"$(sha256sum opencode-boot.sh 2>/dev/null|cut -d' ' -f1)\" = $H ]||sudo curl -fsSL https://github.com/spyboi-dev/opencode-ios/releases/download/t1/boot.sh -o opencode-boot.sh.new\n",
+        @"[ -f opencode-boot.sh.new ]&&{ [ \"$(sha256sum opencode-boot.sh.new|cut -d' ' -f1)\" = $H ]&&sudo mv opencode-boot.sh.new opencode-boot.sh||sudo rm -f opencode-boot.sh.new; };sudo chmod +x opencode-boot.sh;:\n",
+        @"[ -x opencode-boot.sh ]&&./opencode-boot.sh||echo \"ERROR boot script missing\"\n",
     ];
 }
 
@@ -1415,10 +1460,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // the file routes and shells have full read/write. Prove
     // it in the log from the serve process itself.
     [b appendString:@"sp=$(pgrep -f 'opencode serve' | head -n1); echo \"Serve user: $(ps -o user= -p $sp 2>/dev/null || echo unknown)\"\n"];
-    // Tools are baked in too; a missing one is logged, never
-    // apt-installed at boot (it would vanish on the next
-    // reboot anyway).
-    [b appendString:@"command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v rg >/dev/null 2>&1 && command -v gh >/dev/null 2>&1 && command -v bun >/dev/null 2>&1 && echo \"PROGRESS 89 Tools ready\" || echo \"ERROR A baked-in tool is missing (see above)\"\n"];
+    // The boot script installed the tools on first boot; a
+    // missing one is logged by name. gh and bun are not in
+    // the bundle: the agent installs them on demand.
+    [b appendString:@"for t in git python3 jq rg socat node opencode; do command -v $t >/dev/null 2>&1 || echo \"WARN tool missing: $t\"; done; command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v rg >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v node >/dev/null 2>&1 && command -v opencode >/dev/null 2>&1 && echo \"PROGRESS 89 Tools ready\" || echo \"ERROR A tool is missing (see above)\"\n"];
     // The vsock proxies: replace the image's plain socat units
     // with tuned listeners (backlog 64, TCP_NODELAY, 256 KB
     // buffers) so small HTTP requests are not delayed by Nagle
@@ -1664,7 +1709,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // tr keeps \12 (newline) here: without it the tail would
     // collapse into one line. Each line is cut to 200 chars
     // and prefixed, so the block stays bounded in the log.
-    [b appendString:@"tail -30 /tmp/opencode-serve.log 2>/dev/null | tr -cd '\\11\\12\\40-\\176' | cut -c1-200 | sed 's/^/DIAG serve: /'\n"];
+    [b appendString:@"tail -100 /tmp/opencode-serve.log 2>/dev/null | tr -cd '\\11\\12\\40-\\176' | cut -c1-200 | sed 's/^/DIAG serve: /'\n"];
     // The phase 1 PERF probes, carried into every snapshot so
     // a diagnostics fetch shows the guest-side endpoint
     // timings even when the console line was dropped.
@@ -1674,13 +1719,14 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // never visible. The next run's snapshot names it.
     [b appendString:@"echo \"DIAG loop: $(pgrep -f diag-loop.sh >/dev/null 2>&1 && echo running || echo DEAD)\"\n"];
     [b appendString:@"echo \"--- end cli diagnostics ---\"; } > /tmp/cli-diag.txt 2>&1\n"];
-    // Absolute home path, not `~`: the loop runs this script as
-    // root, so `~` expands to /root and the copy lands in
-    // /root/cli-diag.txt while the server reads
-    // /home/termx/cli-diag.txt — that is why every 16f1cc2
-    // fetch returned the first snapshot. chmod so the termx
-    // server can read the root-written copy.
-    [b appendString:@"cp /tmp/cli-diag.txt /home/termx/cli-diag.txt 2>/dev/null; chmod 644 /home/termx/cli-diag.txt 2>/dev/null; cp /tmp/cli-diag.txt /root/Projects/cli-diag.txt 2>/dev/null; true\n"];
+    // Absolute paths, not `~`: the fetch reads cli-diag.txt
+    // relative to the server's default location, which has been
+    // both /home/termx and /root (serve runs as root with
+    // HOME=/root from cwd /home/termx; device log 2026-12-06
+    // 22:54 fetch 1 missed with FileNotFoundError). Copy to
+    // every location the read can resolve to. chmod so any
+    // reader can open the root-written copies.
+    [b appendString:@"cp /tmp/cli-diag.txt /home/termx/cli-diag.txt 2>/dev/null; cp /tmp/cli-diag.txt /root/cli-diag.txt 2>/dev/null; cp /tmp/cli-diag.txt /root/Projects/cli-diag.txt 2>/dev/null; chmod 644 /home/termx/cli-diag.txt /root/cli-diag.txt 2>/dev/null; true\n"];
     [b appendString:@"EOF\n"];
     [b appendString:@"chmod +x /tmp/diag-snapshot.sh\n"];
     [b appendString:@"sh /tmp/diag-snapshot.sh\n"];

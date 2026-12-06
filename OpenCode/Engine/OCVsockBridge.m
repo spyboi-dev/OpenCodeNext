@@ -1,6 +1,7 @@
 // OCVsockBridge - see OCVsockBridge.h.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import "OCVsockBridge.h"
+#import "OCEngine.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <netinet/tcp.h>
@@ -141,11 +142,13 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
 // polling: when one direction hits EOF we shut down the write side of
 // the other, so the peer sees a clean EOF instead of a hang.
 - (void)handleClient:(int)client {
+    NSTimeInterval openedAt = [NSDate timeIntervalSinceReferenceDate];
     int vsock = _connectVsock(_vsockPort, kVsockConnectTimeoutMs);
     if (vsock < 0) {
         // Nothing listens in the guest yet (server not up, or the
         // guest-side socat proxy is not running). Fail fast with a
         // refused connection so health checks retry instead of hanging.
+        [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: guest connect failed (nothing listening in the guest)", _vsockPort]];
         [self untrackFd:client];
         close(client);
         return;
@@ -171,6 +174,10 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
     close(vsock);
     [self untrackFd:client];
     [self untrackFd:vsock];
+    // One line per connection, so a reconnect loop is visible in
+    // engine.log as short-lived connections instead of silence.
+    NSTimeInterval lived = [NSDate timeIntervalSinceReferenceDate] - openedAt;
+    [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: connection closed after %.1fs", _vsockPort, lived]];
 }
 
 - (void)pumpFrom:(int)src to:(int)dst {
@@ -184,11 +191,31 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
         if (ready <= 0) {
             // Timeout: keep waiting while the bridge runs; an error
             // or hangup ends this direction.
-            if (ready < 0) return;
-            if (!_running) return;
+            if (ready < 0) { shutdown(dst, SHUT_WR); return; }
+            if (!_running) { shutdown(dst, SHUT_WR); return; }
             continue;
         }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            // Hangup can arrive with bytes still buffered: drain
+            // what is readable first, then tell the peer no more
+            // bytes are coming. Returning without the shutdown
+            // left the peer waiting for an EOF that never came,
+            // so a dropped stream read as a hang until the
+            // client's own timeout.
+            if (pfd.revents & POLLIN) {
+                ssize_t n = read(src, buffer, sizeof(buffer));
+                if (n > 0) {
+                    ssize_t off = 0;
+                    while (off < n) {
+                        ssize_t w = write(dst, buffer + off, (size_t)(n - off));
+                        if (w <= 0) break;
+                        off += w;
+                    }
+                }
+            }
+            shutdown(dst, SHUT_WR);
+            return;
+        }
         if (!(pfd.revents & POLLIN)) continue;
         ssize_t n = read(src, buffer, sizeof(buffer));
         if (n <= 0) {
@@ -201,7 +228,7 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
         ssize_t off = 0;
         while (off < n) {
             ssize_t w = write(dst, buffer + off, (size_t)(n - off));
-            if (w <= 0) return;
+            if (w <= 0) { shutdown(dst, SHUT_WR); return; }
             off += w;
         }
     }

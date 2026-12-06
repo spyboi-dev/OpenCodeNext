@@ -8,6 +8,8 @@
 #import "OCLocalhostProxy.h"
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
+#import <os/proc.h>
 #import <errno.h>
 #import <limits.h>
 #import <stdio.h>
@@ -19,14 +21,141 @@
 // not as a function-pointer type.
 typedef const kernarium_runtime_api *(*OCKernariumGetApi)(void);
 
-// The Linux guest: 1024 MiB RAM. vCPUs scale with the host,
-// clamped to 2..4: with 2, serve alone saturated both cores
-// (119-136% CPU) while the TUI and tool shells queued behind
-// it, and simple chat requests timed out. The host has 6
-// cores, so 4 guest vCPUs leave the app and iOS their share.
-// The same count feeds plan_gpu_budget, whose gadget cache
-// cap follows the vCPU count.
-static const uint32_t kGuestMemoryMiB = 1024;
+// The Linux guest's RAM is decided by the device, TermX-style
+// (KernEngine.m TXComputeGuestMemoryMiB): physical RAM minus a
+// 1 GiB reserve for iOS and the app itself, rounded down to
+// the runtime's admitted 64 MiB steps, capped by the process
+// address-space measurement and by the runtime's own ceiling
+// (min(9152 MiB window, physical RAM), stepped; see
+// guest_memory_budget.hpp process_guest_memory_ceiling_mib).
+// Floor 1024 MiB. vCPUs scale with the host, clamped to 2..4:
+// with 2, serve alone saturated both cores (119-136% CPU)
+// while the TUI and tool shells queued behind it, and simple
+// chat requests timed out. The host has 6 cores, so 4 guest
+// vCPUs leave the app and iOS their share. The same count
+// feeds plan_gpu_budget, whose gadget cache cap follows the
+// vCPU count.
+static const uint32_t kGuestMemoryFloorMiB = 1024;
+static const uint64_t kGuestMemoryReserveBytes = 1ULL << 30;
+
+// The native kernel window the runtime must reserve for a
+// guest of guestBytes: the RAM, an auxiliary allowance of the
+// same size clamped to 1..4 GiB, and a fixed 1 GiB + 44 KiB
+// span (TermX TXNativeWindowBytes, mirroring
+// native_kernel_layout.hpp).
+static uint64_t OCNativeWindowBytes(uint64_t guestBytes) {
+    const uint64_t page = 4096;
+    uint64_t rounded = (guestBytes + page - 1) & ~(page - 1);
+    uint64_t allowance = rounded;
+    if (allowance < (1ULL << 30)) allowance = 1ULL << 30;
+    if (allowance > (4ULL << 30)) allowance = 4ULL << 30;
+    return rounded + allowance + (1ULL << 30) + (32ULL << 10) + 3 * 4096;
+}
+
+// The largest guest RAM whose native window fits the widest
+// free address run above 48 GiB in this process, minus a
+// 1 GiB + 64 MiB reserve; UINT32_MAX when the address space
+// is uncapped (Extended Virtual Addressing) or unmeasurable,
+// 0 when not even the smallest window fits. (TermX
+// TXAddressSpaceGuestMemoryCapMiB.)
+static uint32_t OCAddressSpaceGuestMemoryCapMiB(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
+        count < TASK_VM_INFO_COUNT || info.max_address == 0) {
+        return UINT32_MAX;
+    }
+    uint64_t maxAddress = info.max_address;
+    if (maxAddress >= (512ULL << 30)) {
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Address space: max %llu GiB (Extended Virtual Addressing), guest RAM uncapped",
+            (unsigned long long)(maxAddress >> 30)]];
+        return UINT32_MAX;
+    }
+    const uint64_t floorAddress = 48ULL << 30;
+    uint64_t cursor = floorAddress;
+    uint64_t widest = 0;
+    BOOL answered = YES;
+    while (cursor < maxAddress) {
+        vm_address_t region = (vm_address_t)cursor;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t regionInfo;
+        mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t result = vm_region_64(mach_task_self(), &region, &size,
+            VM_REGION_BASIC_INFO_64, (vm_region_info_t)&regionInfo,
+            &regionCount, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (result == KERN_INVALID_ADDRESS) {
+            if (maxAddress - cursor > widest) widest = maxAddress - cursor;
+            break;
+        }
+        if (result != KERN_SUCCESS || size == 0) { answered = NO; break; }
+        uint64_t begin = (uint64_t)region;
+        uint64_t end = begin + (uint64_t)size;
+        if (begin >= maxAddress) {
+            if (maxAddress - cursor > widest) widest = maxAddress - cursor;
+            break;
+        }
+        if (end <= cursor) break;
+        if (begin > cursor && begin - cursor > widest) widest = begin - cursor;
+        cursor = end;
+    }
+    if (!answered) return UINT32_MAX;
+    const uint64_t reserve = (1ULL << 30) + (64ULL << 20);
+    uint64_t room = widest > reserve ? widest - reserve : 0;
+    uint32_t capMiB = 0;
+    if (OCNativeWindowBytes(512ULL << 20) <= room) {
+        uint64_t low = 0;
+        uint64_t high = ((1ULL << 20) - 512) / 64;
+        while (low < high) {
+            uint64_t middle = (low + high + 1) / 2;
+            if (OCNativeWindowBytes((512 + middle * 64) << 20) <= room) low = middle;
+            else high = middle - 1;
+        }
+        capMiB = (uint32_t)(512 + low * 64);
+    }
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Address space: max %llu GiB, widest free run %llu MiB above 48 GiB, guest RAM cap %u MiB",
+        (unsigned long long)(maxAddress >> 30),
+        (unsigned long long)(widest >> 20), capMiB]];
+    return capMiB;
+}
+
+// The runtime's ceiling for this process: the iOS window
+// maximum (9152 MiB) and the host's RAM, whichever is lower,
+// never below 4096, taken down to the admitted steps
+// (512 + 64 MiB steps).
+static uint32_t OCGuestMemoryCeilingMiB(uint64_t physicalMiB) {
+    uint64_t top = 9152;
+    if (physicalMiB != 0 && physicalMiB < top) top = physicalMiB;
+    if (top < 4096) top = 4096;
+    return (uint32_t)(512 + (top - 512) / 64 * 64);
+}
+
+// Device-decided guest RAM: physical RAM minus the 1 GiB
+// reserve, capped by the address-space measurement and the
+// runtime ceiling, floored at 1024 MiB. Logs the inputs so
+// the choice is auditable from engine.log.
+static uint32_t OCComputeGuestMemoryMiB(uint64_t *outBudgetAvailable, uint32_t *outCeilingMiB) {
+    uint64_t physicalMiB = [NSProcessInfo processInfo].physicalMemory >> 20;
+    uint32_t ceilingMiB = OCGuestMemoryCeilingMiB(physicalMiB);
+    uint64_t budgetAvailable = (uint64_t)os_proc_available_memory();
+    uint64_t guestMiB = physicalMiB > 1024 ? physicalMiB - 1024 : 0;
+    guestMiB = (guestMiB / 64) * 64;
+    if (guestMiB > ceilingMiB) guestMiB = ceilingMiB;
+    uint32_t capMiB = OCAddressSpaceGuestMemoryCapMiB();
+    if (capMiB != UINT32_MAX) {
+        if (capMiB == 0) {
+            [[OCEngine shared] appendEngineLogSync:@"Address space cannot hold even the smallest guest window; guest RAM 512 MiB"];
+            guestMiB = 512;
+        } else if (guestMiB > capMiB) {
+            guestMiB = capMiB;
+        }
+    }
+    if (guestMiB < kGuestMemoryFloorMiB && capMiB != 0) guestMiB = kGuestMemoryFloorMiB;
+    if (outBudgetAvailable) *outBudgetAvailable = budgetAvailable;
+    if (outCeilingMiB) *outCeilingMiB = ceilingMiB;
+    return (uint32_t)guestMiB;
+}
 
 static uint32_t OCGuestCPUCount(void) {
     NSUInteger host = [NSProcessInfo processInfo].processorCount;
@@ -188,11 +317,12 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // instead of a -3 retry loop.
     _Atomic(NSInteger) _lastRunEndKind;
     _Atomic(BOOL) _processSpent;
-    // Guest memory for the next boot: kGuestMemoryMiB, lowered
-    // once after a memory refusal (the runtime's guidance:
-    // lower the size and try again).
+    // Guest memory for the next boot: device-decided at each
+    // boot (OCComputeGuestMemoryMiB), stepped down after a
+    // memory refusal (the runtime's guidance: lower the size
+    // and try again), at most 3 step-downs, never below 768.
     uint32_t _bootMemoryMiB;
-    BOOL _memoryRetryUsed;
+    NSUInteger _memoryStepDowns;
     // YES from stopGuest until the stop completes on the lifecycle
     // queue: a boot requested meanwhile queues behind it.
     BOOL _stopping;
@@ -253,7 +383,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         // for a quiesce in flight, and a boot must wait for a stop.
         _lifecycleQueue = dispatch_queue_create("dev.spyboy.opencode.lifecycle", DISPATCH_QUEUE_SERIAL);
         _quiesced = NO;
-        _bootMemoryMiB = kGuestMemoryMiB;
+        _bootMemoryMiB = kGuestMemoryFloorMiB;
         // The runtime framework is deliberately NOT loaded here.
         // dlopen runs the framework's static initializers, and one
         // that dies under LiveContainer would kill the launch before
@@ -595,7 +725,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // stop or quiesce in flight.
     _booting = YES;
     _bootAttempt = 0;
-    _memoryRetryUsed = NO;
+    _memoryStepDowns = 0;
     __weak typeof(self) weakSelf = self;
     dispatch_async(_lifecycleQueue, ^{
         typeof(self) strongSelf = weakSelf;
@@ -698,8 +828,18 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // health checks fail fast with connection-refused instead of
     // hanging while the server is not up yet.
     [self startBridges];
-    // Memory check first: the runtime says whether the process is
-    // likely to be killed for the guest size we ask for.
+    // Guest RAM is decided by the device at each boot; a
+    // step-down retry keeps its lowered size instead of
+    // re-measuring back up. Then the runtime says whether the
+    // process is likely to be killed for the size we ask for.
+    uint64_t budgetAvailable = 0;
+    uint32_t ceilingMiB = 0;
+    if (_memoryStepDowns == 0) {
+        _bootMemoryMiB = OCComputeGuestMemoryMiB(&budgetAvailable, &ceilingMiB);
+    } else {
+        budgetAvailable = (uint64_t)os_proc_available_memory();
+        ceilingMiB = OCGuestMemoryCeilingMiB([NSProcessInfo processInfo].physicalMemory >> 20);
+    }
     kernarium_runtime_gpu_budget budget;
     memset(&budget, 0, sizeof(budget));
     budget.struct_size = (uint32_t)sizeof(budget);
@@ -710,9 +850,11 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
             [[OCEngine shared] appendEngineLogSync:@"Warning: low memory headroom for the guest — booting anyway"];
         }
     }
-    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest resources: memoryMiB=%u vCPUs=%u budgetAvailable=%llu engineBytes=%llu shortOfFloor=%d",
-        _bootMemoryMiB, guestCPUs,
-        (unsigned long long)budget.available_bytes,
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest resources: memoryMiB=%u budgetAvailable=%llu reserve=%llu ceiling=%u vCPUs=%u engineBytes=%llu shortOfFloor=%d",
+        _bootMemoryMiB,
+        (unsigned long long)budgetAvailable,
+        (unsigned long long)kGuestMemoryReserveBytes,
+        ceilingMiB, guestCPUs,
         (unsigned long long)budget.engine_bytes,
         budget.short_of_floor ? 1 : 0]];
     _api->set_console_output_callback(ConsoleOutput, (__bridge void *)self);
@@ -889,10 +1031,12 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // the runtime's guidance. Pre-run failures (install,
     // pre-flight) never reach run() and keep their own
     // recovery in OCEngine.
-    if (result == KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED && isPendingBoot && !_memoryRetryUsed) {
-        _memoryRetryUsed = YES;
-        uint32_t lowered = _bootMemoryMiB > 768 ? 768 : _bootMemoryMiB / 2;
-        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Boot refused for memory at %u MiB; retrying once at %u MiB", _bootMemoryMiB, lowered]];
+    if (result == KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED && isPendingBoot && _memoryStepDowns < 3 && _bootMemoryMiB > 768) {
+        _memoryStepDowns++;
+        uint32_t lowered = _bootMemoryMiB - 512;
+        if (lowered < 768) lowered = 768;
+        lowered = 512 + (lowered - 512) / 64 * 64;
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Boot refused for memory at %u MiB; stepping down to %u MiB (step-down %lu of 3)", _bootMemoryMiB, lowered, (unsigned long)_memoryStepDowns]];
         _bootMemoryMiB = lowered;
         [self logPreviousSessionEndState];
         _lifecycleBusy = YES;

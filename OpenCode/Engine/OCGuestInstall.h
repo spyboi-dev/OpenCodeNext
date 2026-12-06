@@ -59,6 +59,10 @@ extern const long long kOCGuestImageSize;     // bytes of the extracted image
 // this file.
 + (nullable NSString *)installedImageVerifiedHashAt:(NSString *)rootfsPath;
 
+// Bytes an install or update downloads: the whole archive, as
+// the sum of its parts. The startup window names this size.
++ (long long)fullDownloadSize;
+
 // Full SHA-256 of the file, or nil when it cannot be read. The
 // launch update check uses this (not guestImageHashValidAt:) so a
 // mismatching hash can still be recorded in the fingerprint —

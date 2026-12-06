@@ -82,9 +82,15 @@ extension HomeFeature {
     case .connectionLost:
       state.unsettleNotices()
       // Speculative reads would only retry against a server that's gone;
-      // the reconnect's snapshot reads what they were for again.
+      // the reconnect's snapshot reads what they were for again. The
+      // snapshot itself is not speculative: it is the REST read that
+      // settles Connected, and it runs on its own channel. Cancelling
+      // it whenever the stream drops starves a slow server — each
+      // reconnect restarts the read from zero, so a stream that drops
+      // faster than the snapshot lands pins the status at
+      // Reconnecting while requests succeed. Let it finish; its
+      // success or failure settles the state honestly.
       return .merge(
-        .cancel(id: CancelID.refresh),
         .cancel(id: CancelID.attention),
         .cancel(id: CancelID.snapshotRetry),
         cancelBackgroundTranscriptReads(&state),

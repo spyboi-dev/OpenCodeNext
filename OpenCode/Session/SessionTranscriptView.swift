@@ -623,10 +623,16 @@ struct WorkingIndicator: View {
           Text(activity.title(at: context.date))
             .foregroundStyle(.secondary)
             .monospacedDigit()
+            .lineLimit(3)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
         }
       } else {
         Text(activity.title)
           .foregroundStyle(.secondary)
+          .lineLimit(3)
+          .truncationMode(.tail)
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
     // The size of the Used N rows around it, a step heavier so it reads as live.
@@ -725,25 +731,29 @@ struct WorkingLineRow: View {
   }
 
   private func line(_ pose: WorkingHandoffPose, offersMove: Bool) -> some View {
-    ReplyCopyGlyph()
-      .opacity(pose.copyOpacity)
-      .blur(radius: pose.copyBlur)
-      .scaleEffect(pose.copyScale)
-      .accessibilityHidden(true)
-      .padding(.leading, ReplyCopyGlyph.leading)
-      .overlay(alignment: .leading) {
-        // Shrinks about the copy glyph's centre, 9 pt in, where the orb sits.
-        let scale = pose.indicatorScale
-        WorkingIndicator(activity: activity)
-          .fixedSize()
-          .blur(radius: pose.indicatorBlur)
-          .scaleEffect(scale, anchor: .leading)
-          .offset(x: Self.copyCentre * (1 - scale))
-          .opacity(pose.indicatorOpacity)
-          .accessibilityActions {
-            if offersMove { Button("Move to Background", action: move) }
-          }
-      }
+    // A ZStack, not an overlay on the copy glyph: the indicator's
+    // text (a retry line can be long) must wrap inside the row's
+    // width, and an overlay proposes only the glyph's slot, which
+    // let the text run past the screen edge.
+    ZStack(alignment: .leading) {
+      // Shrinks about the copy glyph's centre, 9 pt in, where the orb sits.
+      let scale = pose.indicatorScale
+      WorkingIndicator(activity: activity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .blur(radius: pose.indicatorBlur)
+        .scaleEffect(scale, anchor: .leading)
+        .offset(x: Self.copyCentre * (1 - scale))
+        .opacity(pose.indicatorOpacity)
+        .accessibilityActions {
+          if offersMove { Button("Move to Background", action: move) }
+        }
+      ReplyCopyGlyph()
+        .opacity(pose.copyOpacity)
+        .blur(radius: pose.copyBlur)
+        .scaleEffect(pose.copyScale)
+        .accessibilityHidden(true)
+        .padding(.leading, ReplyCopyGlyph.leading)
+    }
   }
 
   /// The copy glyph's centre from the text edge (its 44 pt slot starts 13 pt out).

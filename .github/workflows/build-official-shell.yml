@@ -90,11 +90,18 @@ jobs:
           if grep -q "termux@termx" OpenCode/Engine/OCEngine.m; then echo "FAIL old prompt marker present"; exit 1; fi
           if grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration" | grep -q .; then echo "FAIL termux outside home migration"; grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration"; exit 1; fi
           if grep -R "termux" OpenCode/Engine --include='*.swift' --include='*.h' | grep -q .; then echo "FAIL termux in Engine Swift/headers"; exit 1; fi
-          # Boot logic lives in the guest image
-          # (/usr/local/bin/opencode-boot.sh, fixture-tested at
-          # image build); phase 1 only invokes it.
+          # Boot logic lives in the boot script (fetched by
+          # phase 1 into the overlay, fixture-tested in
+          # rootfs-build); the base image is the plain TermX
+          # slim fix10 (TermX pin hashes).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "rootfs-20261206-slim-r2" OpenCode/Engine/OCGuestInstall.m
+          grep -q "releases/download/t1/boot.sh" OpenCode/Engine/OCEngine.m
+          grep -q "rootfs-termx-fix10" OpenCode/Engine/OCGuestInstall.m
+          grep -q "58a52f4d6a88ea4ae7ce9d9e6aab44f97870f9b0d6c164768694590ca74d3990" OpenCode/Engine/OCGuestInstall.m
+          grep -q "1d90a9d5cd5194925c495643de2732fa33544f8cd82bd589b1bb2ab3d17d0089" OpenCode/Engine/OCGuestInstall.m
+          grep -q "Guest resources: memoryMiB=" OpenCode/Engine/KernGlue.m
+          grep -q "budgetAvailable=" OpenCode/Engine/KernGlue.m
+          grep -q "stepping down to" OpenCode/Engine/KernGlue.m
           # Files visibility: Documents exposure, Files row, and no
           # engine data paths outside Documents (the legacy tmp
           # overlay migration source is the one named exception).
@@ -142,10 +149,10 @@ jobs:
           grep -q "FileOperations.copyGuestToLocal" OpenCode/Session/ExportProjectFeature.swift
           grep -q "FileOperations.copyLocalFilesToGuest" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
           # Serve runs as root with HOME=/root; the config
-          # migration and serve launch live in the guest
-          # image's opencode-boot.sh (fixture-tested at image
-          # build), invoked from phase 1. The post-serve
-          # script still proves the serve user on device.
+          # migration and serve launch live in the boot script
+          # (fixture-tested in rootfs-build), invoked from
+          # phase 1. The post-serve script still proves the
+          # serve user on device.
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
           grep -q "Serve user:" OpenCode/Engine/OCEngine.m
           # Browser uses the existing file routes plus the shell

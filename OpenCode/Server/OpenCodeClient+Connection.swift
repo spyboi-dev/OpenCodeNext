@@ -26,7 +26,13 @@ nonisolated extension OpenCodeClient {
   @concurrent
   static func requestDefaultDirectory(_ server: OpenCodeServer) async -> String? {
     let payload: DefaultLocationPayload? = try? await request(path: "/api/location", retry: .once, server: server)
-    return payload.flatMap { $0.directory.isEmpty ? nil : $0.directory }
+    guard let directory = payload?.directory, !directory.isEmpty else { return nil }
+    // The on-phone guest's server runs as root (HOME=/root), so
+    // its default location is /root and new sessions opened in
+    // a project named "root". The guest's home project is the
+    // termx home folder; serve keeps running as root.
+    if OpenCodeServer.isLoopback(server.url), directory == "/root" { return "/home/termx" }
+    return directory
   }
 
   @concurrent

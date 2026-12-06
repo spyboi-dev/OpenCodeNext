@@ -84,6 +84,10 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 // Update (plus Start to boot as-is) instead of auto-starting
 // into the old image. Set by the launch update check.
 @property (nonatomic, readonly) BOOL updateAvailable;
+// Bytes the pending update will download (the base image
+// archive). Set by the launch update check; the startup
+// window names the size.
+@property (nonatomic, readonly) long long updateDownloadBytes;
 // YES while the launch update check (background, at cold launch)
 // is still running. Auto-start waits for it to settle.
 @property (nonatomic, readonly) BOOL launchUpdateCheckInFlight;

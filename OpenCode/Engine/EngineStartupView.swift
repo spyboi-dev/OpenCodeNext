@@ -211,12 +211,20 @@ struct EngineStartupView: View {
   private var detailText: String? {
     switch engine.phase {
     case .updateAvailable:
-      "A newer system image is ready to install"
+      updateDetailText
     case .failed(let reason):
       presentedReason(reason)
     case .installing, .starting, .running:
       nil
     }
+  }
+
+  /// The update's download size, named plainly.
+  private var updateDetailText: String {
+    let bytes = engine.updateDownloadBytes
+    guard bytes > 0 else { return "A newer system image is ready to install" }
+    let size = bytes < 1_000_000 ? "\(max(1, Int(bytes / 1000))) KB" : "\(megabytes(bytes)) MB"
+    return "Download · \(size)"
   }
 
   /// A one-line status carries no trailing period.

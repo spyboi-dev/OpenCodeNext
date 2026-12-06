@@ -326,7 +326,9 @@ struct HomeConnectionFeature {
       var sinceOverflowReconnect: (@Sendable () -> Duration)?
       let operationID = UUID().uuidString
       let log = AppLog.stream
+      var attempt = 0
       while !Task.isCancelled {
+        attempt += 1
         if races { target = link.resolve(server) }
         var connected = false
         var overflowed = false
@@ -352,6 +354,7 @@ struct HomeConnectionFeature {
             for try await event in stream {
               if event == .connected {
                 connected = true
+                attempt = 1
                 schedule.reset()
                 link.adopt(target)
                 log.info("Connected over \(ConnectionRoute(url: target.url).rawValue)")
@@ -365,9 +368,9 @@ struct HomeConnectionFeature {
             overflowed = error is EventStreamOverflow
             let lasted = (ContinuousClock.now - opened).logSummary
             if let failure = error as? OpenCodeClientError {
-              log.notice("Stream \(connected ? "dropped after \(lasted)" : "failed"): \(failure.statusCode.map { "HTTP \($0)" } ?? failure.transport?.rawValue ?? "stream ended")")
+              log.notice("Stream \(connected ? "dropped after \(lasted)" : "failed") (attempt \(attempt)): \(failure.statusCode.map { "HTTP \($0)" } ?? failure.transport?.rawValue ?? "stream ended")")
             } else {
-              log.notice("Stream \(connected ? "dropped after \(lasted)" : "failed"): \(OpenCodeClient.logDescription(error))")
+              log.notice("Stream \(connected ? "dropped after \(lasted)" : "failed") (attempt \(attempt)): \(OpenCodeClient.logDescription(error))")
             }
             if let failure = error as? OpenCodeClientError, failure.statusCode == 401 {
               log.error("Stopped: the server rejected the credentials")
@@ -398,7 +401,7 @@ struct HomeConnectionFeature {
         }
         races = server.candidateURLs.count > 1
         guard let pause = schedule.next(after: .transient(retryAfter: nil)) else { return }
-        log.notice("Reconnecting: \(pause.kind.logSummary), sooner if the route changes or the server answers")
+        log.notice("Reconnecting (attempt \(attempt + 1)): \(pause.kind.logSummary), sooner if the route changes or the server answers")
         let cued = LockIsolated(false)
         guard await pause.run(wake: {
           await networkPath.nextReconnectCue(server: server.persistenceID)
