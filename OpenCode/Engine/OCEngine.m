@@ -1433,7 +1433,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // only after its hash verifies, so a failed fetch never
     // breaks a working boot. Script-only fixes ship as a new
     // release tag (t2, ...) and a new pin here.
-    NSString *hash = @"f0cd3f15d20bee2990a99d3adeca9e54d61f0c4816f03be8d6d7632e137076af";
+    NSString *hash = @"3b26824547c79dd9bb0389e97491d2c9ead1946afa2bfd3cb6182a23ee2c9d70";
     return @[
         @"stty -echo\n",
         [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
