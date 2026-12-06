@@ -161,6 +161,12 @@ static BOOL FileHasSize(NSString *path, long long expected) {
 }
 
 // Human-readable byte counts for the log (TermX TXFormatBytes).
+// Decimal gigabytes with one decimal, for the free-space reason
+// the startup window shows ("4.6 GB needed, 2.1 GB free").
+static NSString *OCFormatGB(unsigned long long bytes) {
+    return [NSString stringWithFormat:@"%.1f GB", (double)bytes / 1e9];
+}
+
 static NSString *OCFormatBytes(unsigned long long bytes) {
     if (bytes >= (1ULL << 30)) {
         return [NSString stringWithFormat:@"%.2f GiB", (double)bytes / (double)(1ULL << 30)];
@@ -249,9 +255,14 @@ static unsigned long long OCFreeSpaceAtPath(NSString *path) {
 // Progress is always reported on the main queue (the interface
 // contract in OCGuestInstall.h); the install itself runs on a
 // background queue.
-static void ReportProgress(void (^progress)(double, NSString *), double fraction, NSString *step) {
+static void ReportProgress(void (^progress)(double, NSString *, long long, long long, NSInteger, NSInteger),
+                           double fraction, NSString *step,
+                           long long bytesReceived, long long bytesTotal,
+                           NSInteger part, NSInteger partTotal) {
     if (!progress) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ progress(fraction, step); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        progress(fraction, step, bytesReceived, bytesTotal, part, partTotal);
+    });
 }
 
 // OCChunkedDownload: one background download, owned for the
@@ -689,32 +700,51 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
 // that is a valid ext4 image boots exactly like the current one,
 // and the update is offered separately. Only a file that cannot
 // be a guest image at all — wrong size, or not ext4 — is damaged.
+// Launch recovery for an interrupted swap: the pipeline moves the
+// live image to .old, moves .new into place, records the
+// fingerprint, then deletes .old. A kill between those steps must
+// not strand the phone imageless or leave a stale .old behind.
++ (void)recoverInterruptedSwapAt:(NSString *)rootfsPath {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *oldPath = [rootfsPath stringByAppendingString:@".old"];
+    BOOL live = [fm fileExistsAtPath:rootfsPath];
+    BOOL old = [fm fileExistsAtPath:oldPath];
+    if (!live && old) {
+        if ([fm moveItemAtPath:oldPath toPath:rootfsPath error:nil]) {
+            OCInstallLog(@"Install recovery: restored previous image");
+        }
+    } else if (live && old) {
+        [fm removeItemAtPath:oldPath error:nil];
+        OCInstallLog(@"Install recovery: removed leftover previous image after a completed swap");
+    }
+}
+
 + (BOOL)guestInstalledAt:(NSString *)rootfsPath error:(NSString **)error {
+    [self recoverInterruptedSwapAt:rootfsPath];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attrs = [fm attributesOfItemAtPath:rootfsPath error:nil];
     if (!attrs) {
-        if (error) *error = @"guest image is not installed";
-        return NO;
-    }
-    if (kOCGuestImageSize > 0 && [attrs fileSize] != (unsigned long long)kOCGuestImageSize) {
-        if (error) *error = @"guest image is damaged (wrong size) — reinstall";
+        if (error) *error = @"The system image is not installed";
         return NO;
     }
     // This exact file was already hash-verified: the verdict
-    // stands, whatever release it was verified as.
+    // stands, whatever release it was verified as. The fingerprint
+    // is checked before any size comparison: an older release's
+    // image has a different size than this build's, and a size
+    // gate here would call every older image damaged.
     if ([self verifiedFingerprintMatchesPath:rootfsPath attrs:attrs]) return YES;
     // Not yet verified by this build, or the file changed since it
     // was: a half-extracted file still carries write bits, so it
     // is not installed — and hashing it would only waste a second.
     if ([attrs filePosixPermissions] & 0222) {
-        if (error) *error = @"guest image is not verified — reinstall";
+        if (error) *error = @"The system image is not verified. Reinstall it";
         return NO;
     }
     // Read-only, no fingerprint: an image installed by an older
     // build, or an older release. If it is a real ext4 image it
     // boots; only a file that is not ext4 at all is damaged.
     if ([self imageLooksLikeExt4At:rootfsPath]) return YES;
-    if (error) *error = @"guest image is damaged — reinstall";
+    if (error) *error = @"The system image is damaged. Reinstall it";
     return NO;
 }
 
@@ -795,7 +825,7 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     NSError *hashError = nil;
     NSString *hash = SHA256OfFile(rootfsPath, &hashError);
     if (!hash || ![hash isEqualToString:kOCGuestImageSHA256]) {
-        if (error) *error = @"the guest image is damaged — reinstall";
+        if (error) *error = @"The downloaded system image is damaged. Try again";
         return NO;
     }
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:rootfsPath error:nil];
@@ -816,13 +846,13 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
 + (BOOL)gunzipFile:(NSString *)src to:(NSString *)dst progress:(void (^)(unsigned long long))progress error:(NSString **)error {
     gzFile gz = gzopen(src.UTF8String, "rb");
     if (!gz) {
-        if (error) *error = @"could not open the downloaded archive";
+        if (error) *error = @"Couldn’t open the downloaded archive";
         return NO;
     }
     FILE *out = fopen(dst.UTF8String, "wb");
     if (!out) {
         gzclose(gz);
-        if (error) *error = @"could not write the guest image";
+        if (error) *error = @"Couldn’t write the system image";
         return NO;
     }
     // 1 MiB stdio buffer, set before any I/O on the stream: the
@@ -837,7 +867,7 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     if (!buffer) {
         fclose(out);
         gzclose(gz);
-        if (error) *error = @"could not allocate the extraction buffer";
+        if (error) *error = @"Couldn’t start extraction";
         return NO;
     }
     int n;
@@ -857,8 +887,8 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     if (!ok) {
         [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
         if (error) {
-            *error = stopped ? @"Install paused — the verified archive is kept, tap Install to continue"
-                             : @"the downloaded archive is corrupt";
+            *error = stopped ? @"Install paused. The verified archive is kept; tap Try Again to continue"
+                             : @"The downloaded archive is corrupt. Try again";
         }
     }
     return ok;
@@ -929,6 +959,9 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
         });
     };
 
+    // An interrupted swap from a killed earlier attempt is healed
+    // before anything else reads the live path.
+    [self recoverInterruptedSwapAt:rootfsPath];
     // Skip only when the installed image is already this build's
     // release. An older valid image is NOT skipped: Install (and
     // Update) means "get the current image", and the pipeline swaps
@@ -1000,25 +1033,57 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     // image is verified, so a failed or cancelled update leaves
     // the working image in place (see below).
 
+    // Resume from the furthest verified stage. A size-correct .new
+    // from an interrupted attempt goes straight to verification
+    // (or to the swap when its fingerprint already proves it);
+    // only a .new that fails verification falls back to
+    // re-extraction, and only a missing archive falls back to
+    // downloading.
+    NSString *newPath = [rootfsPath stringByAppendingString:@".new"];
+    BOOL haveExtractedNew = FileHasSize(newPath, kOCGuestImageSize);
+    BOOL extractedVerified = NO;
+    if (haveExtractedNew) {
+        NSDictionary *newAttrs = [fm attributesOfItemAtPath:newPath error:nil];
+        BOOL fingerprinted = newAttrs != nil &&
+            [self verifiedFingerprintMatchesPath:newPath attrs:newAttrs] &&
+            [[self verifiedRootfsFingerprint][@"sha256"] isEqualToString:kOCGuestImageSHA256];
+        OCInstallLog(fingerprinted ? @"Install resume: stage=swap" : @"Install resume: stage=verify");
+        ReportProgress(progress, 0.95, @"Verifying…", 0, 0, 0, 0);
+        NSString *resumeVerifyError = nil;
+        if (fingerprinted || [self guestImageHashValidAt:newPath error:&resumeVerifyError]) {
+            extractedVerified = YES;
+        } else {
+            OCInstallLog(@"Extracted image failed verification — re-extracting");
+            [fm removeItemAtPath:newPath error:nil];
+            haveExtractedNew = NO;
+        }
+    } else if (haveVerifiedGz) {
+        OCInstallLog(@"Install resume: stage=extract");
+    } else {
+        OCInstallLog(@"Install resume: stage=download");
+    }
+
     // Free-space gate (TermX Phase 1: a download that dies on a
     // full disk used to look like a network failure, and the user
-    // was sent to check Wi-Fi). Peak disk use is the assembled .gz
-    // plus the extracted image plus the old image (it stays until
-    // the swap), plus margin. The parts are deleted after assembly,
-    // so they do not add to the extraction peak. Fails cleanly with
-    // the real numbers instead of dying mid-extraction.
-    unsigned long long freeSpace = OCFreeSpaceAtPath(tmpDir);
-    // The archive only needs downloading when it is not already
-    // verified on disk (see above): its size is already counted
-    // in freeSpace then, so it must not be added to the need.
-    unsigned long long neededSpace = (haveVerifiedGz ? 0 : gzSize) + (unsigned long long)kOCGuestImageSize + (512ULL << 20);
-    if ([fm fileExistsAtPath:rootfsPath]) neededSpace += (unsigned long long)kOCGuestImageSize;
-    OCInstallLog([NSString stringWithFormat:@"Install: %@ free, %@ needed for the guest image",
-                  OCFormatBytes(freeSpace), OCFormatBytes(neededSpace)]);
-    if (freeSpace > 0 && freeSpace < neededSpace) {
-        finish(NO, [NSString stringWithFormat:@"not enough free space — the install needs %@ free, this phone has %@",
-                    OCFormatBytes(neededSpace), OCFormatBytes(freeSpace)]);
-        return;
+    // was sent to check Wi-Fi). Peak additional disk is the
+    // archive (only when it still needs downloading) plus the
+    // extracted .new plus margin. The live image is NOT added:
+    // it already sits on disk, so freeSpace already excludes it,
+    // and the swap renames rather than copies. (The old gate
+    // added the live image again and refused installs with
+    // several GB actually free.) Skipped entirely at the swap
+    // stage, which needs no new space. Fails cleanly with the
+    // real numbers instead of dying mid-extraction.
+    if (!extractedVerified) {
+        unsigned long long freeSpace = OCFreeSpaceAtPath(tmpDir);
+        unsigned long long neededSpace = (haveVerifiedGz ? 0 : gzSize) + (unsigned long long)kOCGuestImageSize + (512ULL << 20);
+        OCInstallLog([NSString stringWithFormat:@"Install: %@ free, %@ needed for the guest image",
+                      OCFormatBytes(freeSpace), OCFormatBytes(neededSpace)]);
+        if (freeSpace > 0 && freeSpace < neededSpace) {
+            finish(NO, [NSString stringWithFormat:@"Not enough free space: %@ needed, %@ free",
+                        OCFormatGB(neededSpace), OCFormatGB(freeSpace)]);
+            return;
+        }
     }
 
     // Download each chunk in order. A chunk that is already on disk
@@ -1026,13 +1091,16 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     // Skipped entirely when a verified archive is already on disk
     // (haveVerifiedGz above): the loop condition keeps it from
     // running at all, and the assembly below is guarded the same way.
-    for (NSInteger i = 0; i < kOCGuestImageChunkCount && !haveVerifiedGz; i++) {
+    for (NSInteger i = 0; i < kOCGuestImageChunkCount && !haveVerifiedGz && !extractedVerified; i++) {
         NSString *chunkPath = chunkPaths[(NSUInteger)i];
         if (FileHasSize(chunkPath, kOCGuestImageChunkSizes[i]) && FileHasHash(chunkPath, kOCGuestImageChunkSHA256[i])) {
             OCInstallLog([NSString stringWithFormat:@"Part %ld of %ld already downloaded and verified — keeping it",
                           (long)(i + 1), (long)kOCGuestImageChunkCount]);
+            long long keptBytes = 0;
+            for (NSInteger k = 0; k <= i; k++) keptBytes += kOCGuestImageChunkSizes[k];
             ReportProgress(progress, (double)i / (double)kOCGuestImageChunkCount * 0.6,
-                           [NSString stringWithFormat:@"Part %ld of %ld already downloaded…", (long)(i + 1), (long)kOCGuestImageChunkCount]);
+                           [NSString stringWithFormat:@"Part %ld of %ld already downloaded…", (long)(i + 1), (long)kOCGuestImageChunkCount],
+                           keptBytes, (long long)gzSize, i + 1, kOCGuestImageChunkCount);
             continue;
         }
         [fm removeItemAtPath:chunkPath error:nil];
@@ -1043,10 +1111,15 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
             NSString *step = [NSString stringWithFormat:@"Downloading part %ld of %ld…", (long)(chunkIndex + 1), (long)kOCGuestImageChunkCount];
             OCInstallLog([NSString stringWithFormat:@"Downloading part %ld of %ld… (attempt %d)",
                           (long)(chunkIndex + 1), (long)kOCGuestImageChunkCount, attempt]);
-            ReportProgress(progress, (double)chunkIndex / (double)kOCGuestImageChunkCount * 0.6, step);
+            long long priorBytes = 0;
+            for (NSInteger k = 0; k < chunkIndex; k++) priorBytes += kOCGuestImageChunkSizes[k];
+            ReportProgress(progress, (double)chunkIndex / (double)kOCGuestImageChunkCount * 0.6, step,
+                           priorBytes, (long long)gzSize, chunkIndex + 1, kOCGuestImageChunkCount);
             chunkOK = DownloadChunk(chunkURL, chunkPath, ^(double chunkFraction) {
                 double overall = (double)chunkIndex + chunkFraction;
-                ReportProgress(progress, overall / (double)kOCGuestImageChunkCount * 0.6, step);
+                long long received = priorBytes + (long long)(chunkFraction * (double)kOCGuestImageChunkSizes[chunkIndex]);
+                ReportProgress(progress, overall / (double)kOCGuestImageChunkCount * 0.6, step,
+                               received, (long long)gzSize, chunkIndex + 1, kOCGuestImageChunkCount);
             });
             if (chunkOK) {
                 chunkOK = FileHasSize(chunkPath, kOCGuestImageChunkSizes[i]) && FileHasHash(chunkPath, kOCGuestImageChunkSHA256[i]);
@@ -1061,20 +1134,23 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
             }
         }
         if (!chunkOK) {
-            finish(NO, [NSString stringWithFormat:@"could not download part %ld of %ld — check Wi-Fi and try again", (long)(i + 1), (long)kOCGuestImageChunkCount]);
+            finish(NO, [NSString stringWithFormat:@"Part %ld of %ld couldn’t download. Check Wi-Fi and try again", (long)(i + 1), (long)kOCGuestImageChunkCount]);
             return;
         }
     }
 
-    if (haveVerifiedGz) {
-        ReportProgress(progress, 0.6, @"Archive ready…");
+    if (extractedVerified) {
+        // Resumed at verify/swap: no download, assembly, or
+        // extraction left to do.
+    } else if (haveVerifiedGz) {
+        ReportProgress(progress, 0.6, @"Archive ready…", 0, 0, 0, 0);
     } else {
-        ReportProgress(progress, 0.6, @"Verifying the download…");
+        ReportProgress(progress, 0.6, @"Verifying the download…", 0, 0, 0, 0);
         if (!AssembleChunks(chunkPaths, gzPath) || !FileHasHash(gzPath, kOCGuestImageGzSHA256)) {
             [fm removeItemAtPath:gzPath error:nil];
             // The parts are kept (each passed its own SHA-256), so the next
             // Install only re-assembles instead of re-downloading.
-            finish(NO, @"the download is damaged — try again");
+            finish(NO, @"The download is damaged. Try again");
             return;
         }
         // The .gz is verified: the parts are redundant now (a later
@@ -1088,72 +1164,90 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
         }
         OCInstallLog(@"Download verified — part files removed to free space for extraction");
     }
-    ReportProgress(progress, 0.7, @"Extracting…");
-    // Extract to a side file, not the live image: the installed
-    // image keeps booting until the new one is verified, and a
-    // failed update leaves it untouched instead of deleting a
-    // working image and failing halfway (the 2026-11-23 lesson:
-    // an update must never brick a setup that already works).
-    // A stale .new from a killed earlier pipeline is dropped
-    // first so a later free-space check stays honest.
-    NSString *newPath = [rootfsPath stringByAppendingString:@".new"];
-    [fm removeItemAtPath:newPath error:nil];
-    OCInstallLog(@"Extracting the image — 1.78 GB, progress every 10%");
-    __block NSInteger lastExtractLoggedPercent = 0;
-    NSString *extractError = nil;
-    if (![self gunzipFile:gzPath to:newPath progress:^(unsigned long long bytesWritten) {
-        double f = (double)bytesWritten / (double)kOCGuestImageSize;
-        NSInteger pct = (NSInteger)(f * 100.0);
-        if (pct >= lastExtractLoggedPercent + 10) {
-            lastExtractLoggedPercent = (pct / 10) * 10;
-            OCInstallLog([NSString stringWithFormat:@"Extraction: %ld%% · %@ of %@ written · footprint %@",
-                          (long)pct,
-                          OCFormatBytes(bytesWritten),
-                          OCFormatBytes((unsigned long long)kOCGuestImageSize),
-                          OCFormatBytes(OCCurrentFootprintBytes())]);
-            ReportProgress(progress, 0.7 + f * 0.25, @"Extracting…");
-        }
-    } error:&extractError]) {
-        finish(NO, extractError);
-        return;
-    }
-    OCInstallLog(@"Extraction finished — verifying the image…");
-    // The verified .gz is NOT deleted here any more: it stays
-    // until the swap below succeeds, so a kill during the verify
-    // or the swap costs a re-extraction, never a re-download.
-    ReportProgress(progress, 0.95, @"Verifying…");
-    // The pipeline's own one-time verify, not guestInstalledAt:
-    // the just-extracted file still carries write bits until the
-    // chmod below, and guestInstalledAt treats that as unverified.
-    NSString *verifyError = nil;
-    if (![self guestImageHashValidAt:newPath error:&verifyError]) {
+    if (!extractedVerified) {
+        ReportProgress(progress, 0.7, @"Extracting…", 0, 0, 0, 0);
+        // Extract to a side file, not the live image: the installed
+        // image keeps booting until the new one is verified, and a
+        // failed update leaves it untouched instead of deleting a
+        // working image and failing halfway (the 2026-11-23 lesson:
+        // an update must never brick a setup that already works).
+        // A stale .new from a killed earlier pipeline is dropped
+        // first so a later free-space check stays honest. (A
+        // size-correct .new was already resumed above and never
+        // reaches this deletion.)
         [fm removeItemAtPath:newPath error:nil];
-        finish(NO, verifyError ?: @"image verification failed");
-        return;
+        OCInstallLog(@"Extracting the image — 1.78 GB, progress every 10%");
+        __block NSInteger lastExtractLoggedPercent = 0;
+        NSString *extractError = nil;
+        if (![self gunzipFile:gzPath to:newPath progress:^(unsigned long long bytesWritten) {
+            double f = (double)bytesWritten / (double)kOCGuestImageSize;
+            NSInteger pct = (NSInteger)(f * 100.0);
+            if (pct >= lastExtractLoggedPercent + 10) {
+                lastExtractLoggedPercent = (pct / 10) * 10;
+                OCInstallLog([NSString stringWithFormat:@"Extraction: %ld%% · %@ of %@ written · footprint %@",
+                              (long)pct,
+                              OCFormatBytes(bytesWritten),
+                              OCFormatBytes((unsigned long long)kOCGuestImageSize),
+                              OCFormatBytes(OCCurrentFootprintBytes())]);
+                ReportProgress(progress, 0.7 + f * 0.25, @"Extracting…", 0, 0, 0, 0);
+            }
+        } error:&extractError]) {
+            finish(NO, extractError);
+            return;
+        }
+        OCInstallLog(@"Extraction finished — verifying the image…");
+        // The verified .gz is NOT deleted here any more: it stays
+        // until the swap below succeeds, so a kill during the verify
+        // or the swap costs a re-extraction, never a re-download.
+        ReportProgress(progress, 0.95, @"Verifying…", 0, 0, 0, 0);
+        // The pipeline's own one-time verify, not guestInstalledAt:
+        // the just-extracted file still carries write bits until the
+        // chmod below, and guestInstalledAt treats that as unverified.
+        NSString *verifyError = nil;
+        if (![self guestImageHashValidAt:newPath error:&verifyError]) {
+            [fm removeItemAtPath:newPath error:nil];
+            finish(NO, verifyError ?: @"The system image couldn’t be verified. Try again");
+            return;
+        }
     }
     // The runtime requires a read-only image: no write bits at all.
     NSDictionary *attrs = @{NSFilePosixPermissions : @(0444)};
     [fm setAttributes:attrs ofItemAtPath:newPath error:nil];
-    // Swap only now that the new image is verified: the old image
-    // is removed and the new one moved into its place (same
-    // directory, so the move is a rename). The fingerprint was
-    // recorded for the .new path by the verify above; re-record
-    // it for the final path with the known-good hash, so the
-    // cheap installed check answers from it from now on.
-    [fm removeItemAtPath:rootfsPath error:nil];
+    // Swap only now that the new image is verified. Order: live
+    // -> .old, .new -> live, record the fingerprint, delete
+    // .old. The old code deleted the live image first, so a
+    // failed move left no image at all while its error claimed
+    // the old one was still in place. Same directory throughout,
+    // so every move is a rename. A failure after live -> .old
+    // rolls .old back; a kill anywhere in the sequence is healed
+    // by recoverInterruptedSwapAt: on the next launch or install.
+    // The verified .new is kept on swap failure so the next
+    // attempt resumes at the swap.
+    NSString *oldPath = [rootfsPath stringByAppendingString:@".old"];
+    [fm removeItemAtPath:oldPath error:nil];
+    BOOL hadLive = [fm fileExistsAtPath:rootfsPath];
     NSError *swapError = nil;
+    if (hadLive && ![fm moveItemAtPath:rootfsPath toPath:oldPath error:&swapError]) {
+        OCInstallLog([NSString stringWithFormat:@"Install swap failed moving the previous image aside: %@", swapError.localizedDescription ?: @"unknown"]);
+        finish(NO, @"Couldn’t install the new image. The previous image is still in place");
+        return;
+    }
     if (![fm moveItemAtPath:newPath toPath:rootfsPath error:&swapError]) {
-        [fm removeItemAtPath:newPath error:nil];
-        finish(NO, @"could not install the new image — the old image is still in place");
+        OCInstallLog([NSString stringWithFormat:@"Install swap failed moving the new image in: %@", swapError.localizedDescription ?: @"unknown"]);
+        BOOL restored = hadLive && [fm moveItemAtPath:oldPath toPath:rootfsPath error:nil];
+        if (restored) OCInstallLog(@"Install swap rolled back: previous image restored");
+        finish(NO, restored ? @"Couldn’t install the new image. The previous image was restored"
+                            : @"Couldn’t install the new image. Try again");
         return;
     }
     NSDictionary *finalAttrs = [fm attributesOfItemAtPath:rootfsPath error:nil];
     if (finalAttrs) [self recordVerifiedFingerprintForPath:rootfsPath attrs:finalAttrs hash:kOCGuestImageSHA256];
+    [fm removeItemAtPath:oldPath error:nil];
     // Only now, with the new image swapped in and fingerprinted,
     // is the archive redundant: delete it.
     [fm removeItemAtPath:gzPath error:nil];
     OCInstallLog(@"Install complete — guest image ready");
-    ReportProgress(progress, 1.0, @"Ready");
+    ReportProgress(progress, 1.0, @"Ready", 0, 0, 0, 0);
     finish(YES, nil);
 }
 

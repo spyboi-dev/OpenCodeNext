@@ -40,6 +40,14 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 + (instancetype)shared;
 @property (nonatomic, readonly) OCEngineState state;
 @property (nonatomic, readonly) NSString *stateDescription;
+// Why the last install or boot failed, in the failure site's own
+// words (free space with numbers, the part that couldn't
+// download, the swap that rolled back). The startup window shows
+// this instead of a generic "Engine error"; nil when nothing
+// has failed. lastFailureWasInstall distinguishes an install
+// failure (Try Again resumes the install) from a boot failure.
+@property (nonatomic, readonly, nullable) NSString *lastFailureReason;
+@property (nonatomic, readonly) BOOL lastFailureWasInstall;
 @property (nonatomic, readonly) BOOL guestCoreLinked; // NO when the engine framework did not load
 // The engine has not been loaded yet, so the executor is not
 // installed — but it CAN load on the first Start (see
@@ -143,7 +151,7 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 // archive and of the extracted image. Safe to call again; a verified
 // image on disk skips the download.
 - (BOOL)guestImageInstalled;
-- (void)runFirstLaunchSetupWithProgress:(void (^)(double fraction, NSString *message))progress
+- (void)runFirstLaunchSetupWithProgress:(void (^)(double fraction, NSString *message, long long bytesReceived, long long bytesTotal, NSInteger part, NSInteger partTotal))progress
                              completion:(void (^)(BOOL done, NSError * _Nullable error))completion;
 - (NSString *)engineDirectory;    // Documents/Engine
 @end

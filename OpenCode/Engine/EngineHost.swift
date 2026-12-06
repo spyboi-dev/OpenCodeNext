@@ -24,6 +24,12 @@ final class EngineHost: ObservableObject {
   @Published private(set) var phase: Phase = .starting
   @Published private(set) var progress: Double = 0
   @Published private(set) var statusText: String = "Starting"
+  /// Real download numbers for the startup window: bytes and parts
+  /// from the installer, zero outside a download.
+  @Published private(set) var downloadBytesReceived: Int64 = 0
+  @Published private(set) var downloadBytesTotal: Int64 = 0
+  @Published private(set) var downloadPart: Int = 0
+  @Published private(set) var downloadPartTotal: Int = 0
 
   private let engine = OCEngine.shared()
   @Dependency(\.pasteboard) private var pasteboard
@@ -115,7 +121,17 @@ final class EngineHost: ObservableObject {
     syncBackgroundKeepAlive()
   }
 
+  /// Whether the failure on screen came from installing the
+  /// system image: Try Again resumes the install from its
+  /// furthest verified stage instead of booting into the same
+  /// failure.
+  var lastFailureWasInstall: Bool { engine.lastFailureWasInstall }
+
   func retryTapped() {
+    if engine.lastFailureWasInstall {
+      runInstall()
+      return
+    }
     phase = .starting
     statusText = "Starting"
     syncBackgroundKeepAlive()
@@ -187,9 +203,9 @@ final class EngineHost: ObservableObject {
     case .corePending:
       phase = .failed("The engine is not available in this build.")
     case .error:
-      phase = .failed(engine.stateDescription)
+      phase = .failed(engine.lastFailureReason ?? engine.stateDescription)
     @unknown default:
-      phase = .failed(engine.stateDescription)
+      phase = .failed(engine.lastFailureReason ?? engine.stateDescription)
     }
     syncBackgroundKeepAlive()
   }
@@ -229,12 +245,20 @@ final class EngineHost: ObservableObject {
     phase = .installing
     statusText = "Downloading"
     progress = 0
+    downloadBytesReceived = 0
+    downloadBytesTotal = 0
+    downloadPart = 0
+    downloadPartTotal = 0
     syncBackgroundKeepAlive()
-    engine.runFirstLaunchSetup { [weak self] fraction, message in
+    engine.runFirstLaunchSetup { [weak self] fraction, message, received, total, part, partTotal in
       Task { @MainActor in
         guard let self else { return }
         self.progress = fraction
         if !message.isEmpty { self.statusText = message }
+        self.downloadBytesReceived = received
+        self.downloadBytesTotal = total
+        self.downloadPart = part
+        self.downloadPartTotal = partTotal
       }
     } completion: { [weak self] done, error in
       Task { @MainActor in

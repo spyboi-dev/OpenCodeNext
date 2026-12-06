@@ -386,7 +386,100 @@ behavior: voice, background longevity, the lifecycle fix, both
 migrations, System Files operations, import/export, and root
 serve are device-test territory.
 
+## d27a4d9 device result and the install-finalization fix
+
+Device test 2026-12-06 18:52–18:56 IST on d27a4d9: the image
+download ran (part 3 of 5 on screen), then the startup window
+showed "Couldn't start" with Engine/Server Failed and the
+generic detail "Engine error". Relaunch showed "Update
+available" again. Marker analysis (verified in code): the
+new-image fingerprint is recorded only at the end of a
+successful install, after verify + swap, so "Update available"
+again proves the install never reached the swap or the swap
+failed; the failure screen came from the install-failure site
+in OCEngine. The user's engine.log was requested; the fix
+below addresses the proven defects without waiting for it and
+makes the next failure name itself on screen.
+
+Defects found and fixed:
+
+- **Swap ordering (real bug):** the swap deleted the live
+  image, then moved .new in; a failed move left no image while
+  its error claimed the old image was still in place. New
+  order: live -> .old, .new -> live, record fingerprint,
+  delete .old. A failure after live -> .old rolls .old back
+  and says so; the verified .new is kept so the next attempt
+  resumes at the swap. Launch recovery
+  (recoverInterruptedSwapAt:, run from guestInstalledAt and at
+  install start): live missing + .old present restores .old
+  ("Install recovery: restored previous image"); live + .old
+  present deletes the stale .old.
+- **Free-space gate double-counted the live image:** the gate
+  added the installed image's size to the needed space even
+  though freeSpace already excludes it and the swap renames
+  rather than copies, refusing installs with several GB
+  actually free (needed ≈ 4.6 GB against a true peak of
+  ≈ 2.8 GB). The gate now counts archive (when not yet
+  downloaded) + extracted image + margin, and is skipped at
+  the swap stage. Its reason names both numbers: "Not enough
+  free space: X GB needed, Y GB free".
+- **Old-image size gate:** guestInstalledAt compared the live
+  file's size to this build's image size before the
+  fingerprint check, so every older release's image (different
+  size) read as damaged on the boot path. The fingerprint is
+  now checked first; ext4 magic decides the rest.
+- **Error surfacing:** OCEngine records lastFailureReason +
+  lastFailureWasInstall at the install and boot failure sites.
+  The startup window shows "Couldn't install the system
+  image" (or "Couldn't start" for boot failures) with the
+  failure's own reason as the detail line — free space with GB
+  numbers, the part that couldn't download, damaged download,
+  verification failure, background pause, swap rollback —
+  instead of the generic "Engine error". Installer error
+  strings are sentence case throughout.
+- **Resume:** the pipeline logs "Install resume: stage=
+  download|extract|verify|swap" and resumes from the furthest
+  verified stage: verified parts kept, verified archive kept,
+  a size-correct .new goes straight to verification (or the
+  swap when its fingerprint already proves it) and only falls
+  back to re-extraction when verification fails. Background
+  expiration already stopped extraction cleanly with the
+  archive kept; that state now resumes at extraction.
+  Try Again after an install failure re-enters the install
+  (previously it booted into the same failure path).
+
+Startup window motion (same build): buttons at standard size
+with a spring press (scale 0.97, spring back; adapted from
+SwiftMotion by ajagatobby, MIT), progress percent/MB digits
+roll via numericText with a spring bar fill, stage symbols
+morph via symbol-replace with a spring, status line crossfades
+via the existing swap transition. Outcome effects (ShipSwift
+Change Effects techniques, implemented from documented
+parameters): one accent ping ring + success haptic when a
+stage lands on Done, one decaying ~6pt shake + error haptic
+per failure, and a slow low-contrast shimmer on the progress
+fill only while bytes move. All trigger-driven; Reduce Motion
+collapses every effect (haptics follow system settings). No
+shaders, no particles; the approved top style is unchanged.
+
+CI proves compilation, linkage, and grep-level invariants
+only. It cannot prove the install finalizes on the user's
+phone, the swap rollback under a real kill, resume after
+background expiration, or how the motion reads on device —
+those are the device checks below.
+
 ## Device test
+
+Install over d27a4d9 and tap Update, keeping the app
+foregrounded. If the install fails again, the startup window
+now names the reason — return a screenshot of it plus
+engine.log. Buttons sit at normal size; the download progress
+shows percent + MB with rolling digits; stage icons flip
+smoothly, Done pings once, a failure shakes once; shimmer
+shows only while downloading; Reduce Motion on = calm screen.
+After a successful update, relaunch shows no Update prompt
+and "hey" works. The log shows "Install resume: stage=…"
+lines on any retry.
 
 Install over ec06304 and accept the image Update. Boot: the log
 shows the home and config migration lines, "Serve user: root",

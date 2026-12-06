@@ -85,9 +85,11 @@ extern const long long kOCGuestImageSize;     // bytes of the extracted image
 + (BOOL)guestImageHashValidAt:(NSString *)rootfsPath error:(NSString * _Nullable * _Nullable)error;
 
 // Download + verify + extract the image to rootfsPath.
-// Calls progress(0..1, step) on the main queue.
+// Calls progress(0..1, step, bytesReceived, bytesTotal, part, partTotal)
+// on the main queue. Byte and part counts are real download numbers
+// (0 when the step is not a download).
 + (void)installGuestTo:(NSString *)rootfsPath
-              progress:(void (^ _Nullable)(double fraction, NSString *step))progress
+              progress:(void (^ _Nullable)(double fraction, NSString *step, long long bytesReceived, long long bytesTotal, NSInteger part, NSInteger partTotal))progress
             completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
 
 // Re-attach to the background download session after the system

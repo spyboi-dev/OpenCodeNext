@@ -135,6 +135,8 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // release. Readwrite here so the check can set them; the header
 // exposes them readonly.
 @property (nonatomic, assign) BOOL updateAvailable;
+@property (nonatomic, copy, nullable) NSString *lastFailureReason;
+@property (nonatomic, assign) BOOL lastFailureWasInstall;
 @property (nonatomic, assign) BOOL launchUpdateCheckInFlight;
 @property (nonatomic, assign) BOOL launchUpdateCheckStarted;
 - (void)startServeWithCompletion:(void (^)(BOOL, NSError * _Nullable))completion;
@@ -957,7 +959,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kGuestImageInstalled];
 }
 
-- (void)runFirstLaunchSetupWithProgress:(void (^)(double, NSString *))progress
+- (void)runFirstLaunchSetupWithProgress:(void (^)(double, NSString *, long long, long long, NSInteger, NSInteger))progress
                              completion:(void (^)(BOOL, NSError * _Nullable))completion {
     // Coalesce concurrent setups: a second call while one is in
     // flight is a silent no-op — no error, no log failure, no
@@ -988,6 +990,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
         if (!strongSelf) return;
         @synchronized (strongSelf) { strongSelf.setupInFlight = NO; }
         if (ok) {
+            strongSelf.lastFailureReason = nil;
+            strongSelf.lastFailureWasInstall = NO;
             [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kGuestImageInstalled];
             // The new image is the current release: the update is
             // done, so clear the flag BEFORE the state flips to
@@ -1009,6 +1013,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
                 return;
             }
             [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"First-launch setup failed: %@", error ?: @"unknown"]];
+            strongSelf.lastFailureReason = error ?: @"The system image couldn’t be installed. Try again";
+            strongSelf.lastFailureWasInstall = YES;
             [strongSelf setState:OCEngineStateError];
             NSError *e = [OCEngine setupErrorWithCode:6 message:error ?: @"Setup failed"];
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
@@ -1080,6 +1086,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
             if (!strongSelf) return;
             if (!ok) {
                 [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"Guest boot failed: %@", error.localizedDescription ?: @"unknown"]];
+                strongSelf.lastFailureReason = error.localizedDescription ?: @"The engine couldn’t start. Try again";
+                strongSelf.lastFailureWasInstall = NO;
                 [strongSelf setState:OCEngineStateError];
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, error); });
                 return;
