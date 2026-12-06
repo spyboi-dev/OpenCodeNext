@@ -1017,3 +1017,22 @@ verified by the bootstrap check and CI only; a local
 test rerun after that change was not performed (see
 the build record note in the delivery report). Device
 proof pending.
+
+Build: commit 9e3521d, CI run 47714710211 green.
+Release official-shell-9e3521d:
+OpenCode-Official-9e3521d.ipa, 60,092,259 bytes, SHA-256
+2c3de009aede39b3e1d2843387024b84f02a492464bb8eb48947e5deee346249.
+Verified locally after download: hash matches the release
+digest, bundle dev.spyboy.opencode, MinimumOSVersion
+26.0, five frameworks, no .appex, verified-push and
+progress-watchdog strings and the t3 pins present, no t2
+URL. Guest tooling on kernarium-engine a0dc6fe. Device
+test: fresh install reaches "server listening" (engine.log
+shows "Tools push: boot.sh verified by the guest", then
+the bundle likewise); airplane-mode first start names
+"Couldn't download the tools" and Try Again completes in
+place after reconnecting; a stalled push shows Retrying
+then a named failure inside ~60 s, never a frozen
+percent; second boot offline; hey on Big Pickle and
+DeepSeek; header Connected. Return engine.log +
+guest.log either way.
