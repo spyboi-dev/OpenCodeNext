@@ -139,7 +139,8 @@ final class EngineHost: ObservableObject {
   }
 
   func copyEngineLog() {
-    pasteboard.setString(engine.fullLogText())
+    let text = engine.fullLogText()
+    Task { await pasteboard.setString(text) }
   }
 
   // MARK: - Localhost

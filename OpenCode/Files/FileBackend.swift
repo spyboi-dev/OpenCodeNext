@@ -58,13 +58,20 @@ nonisolated struct FileBackend: Sendable {
 }
 
 extension FileBackend {
+  /// Maps any client failure into the backend's typed errors.
+  nonisolated static func mapError(_ error: any Error) -> FileBackendError {
+    if error is CancellationError { return .cancelled }
+    if let clientError = error as? OpenCodeClientError { return FileBackendError(clientError) }
+    return .server(status: nil, message: error.localizedDescription)
+  }
+
   /// The live backend over the existing client calls. Shell
   /// commands run in `/home/termx` (serve's own location) and
   /// are built only from `GuestPath` values, single-quoted.
-  static func live(client: OpenCodeClient) -> FileBackend {
+  nonisolated static func live(client: OpenCodeClient) -> FileBackend {
     FileBackend(
       list: { server, directory in
-        do throws(OpenCodeClientError) {
+        do {
           let entries = try await client.systemFilesList(server, directory.rawValue)
           return entries.compactMap { entry in
             guard let path = GuestPath(entry.path) else { return nil }
@@ -76,7 +83,7 @@ extension FileBackend {
             )
           }
         } catch {
-          throw FileBackendError(error)
+          throw FileBackend.mapError(error)
         }
       },
       stat: { server, paths in
@@ -101,17 +108,17 @@ extension FileBackend {
         return stats
       },
       read: { server, path, maxBytes in
-        do throws(OpenCodeClientError) {
+        do {
           return try await client.systemFileRead(server, path.rawValue, maxBytes)
         } catch {
-          throw FileBackendError(error)
+          throw FileBackend.mapError(error)
         }
       },
       write: { server, path, data in
-        do throws(OpenCodeClientError) {
+        do {
           try await client.systemFileWrite(server, path.rawValue, data)
         } catch {
-          throw FileBackendError(error)
+          throw FileBackend.mapError(error)
         }
       },
       upload: { server, path, file in
@@ -156,20 +163,20 @@ extension FileBackend {
 
   /// One shell word: single-quoted, embedded quotes escaped
   /// the POSIX way.
-  static func shellQuoted(_ path: String) -> String {
+  nonisolated static func shellQuoted(_ path: String) -> String {
     "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
   }
 
-  private static func runChecked(
+  private nonisolated static func runChecked(
     client: OpenCodeClient,
     server: OpenCodeServer,
     command: String
   ) async throws(FileBackendError) -> ShellCommandResult {
     let result: ShellCommandResult
-    do throws(OpenCodeClientError) {
+    do {
       result = try await client.runShellCommand(server, GuestPath.home.rawValue, command)
     } catch {
-      throw FileBackendError(error)
+      throw FileBackend.mapError(error)
     }
     guard result.exitCode == 0 else {
       let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
