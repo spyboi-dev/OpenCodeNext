@@ -17,7 +17,10 @@ the official UI already connected. No pairing, no second app.
 - Runtime framework: KRuntime_6_18_4K fork e1358dd90, binary
   SHA-256 5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de,
   delivered to CI as release asset framework-e1358dd90 and
-  embedded dlopen-only (no load command).
+  embedded dlopen-only (no load command). Its @rpath GPU
+  dependencies MesaEGL, MesaGallium and KosmicKrisp ship beside
+  it (gpu-frameworks.zip on the same release; binary SHA-256
+  e139bfdf…, 2e978b03…, d4829a38…, verified in CI).
 - Guest image: rootfs-20261126-slim (unchanged), OpenCode 2.3.0.
 
 ## Integration decisions
@@ -101,11 +104,12 @@ presence is not a round trip.
 GitHub Actions (build-official-shell.yml) on the xcode-27 image:
 Keel generates OpenCode.xcodeproj from Project.swift (APP_STORE=1),
 xcodebuild Release iphoneos unsigned (incremental Swift, capped
-compile concurrency for the 7 GB runner), fixed framework embedded
-into Frameworks/, ad-hoc sign, IPA zipped, linkage verified in CI
-(defined engine symbols, zero runtime load commands, bundle id,
-MinimumOSVersion 26.0, loopback gate absent), release
-official-shell-<sha> published.
+compile concurrency for the 7 GB runner), fixed framework and its
+GPU dependencies embedded into Frameworks/, ad-hoc sign, IPA
+zipped, linkage verified in CI (defined engine symbols, zero
+runtime load commands, bundle id, MinimumOSVersion 26.0, loopback
+gate absent, every @rpath dependency of the embedded frameworks
+present in the app), release official-shell-<sha> published.
 
 First green build: commit 79509d3, run 47576024442 (2026-12-05).
 Release official-shell-79509d3: OpenCode-Official-79509d3.ipa,
@@ -116,6 +120,31 @@ Embedded framework binary SHA-256 verified locally after download:
 CI linkage step: OK _OBJC_CLASS_$_OCEngine, _OCKernGlue,
 _OCLocalhostProxy, _OCVsockBridge; no KRuntime load command;
 bundle dev.spyboy.opencode; MinimumOSVersion 26.0.
+
+First device test (2026-12-06): the guest image downloaded,
+extracted and installed, then the runtime did not load:
+"Library not loaded: @rpath/MesaEGL.framework/MesaEGL". The
+build embedded only KRuntime_6_18_4K.framework; its three
+@rpath GPU dependencies were missing, and CI never asserted
+that they resolve. Fix: embed MesaEGL, MesaGallium and
+KosmicKrisp (SHA-256 verified in CI) and assert in the
+verification step that every @rpath dependency of KRuntime,
+MesaEGL, MesaGallium and KosmicKrisp exists in the app
+Frameworks dir, with the four embedded binary hashes checked
+again after signing. A first fix attempt (a7d4c1c) signed each
+framework explicitly, which rewrote the KRuntime binary away
+from the verified asset; f114063 keeps the framework bytes
+identical under the existing deep app sign.
+
+Fixed build: commit f114063, run 47611058616 green.
+Release official-shell-f114063: OpenCode-Official-f114063.ipa,
+59,694,805 bytes, SHA-256
+1d237a53d3f042b0a6cd95a67f150d57293edc4c2839827945c1a09bb560998b.
+Verified locally after download: Frameworks contains
+KRuntime_6_18_4K, MesaEGL, MesaGallium, KosmicKrisp and
+WebRTC; the four engine/GPU binary hashes match the assets
+above; no app extensions. Boot and chat remain device-test
+territory.
 
 Build fixes on the way (each its own commit): -skipMacroValidation
 for SPM macro trust; runner-limit survival (disk, incremental,
@@ -129,8 +158,10 @@ cleanup; OC_KERNARIUM_LINKED defined for the engine glue.
 
 ## Device test
 
-Install beside the current app; do not delete the old app yet.
-Confirm the startup gate reaches the official UI connected.
+Install over 79509d3; the guest image is already on the
+device, so no re-download is expected. Do not delete the old
+fallback app yet. Confirm the startup gate reaches the
+official UI connected.
 Send "hey" on DeepSeek and on Big Pickle. Check the session
 drawer, delete a chat, open the model picker, run a tool call.
 Localhost: in a session run `python3 -m http.server 5000`, then
