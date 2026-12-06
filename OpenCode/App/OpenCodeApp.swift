@@ -170,6 +170,8 @@ struct OpenCodeApp: App {
 #endif
       }
       .labResettableWindow()
+      .environmentObject(EngineHost.shared)
+      .environmentObject(BackgroundKeepAlive.shared)
 #if !APP_STORE
       // Inert until paired; also handles its own `opencode-ios://scrawl?…` setup links.
       .scrawl()

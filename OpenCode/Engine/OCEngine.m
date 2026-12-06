@@ -55,10 +55,10 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // YES once the CLI TUI reported ready.
 @property (nonatomic, assign) BOOL cliReady;
 // YES once the guest console has shown the autologin shell prompt
-// ("termux@termx"). Phase 1 is typed only after this: the boot
+// ("termx@iphone"). Phase 1 is typed only after this: the boot
 // gate fires on the getty "login: " prompt, which is not a shell,
 // and typing a script into getty eats it as login attempts
-// (dceea4c: dozens of "termx login:" prompts, ending at
+// (dceea4c: dozens of "iphone login:" prompts, ending at
 // "Password:"). The prompt has no trailing newline, so it is
 // detected on the raw console text, not on complete lines.
 @property (nonatomic, assign) BOOL shellPromptSeen;
@@ -76,7 +76,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // groups for the current attempt; phase1GroupIndex is the next
 // group to send; phase1AwaitingPrompt is YES while a sent group
 // waits for the shell to print a fresh prompt (or the per-group
-// timeout). phase1PromptSerial counts "termux@termx" prompt
+// timeout). phase1PromptSerial counts "termx@iphone" prompt
 // occurrences in the raw console stream; a group is done when
 // the serial passes the value recorded at its send. The serial
 // survives prompt bytes split across console chunks via the
@@ -105,6 +105,10 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // the failure text already written to the log, so a dead server
 // logs on transition only instead of every 5 s.
 @property (nonatomic, assign) BOOL healthProbeInFlight;
+// YES while the foreground-return recovery (probe, bridge
+// rebind, re-probe, verdict) is running, so a fast
+// background/foreground cycle cannot stack two recoveries.
+@property (nonatomic, assign) BOOL foregroundRecoveryInFlight;
 @property (nonatomic, assign) BOOL lastProbeOK;
 @property (nonatomic, assign) BOOL serverProbeEverOK;
 @property (nonatomic, strong, nullable) NSString *lastProbeError;
@@ -134,7 +138,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 @property (nonatomic, assign) BOOL launchUpdateCheckInFlight;
 @property (nonatomic, assign) BOOL launchUpdateCheckStarted;
 - (void)startServeWithCompletion:(void (^)(BOOL, NSError * _Nullable))completion;
-// The autologin shell prompt ("termux@termx") was seen on the
+// The autologin shell prompt ("termx@iphone") was seen on the
 // guest console; phase 1 can go now (see startServeWithCompletion).
 - (void)noteShellPromptSeen;
 // Sends phase 1 once, if it is still pending for this serve
@@ -547,6 +551,16 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     if (self.updateAvailable && self.state == OCEngineStateStopped) return;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if (![d boolForKey:kGuestImageInstalled]) { [self setState:OCEngineStateNotInstalled]; return; }
+    // The image file itself can be gone while the flag survives:
+    // Documents is visible in the Files app, so the user can
+    // delete the rootfs. That is an install state, not an error:
+    // setup re-downloads the image and the overlay (guest data)
+    // is kept.
+    if (![[NSFileManager defaultManager] fileExistsAtPath:[self guestImagePath]]) {
+        [self appendEngineLog:@"Guest image missing from Documents/Engine/guest — setup will reinstall it (guest data kept)"];
+        [self setState:OCEngineStateNotInstalled];
+        return;
+    }
     [self setState:OCEngineStateInstalled];
 }
 
@@ -758,7 +772,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // cleaned line or they never match.
     NSString *clean = [OCEngineStripANSI(line) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!clean.length) return;
-    if ([clean containsString:@"termux@termx"]) {
+    if ([clean containsString:@"termx@iphone"]) {
         // The shell prompt prefixes every echoed command line,
         // and the bare prompt itself is caught on the raw text
         // (see handleGuestConsoleText). Either way, the shell
@@ -906,7 +920,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
             NSUInteger found = 0;
             NSRange search = NSMakeRange(0, window.length);
             while (search.length > 0) {
-                NSRange hit = [window rangeOfString:@"termux@termx" options:0 range:search];
+                NSRange hit = [window rangeOfString:@"termx@iphone" options:0 range:search];
                 if (hit.location == NSNotFound) break;
                 found++;
                 search.location = hit.location + hit.length;
@@ -1009,7 +1023,12 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // timer restarting a dead guest, or a mode switch): there is
     // no manual Start and no stop flag to clear any more.
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    if (![d boolForKey:kGuestImageInstalled]) {
+    if (![d boolForKey:kGuestImageInstalled] ||
+        ![[NSFileManager defaultManager] fileExistsAtPath:[self guestImagePath]]) {
+        // No image (never installed, or deleted from the Files
+        // app): the install state owns recovery, so this is not
+        // a boot error.
+        [self setState:OCEngineStateNotInstalled];
         NSError *e = [NSError errorWithDomain:@"OCEngine" code:3
                                      userInfo:@{NSLocalizedDescriptionKey: @"First launch setup has not finished yet"}];
         dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
@@ -1121,10 +1140,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // Phase 1 goes only into a real shell, never into getty.
     // The boot gate fires on the getty "login: " prompt
     // (KernGlue), which is not a shell: the serial getty
-    // auto-logs in as termux, and the shell prompt
-    // ("termux@termx") follows ~1 s later. Typing the script
+    // auto-logs in as termx, and the shell prompt
+    // ("termx@iphone") follows ~1 s later. Typing the script
     // before that prompt eats it as login attempts (dceea4c:
-    // dozens of "termx login:" prompts on the tty1 display,
+    // dozens of "iphone login:" prompts on the tty1 display,
     // ending at "Password:"). So the send waits for the shell
     // prompt (see noteShellPromptSeen); if the prompt was
     // already seen (a restart on a live guest), it goes after
@@ -1195,7 +1214,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
 }
 
 // The guest console showed the autologin shell prompt
-// ("termux@termx"). Called on the main queue, from the console
+// ("termx@iphone"). Called on the main queue, from the console
 // text (the prompt has no trailing newline, so it is detected
 // on the raw text, not on complete lines) and from complete
 // console lines (the prompt prefixes every echoed command).
@@ -1331,7 +1350,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
 
 // Phase 1: the smallest typed script that starts the server.
 // Typed at the autologin shell (serial console ttyS0) after
-// the shell prompt ("termux@termx"); typing before the prompt
+// the shell prompt ("termx@iphone"); typing before the prompt
 // eats the script as login attempts (dceea4c). Node and
 // OpenCode are baked into the guest image, so this only
 // CHECKS them (a missing binary is an ERROR line, never a
@@ -1378,22 +1397,45 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // server on loopback.
     return @[
         @"echo OC-BOOTSTRAP-START\n",
+        // Home migration (compat): overlays from the pre-rename
+        // image carry the old home directory with the server's
+        // state and the user's files. Move its contents into the
+        // current home once, then leave a symlink at the old path
+        // so old sessions' stored paths keep resolving. Runs
+        // before serve starts; a failure logs by name and serve
+        // still starts. Idempotent: the symlink (or no old home)
+        // makes later boots log "nothing to move".
+        @"if [ -d /home/termux ] && [ ! -L /home/termux ]; then sudo cp -a /home/termux/. /home/termx/ && sudo rm -rf /home/termux && sudo ln -s /home/termx /home/termux && echo \"Home migration: moved /home/termux contents to /home/termx\" || echo \"Home migration failed\"; else echo \"Home migration: nothing to move\"; fi\n",
+        // Config migration: serve runs as root with HOME=/root,
+        // so OpenCode's config, data, and state live under
+        // /root. Move the termx copies there once (provider
+        // auth and sessions move with them), then symlink the
+        // termx paths back so a termx-shell `opencode` sees the
+        // same config. /root becomes traversable (711) so the
+        // symlinks resolve for termx. Idempotent: a symlink or
+        // an absent source skips. Failure logs and serve still
+        // starts.
+        @"sudo mkdir -p /root/.config/opencode /root/.local/share/opencode /root/.local/state/opencode; sudo chmod 711 /root\n",
+        @"for d in .config/opencode .local/share/opencode .local/state/opencode; do s=/home/termx/$d; r=/root/$d; if [ -d $s ] && [ ! -L $s ]; then if [ -e $r ] && [ -n \"$(ls -A $r)\" ]; then sudo cp -a $s/. $r/ && sudo rm -rf $s; else sudo rm -rf $r && sudo mv $s $r; fi && sudo ln -s $r $s && echo \"Config migration: $d\" || echo \"Config migration failed $d\"; elif [ ! -e $s ]; then mkdir -p $(dirname $s) && ln -s $r $s; fi; done\n",
         @"stty -echo\n",
         [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
         @"stty echo\n",
         @"export OPENCODE_DISABLE_AUTOUPDATE=1\n",
         @"export OPENCODE_DISABLE_MODELS_FETCH=1\n",
         @"export OPENCODE_CONFIG_CONTENT='{\"update\":\"disable\",\"share\":\"disabled\",\"formatter\":false,\"lsp\":false,\"warming\":false,\"watcher\":{\"ignore\":[\"node_modules\",\".git\",\"dist\",\"build\",\"target\",\".next\",\".cache\",\"__pycache__\",\".venv\",\"venv\"]}}'\n",
-        @"echo \"PROGRESS 5 Checking Node...\"\n",
-        @"command -v node >/dev/null 2>&1 && echo \"PROGRESS 55 Node ready\" || echo \"ERROR Node missing from image\"\n",
-        @"command -v opencode >/dev/null 2>&1 && echo \"PROGRESS 85 OpenCode ready\" || echo \"ERROR OpenCode missing from image\"\n",
-        @"echo \"PROGRESS 90 Starting server...\"\n",
-        @"mkdir -p /home/termux/.config/opencode\n",
-        @"printf '{\"password\":\"%s\"}' \"$OPENCODE_SERVER_PASSWORD\" > /home/termux/.config/opencode/service.json\n",
-        @"chmod 600 /home/termux/.config/opencode/service.json\n",
-        @"nohup opencode serve --service --port 4096 --hostname 127.0.0.1 >/tmp/opencode-serve.log 2>&1 &\n",
-        @"for i in $(seq 1 60); do if curl -fsS -u \"opencode:$OPENCODE_SERVER_PASSWORD\" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then echo \"server listening\"; break; fi; sleep 2; done\n",
-        @"ss -ltn 2>/dev/null | grep -q ':4096' && echo \"Server on 4096 confirmed\" || echo \"ERROR Server did not start (see /tmp/opencode-serve.log)\"\n",
+        @"echo \"PROGRESS 90 Starting server\"\n",
+        // The service config lives with the root config now;
+        // sudo tee writes it without the password ever being
+        // typed literally (it rides the shell variable).
+        @"printf '{\"password\":\"%s\"}' \"$OPENCODE_SERVER_PASSWORD\" | sudo tee /root/.config/opencode/service.json >/dev/null\n",
+        @"sudo chmod 600 /root/.config/opencode/service.json\n",
+        // Serve runs as root from the termx home directory:
+        // full file access for the agent, projects still under
+        // /home/termx. sudo strips the environment, so every
+        // tuning variable is passed explicitly.
+        @"nohup sudo env HOME=/root OPENCODE_SERVER_PASSWORD=\"$OPENCODE_SERVER_PASSWORD\" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_CONFIG_CONTENT=\"$OPENCODE_CONFIG_CONTENT\" opencode serve --service --port 4096 --hostname 127.0.0.1 >/tmp/opencode-serve.log 2>&1 &\n",
+        @"for i in $(seq 60); do if curl -fs -u \"opencode:$OPENCODE_SERVER_PASSWORD\" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then echo \"server listening\"; break; fi; sleep 2; done\n",
+        @"ss -ltn 2>/dev/null | grep -q ':4096' && echo \"Server on 4096 confirmed\" || echo \"ERROR Server did not start\"\n",
     ];
 }
 
@@ -1408,6 +1450,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // device logs stay comparable across builds.
 - (NSString *)postServeBootstrap {
     NSMutableString *b = [NSMutableString string];
+    // Serve runs as root (phase 1 launches it with sudo), so
+    // the file routes and shells have full read/write. Prove
+    // it in the log from the serve process itself.
+    [b appendString:@"sp=$(pgrep -f 'opencode serve' | head -n1); echo \"Serve user: $(ps -o user= -p $sp 2>/dev/null || echo unknown)\"\n"];
     // Tools are baked in too; a missing one is logged, never
     // apt-installed at boot (it would vanish on the next
     // reboot anyway).
@@ -1615,7 +1661,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // at boot (rootfs-build) and the desktop is gone (2026-11-26:
     // the user replaced it with the CLI TUI, which is lite). The
     // TUI runs on tty1 (see below), not on this script's tty:
-    // this script runs in the autologin termux shell on the
+    // this script runs in the autologin termx shell on the
     // serial console (ttyS0), which the user never sees, while
     // the Terminal view shows the framebuffer (tty1). No Xorg,
     // no openbox, no Electron: the whole desktop stack is
@@ -1670,10 +1716,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // Absolute home path, not `~`: the loop runs this script as
     // root, so `~` expands to /root and the copy lands in
     // /root/cli-diag.txt while the server reads
-    // /home/termux/cli-diag.txt — that is why every 16f1cc2
-    // fetch returned the first snapshot. chmod so the termux
+    // /home/termx/cli-diag.txt — that is why every 16f1cc2
+    // fetch returned the first snapshot. chmod so the termx
     // server can read the root-written copy.
-    [b appendString:@"cp /tmp/cli-diag.txt /home/termux/cli-diag.txt 2>/dev/null; chmod 644 /home/termux/cli-diag.txt 2>/dev/null; cp /tmp/cli-diag.txt /root/Projects/cli-diag.txt 2>/dev/null; true\n"];
+    [b appendString:@"cp /tmp/cli-diag.txt /home/termx/cli-diag.txt 2>/dev/null; chmod 644 /home/termx/cli-diag.txt 2>/dev/null; cp /tmp/cli-diag.txt /root/Projects/cli-diag.txt 2>/dev/null; true\n"];
     [b appendString:@"EOF\n"];
     [b appendString:@"chmod +x /tmp/diag-snapshot.sh\n"];
     [b appendString:@"sh /tmp/diag-snapshot.sh\n"];
@@ -1697,7 +1743,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // Two terminals, and dceea4c confused them: the autologin
     // shell (and this script) run on ttyS0, which the user never
     // sees, while the Terminal view shows tty1, whose getty has
-    // no autologin and sits at "termx login:". A TUI started here
+    // no autologin and sits at "iphone login:". A TUI started here
     // draws on ttyS0 (invisible) and reads the serial console,
     // not the user's keyboard (which feeds tty1). So the TUI is
     // moved to tty1: stop its getty, size it from the
@@ -1716,7 +1762,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // the exact-name pattern, so it is left alone.
     [b appendString:@"sudo pkill -f '^opencode$' 2>/dev/null; true\n"];
     // /dev/tty1 is root-owned (getty runs as root) and this
-    // script runs as termux, so termux cannot open it: the stty
+    // script runs as termx, so termx cannot open it: the stty
     // size check and both TUI launches fail with "cannot open
     // /dev/tty1: Permission denied" (6c09869 device test,
     // 2026-11-26 14:38 IST). Make it writable before anything
@@ -1727,7 +1773,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // idempotent. If it fails, the TUI cannot start, so the
     // script restarts getty, prints the terminal marker, and
     // exits instead of running a launch that cannot work.
-    [b appendString:@"if sudo chmod 666 /dev/tty1 2>/dev/null; then echo \"tty1 ready (writable for termux)\"; else echo \"ERROR cannot make /dev/tty1 writable, TUI cannot start\"; echo \"CLI exited\"; sudo systemctl start getty@tty1 2>/dev/null || true; exit 1; fi\n"];
+    [b appendString:@"if sudo chmod 666 /dev/tty1 2>/dev/null; then echo \"tty1 ready (writable for termx)\"; else echo \"ERROR cannot make /dev/tty1 writable, TUI cannot start\"; echo \"CLI exited\"; sudo systemctl start getty@tty1 2>/dev/null || true; exit 1; fi\n"];
     // Terminal size: tty1 is the 1290x2796 framebuffer with the
     // kernel's 8x16 font, so it reports 161 cols x 174 rows.
     // Make the size explicit and export it so the TUI lays out
@@ -1737,11 +1783,11 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"SZ=$(stty size < /dev/tty1 2>/dev/null || echo \"174 161\"); set -- $SZ; TR=$1; TC=$2; [ \"$TC\" -lt 100 ] && { TR=174; TC=161; }; stty rows $TR cols $TC < /dev/tty1 2>/dev/null; export COLUMNS=$TC LINES=$TR; echo \"Terminal size: ${TR} rows x ${TC} cols (tty1)\"\n"];
     [b appendString:@"export TERM=linux\n"];
     // The TUI's project directory: the autologin shell starts in
-    // /home/termux, and the server's default project is there
+    // /home/termx, and the server's default project is there
     // too, so the TUI opens on the same sessions the native UI
     // and the mobile app see. cd explicitly so a stray cwd from
     // a restart cannot change it.
-    [b appendString:@"cd /home/termux\n"];
+    [b appendString:@"cd /home/termx\n"];
     // The CLI TUI, on tty1 (see above): `opencode` with no args
     // runs the default command, which resolves its server
     // through Service.discover — it finds our serve's
@@ -1819,6 +1865,69 @@ static NSString *OCEngineStripANSI(NSString *line) {
 #endif
     [self appendEngineLog:@"Engine stopped"];
     [self setState:OCEngineStateStopped];
+}
+
+// Foreground return, after KernGlue resumed the guest (or
+// confirmed it never quiesced): sockets can die across an iOS
+// suspension even when the process lived, so probe the server,
+// rebind the bridges once if the probe fails, and only restart
+// the engine when the guest is truly dead. Every step logs by
+// name, so a failed restart names the step that failed.
+- (void)handleForegroundReturn {
+#ifdef OC_KERNARIUM_LINKED
+    if (self.state != OCEngineStateRunning && self.state != OCEngineStateStarting) {
+        [self appendEngineLog:[NSString stringWithFormat:@"Foreground: engine not running (state %@) — the restart path owns recovery", self.stateDescription]];
+        return;
+    }
+    if (self.foregroundRecoveryInFlight) return;
+    self.foregroundRecoveryInFlight = YES;
+    NSUInteger generation = self.serveGeneration;
+    [self appendEngineLog:@"Foreground: re-probing server"];
+    __weak typeof(self) weakSelf = self;
+    [self checkHealthWithCompletion:^(BOOL healthy, NSDictionary * _Nullable info) {
+        (void)info;
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (generation != strongSelf.serveGeneration) { strongSelf.foregroundRecoveryInFlight = NO; return; }
+        if (healthy) {
+            strongSelf.foregroundRecoveryInFlight = NO;
+            strongSelf.healthFailures = 0;
+            [strongSelf appendEngineLog:@"Foreground: server probe OK — engine healthy"];
+            [strongSelf startHealthTimer];
+            return;
+        }
+        [strongSelf appendEngineLog:@"Foreground: server probe failed — rebinding bridges"];
+        [[OCKernGlue shared] rebindBridges:^{
+            __weak typeof(strongSelf) weakInner = strongSelf;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                typeof(strongSelf) innerSelf = weakInner;
+                if (!innerSelf) return;
+                if (generation != innerSelf.serveGeneration) { innerSelf.foregroundRecoveryInFlight = NO; return; }
+                [innerSelf appendEngineLog:@"Foreground: re-probing server after bridge rebind"];
+                [innerSelf checkHealthWithCompletion:^(BOOL healthyAfterRebind, NSDictionary * _Nullable infoAfter) {
+                    (void)infoAfter;
+                    if (generation != innerSelf.serveGeneration) { innerSelf.foregroundRecoveryInFlight = NO; return; }
+                    innerSelf.foregroundRecoveryInFlight = NO;
+                    if (healthyAfterRebind) {
+                        innerSelf.healthFailures = 0;
+                        [innerSelf appendEngineLog:@"Foreground: server probe OK after bridge rebind — engine healthy"];
+                        [innerSelf startHealthTimer];
+                        return;
+                    }
+                    if ([[OCKernGlue shared] guestShowsActivity]) {
+                        [innerSelf appendEngineLog:@"Foreground: probe still failing but the guest shows activity — server unresponsive, restarting engine"];
+                    } else {
+                        [innerSelf appendEngineLog:@"Foreground: guest is dead (probe failing, no console/display activity) — restarting engine"];
+                    }
+                    [innerSelf stopEngine];
+                    [innerSelf startEngineWithCompletion:^(BOOL started, NSError * _Nullable error) { (void)started; (void)error; }];
+                }];
+            });
+        }];
+    }];
+#else
+    [self appendEngineLog:@"Foreground: engine core not linked — nothing to re-probe"];
+#endif
 }
 
 - (void)startHealthTimer {

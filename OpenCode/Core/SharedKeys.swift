@@ -608,15 +608,6 @@ extension SharedKey where Self == AppStorageKey<Date?> {
   }
 }
 
-extension SharedKey where Self == AppStorageKey<String>.Default {
-  /// Send Feedback's install ID: a random UUID made the first time feedback
-  /// is sent with an email, so the team sees one install's reports together.
-  /// Never a hardware or advertising ID.
-  static var feedbackInstallID: Self {
-    Self[.appStorage("feedback-install-id"), default: ""]
-  }
-}
-
 extension SharedKey where Self == AppStorageKey<Bool>.Default {
   /// Whether an iPad-wide window shows the sessions sidebar. On by default.
   static var sidebarShown: Self {

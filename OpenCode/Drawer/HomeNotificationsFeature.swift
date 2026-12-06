@@ -5,18 +5,10 @@ import Foundation
 struct HomeNotificationsFeature {
   @ObservableState
   struct Status: Equatable {
-    /// Nil until read, and while this build offers no notifications.
+    /// Nil until this iPhone's permission has been read.
     var notificationPermission: NotificationPermission?
     var isRequestingNotifications = false
     var notificationSetupError: String?
-    /// The server half of notifications, read when Notifications opens.
-    var notifyPlugin: NotifyPluginCheck?
-  }
-
-  enum NotifyPluginCheck: Equatable {
-    case checking
-    case checked(OpenCodeNotifyPluginStatus)
-    case failed
   }
 
   @ObservableState
@@ -31,31 +23,21 @@ struct HomeNotificationsFeature {
     case enableNotificationsTapped
     case notificationPermissionRequested(NotificationPermission)
     case notificationSettingsOpened(Bool)
-    case notifyPluginCheckRequested
-    case notifyPluginChecked(OpenCodeNotifyPluginStatus?)
   }
 
   @Dependency(\.notificationPermission) var notificationPermission
-  @Dependency(\.sessionNotifications) var sessionNotifications
-  @Dependency(\.openCodeClient) var openCodeClient
-
-  private nonisolated enum CancelID { case notifyPlugin }
 
   var body: some Reducer<State, Action> {
     Reduce { state, action in
       switch action {
       case .notificationSettingsRequested:
-        guard sessionNotifications.isAvailable else { return .none }
         return .run { send in
           await send(.notificationPermissionLoaded(await notificationPermission.status()))
         }
 
       case let .notificationPermissionLoaded(permission):
         state.status.notificationPermission = permission
-        guard permission == .enabled else { return .none }
-        // Mint ahead so the next Send rarely waits on the relay.
-        let server = state.server
-        return .run { _ in await sessionNotifications.prepare(server) }
+        return .none
 
       case .enableNotificationsTapped:
         guard !state.status.isRequestingNotifications else { return .none }
@@ -81,20 +63,6 @@ struct HomeNotificationsFeature {
         state.status.isRequestingNotifications = false
         if !opened { state.status.notificationSetupError = "Couldn’t open Settings. Open iOS Settings and choose Notifications → OpenCode." }
         return .none
-
-      case .notifyPluginCheckRequested:
-        state.status.notifyPlugin = .checking
-        let server = state.server
-        return .run { send in
-          let status = try? await openCodeClient.notifyPluginStatus(server)
-          await send(.notifyPluginChecked(status))
-        }
-        .cancellable(id: CancelID.notifyPlugin, cancelInFlight: true)
-
-      case let .notifyPluginChecked(status):
-        state.status.notifyPlugin = status.map { .checked($0) } ?? .failed
-        return .none
-
       }
     }
   }
@@ -111,8 +79,6 @@ extension HomeFeature.Action.AllCasePaths {
         case .enableNotificationsTapped: .enableNotificationsTapped
         case let .notificationPermissionRequested(value): .notificationPermissionRequested(value)
         case let .notificationSettingsOpened(value): .notificationSettingsOpened(value)
-        case .notifyPluginCheckRequested: .notifyPluginCheckRequested
-        case let .notifyPluginChecked(value): .notifyPluginChecked(value)
         }
       },
       extract: { action in
@@ -122,8 +88,6 @@ extension HomeFeature.Action.AllCasePaths {
         case .enableNotificationsTapped: .enableNotificationsTapped
         case let .notificationPermissionRequested(value): .notificationPermissionRequested(value)
         case let .notificationSettingsOpened(value): .notificationSettingsOpened(value)
-        case .notifyPluginCheckRequested: .notifyPluginCheckRequested
-        case let .notifyPluginChecked(value): .notifyPluginChecked(value)
         default: nil
         }
       }

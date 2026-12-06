@@ -39,6 +39,27 @@ nonisolated struct OpenCodeDirectoryListing: Equatable, Sendable {
   var folders: [String]
 }
 
+/// One entry in a System Files listing (`GET /api/fs/list`): an
+/// absolute path on the server, whether it is a folder, and the
+/// size and modified time when the server or a stat pass supplied
+/// them.
+nonisolated struct SystemFileEntry: Equatable, Hashable, Identifiable, Sendable {
+  var path: String
+  var isDirectory: Bool
+  var size: Int64?
+  var modifiedAt: Date?
+
+  var id: String { path }
+  var name: String { ServerPath.name(of: path) }
+}
+
+/// The result of one non-interactive shell command
+/// (`POST /api/shell`): its exit code and combined output.
+nonisolated struct ShellCommandResult: Equatable, Sendable {
+  var exitCode: Int
+  var output: String
+}
+
 nonisolated struct OpenCodeModelRef: Hashable, Codable, Sendable {
   var id: String
   var providerID: String
@@ -231,9 +252,6 @@ nonisolated struct OpenCodeSession: Equatable, Codable, Identifiable, Sendable {
   var agent: String? = nil
   /// Spend in USD for this session alone (`Session.Info.cost`).
   var cost: Double? = nil
-  /// Always Notify: the notify plugin notifies when any of its runs ends, not
-  /// only ones prompted from this phone (`metadata.notification.always`).
-  var alwaysNotify = false
   /// A staged undo (V2's `Session.Revert`): this message and everything after
   /// it are hidden until a new prompt drops them or Redo brings them back.
   var revertMessageID: String? = nil
@@ -249,7 +267,6 @@ nonisolated extension OpenCodeSession {
 
 // In an extension, so the memberwise initializer stays synthesized.
 nonisolated extension OpenCodeSession {
-  /// Home snapshots cached by earlier builds have no `alwaysNotify`.
   init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     id = try container.decode(String.self, forKey: .id)
@@ -263,7 +280,6 @@ nonisolated extension OpenCodeSession {
     parentID = try container.decodeIfPresent(String.self, forKey: .parentID)
     agent = try container.decodeIfPresent(String.self, forKey: .agent)
     cost = try container.decodeIfPresent(Double.self, forKey: .cost)
-    alwaysNotify = try container.decodeIfPresent(Bool.self, forKey: .alwaysNotify) ?? false
     revertMessageID = try container.decodeIfPresent(String.self, forKey: .revertMessageID)
     archivedMilliseconds = try container.decodeIfPresent(Int64.self, forKey: .archivedMilliseconds)
   }

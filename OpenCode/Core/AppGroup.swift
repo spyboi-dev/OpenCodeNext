@@ -12,7 +12,12 @@ nonisolated enum AppGroup {
       return shared
     }
     let fallback = URL.documentsDirectory.appending(component: "AppGroup")
-    try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+    do {
+      try FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+    } catch {
+      // The folder is created again on first write; the path is the same.
+      return fallback
+    }
     return fallback
   }
 }

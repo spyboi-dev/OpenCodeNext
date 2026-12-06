@@ -72,6 +72,31 @@ nonisolated struct OpenCodeClient: Sendable {
   /// `path` is nil). Never location-scoped: it reads through the server's
   /// default location, so browsing boots no new location.
   var listDirectory: @Sendable (_ server: OpenCodeServer, _ path: String?) async throws(OpenCodeClientError) -> OpenCodeDirectoryListing
+  /// Every entry (folders and files) in one directory, for System
+  /// Files (`GET /api/fs/list` with an absolute path). A missing
+  /// folder throws; the caller decides what an absent root means.
+  var systemFilesList: @Sendable (_ server: OpenCodeServer, _ path: String) async throws(OpenCodeClientError) -> [SystemFileEntry] = { _, _ in [] }
+  /// One file's bytes (`GET /api/fs/read`), capped at `maxBytes`:
+  /// a larger file throws with its size in the message.
+  var systemFileRead: @Sendable (_ server: OpenCodeServer, _ path: String, _ maxBytes: Int64) async throws(OpenCodeClientError) -> Data = { _, _, _ in
+    throw OpenCodeClientError(message: "File reading isn’t available.")
+  }
+  /// Writes `data` to an absolute path (`POST
+  /// /api/experimental/fs/write`, parent directories created).
+  var systemFileWrite: @Sendable (_ server: OpenCodeServer, _ path: String, _ data: Data) async throws(OpenCodeClientError) -> Void = { _, _, _ in
+    throw OpenCodeClientError(message: "File writing isn’t available.")
+  }
+  /// Streams a local file to an absolute path on the server, with
+  /// upload progress. Cancelling the consuming task cancels it.
+  var systemFileUpload: @Sendable (_ server: OpenCodeServer, _ path: String, _ file: URL) -> AsyncThrowingStream<OpenCodeUploadEvent, any Error> = { _, _, _ in
+    AsyncThrowingStream { $0.finish(throwing: OpenCodeClientError(message: "File writing isn’t available.")) }
+  }
+  /// Runs one non-interactive shell command in `directory`
+  /// (`POST /api/shell`) and waits for it to exit. Callers build
+  /// commands only from validated paths.
+  var runShellCommand: @Sendable (_ server: OpenCodeServer, _ directory: String, _ command: String) async throws(OpenCodeClientError) -> ShellCommandResult = { _, _, _ in
+    throw OpenCodeClientError(message: "Shell commands aren’t available.")
+  }
   /// The folder the server was started in (`GET /api/location` with no
   /// directory); nil when the read fails.
   var defaultDirectory: @Sendable (_ server: OpenCodeServer) async -> String? = { _ in nil }
@@ -88,9 +113,6 @@ nonisolated struct OpenCodeClient: Sendable {
   var replyForm: @Sendable (_ server: OpenCodeServer, _ sessionID: String, _ formID: String, _ answer: [String: OpenCodeFormValue]) async throws(OpenCodeClientError) -> Void
   var cancelForm: @Sendable (_ server: OpenCodeServer, _ sessionID: String, _ formID: String, _ message: String?) async throws(OpenCodeClientError) -> Void
   var getSession: @Sendable (_ server: OpenCodeServer, _ sessionID: String) async throws(OpenCodeClientError) -> OpenCodeSession
-  /// Whether the server loaded the notify plugin, read from `GET /api/plugin`
-  /// at the server's default location (global plugins load in every location).
-  var notifyPluginStatus: @Sendable (_ server: OpenCodeServer) async throws(OpenCodeClientError) -> OpenCodeNotifyPluginStatus
   /// Location-scoped: pass only the open session's directory.
   var runningShells: @Sendable (_ server: OpenCodeServer, _ directory: String) async throws(OpenCodeClientError) -> [OpenCodeShell]
   /// One shell's status, including exited ones the server still retains.
@@ -115,9 +137,6 @@ nonisolated struct OpenCodeClient: Sendable {
   var archiveSession: @Sendable (_ server: OpenCodeServer, _ sessionID: String) async throws(OpenCodeClientError) -> Void = { _, _ in }
   /// Restores an archived session (`PATCH {archived: false}`), as desktop's Unarchive does.
   var unarchiveSession: @Sendable (_ server: OpenCodeServer, _ sessionID: String) async throws(OpenCodeClientError) -> Void = { _, _ in }
-  /// Turns Always Notify on (with the phone's callback) or off (nil), keeping
-  /// the session's other metadata.
-  var setAlwaysNotify: @Sendable (_ server: OpenCodeServer, _ sessionID: String, _ callbackURL: URL?) async throws(OpenCodeClientError) -> Void
   /// Queues a compaction; it runs after the session's current run.
   var compactSession: @Sendable (_ server: OpenCodeServer, _ sessionID: String) async throws(OpenCodeClientError) -> Void
   /// Undoes from a message on (V2's `revert/stage`, as the TUI's `/undo`):
@@ -206,6 +225,11 @@ nonisolated extension OpenCodeClient: DependencyKey, TestDependencyKey {
     sessionFamily: requestSessionFamily,
     modelCatalog: requestModelCatalog,
     listDirectory: requestListDirectory,
+    systemFilesList: requestSystemFilesList,
+    systemFileRead: requestSystemFileRead,
+    systemFileWrite: requestSystemFileWrite,
+    systemFileUpload: uploadSystemFile,
+    runShellCommand: requestShellCommand,
     defaultDirectory: requestDefaultDirectory,
     switchModel: requestSwitchModel,
     familyPendingRequests: requestFamilyPendingRequests,
@@ -216,7 +240,6 @@ nonisolated extension OpenCodeClient: DependencyKey, TestDependencyKey {
     replyForm: requestReplyForm,
     cancelForm: requestCancelForm,
     getSession: requestGetSession,
-    notifyPluginStatus: requestNotifyPluginStatus,
     runningShells: requestRunningShells,
     shell: requestShell,
     shellOutput: requestShellOutput,
@@ -230,7 +253,6 @@ nonisolated extension OpenCodeClient: DependencyKey, TestDependencyKey {
     moveSession: requestMoveSession,
     archiveSession: requestArchiveSession,
     unarchiveSession: requestUnarchiveSession,
-    setAlwaysNotify: requestSetAlwaysNotify,
     compactSession: requestCompactSession,
     stageRevert: requestStageRevert,
     clearRevert: requestClearRevert,

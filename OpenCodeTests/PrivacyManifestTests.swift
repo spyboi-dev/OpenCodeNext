@@ -12,8 +12,7 @@ struct PrivacyManifestTests {
     // Send Feedback's, only when the person sends one: for app functionality, never tracking.
     let collected = appManifest["NSPrivacyCollectedDataTypes"] as? [[String: Any]] ?? []
     #expect(Set(collected.compactMap { $0["NSPrivacyCollectedDataType"] as? String }) == [
-      "NSPrivacyCollectedDataTypeEmailAddress", "NSPrivacyCollectedDataTypeCustomerSupport",
-      "NSPrivacyCollectedDataTypePhotosorVideos", "NSPrivacyCollectedDataTypeUserID",
+      "NSPrivacyCollectedDataTypeCustomerSupport",
       "NSPrivacyCollectedDataTypeOtherDiagnosticData",
     ])
     for type in collected {

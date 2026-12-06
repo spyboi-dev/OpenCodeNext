@@ -416,7 +416,6 @@ struct AppFeature {
   @Dependency(\.defaultAppStorage) var defaultAppStorage
   @Dependency(\.composerPersistence) var composerPersistence
   @Dependency(\.shareInbox) var shareInbox
-  @Dependency(\.sessionNotifications) var sessionNotifications
   @Dependency(\.appIconBadge) var appIconBadge
   @Dependency(\.voiceLiveActivity) var voiceLiveActivity
   @Dependency(\.voiceCallLog) var voiceCallLog
@@ -961,18 +960,16 @@ struct AppFeature {
     }
   }
 
-  /// Forgets what the system, notifications, and the icon's badge keep for
-  /// a server identity that is no longer saved.
+  /// Forgets what the system and the icon's badge keep for a server
+  /// identity that is no longer saved.
   private func forgetIdentity(_ persistenceID: String, _ state: inout State) -> Effect<Action> {
     composerPersistence.removeServer(persistenceID)
     if state.cachedTranscriptSnapshots.entries.contains(where: { $0.serverID == persistenceID }) {
       state.$cachedTranscriptSnapshots.withLock { $0.removeEntries(forServer: persistenceID) }
     }
     systemIntegration.removeServer(SessionDirectory.serverKey(for: persistenceID))
-    let sessionNotifications = sessionNotifications
     let appIconBadge = appIconBadge
     return .run { _ in
-      await sessionNotifications.forget(persistenceID)
       await appIconBadge.forget(persistenceID)
     }
   }

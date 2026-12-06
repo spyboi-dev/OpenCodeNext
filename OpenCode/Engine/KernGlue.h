@@ -98,12 +98,41 @@ NS_ASSUME_NONNULL_BEGIN
 // it). Set by OCEngine before sending the bootstrap.
 @property (nonatomic, copy, nullable) NSString *consoleRedactString;
 
-// Stops the guest (request_stop + bridge stop). A host stop returns
-// an error from run(), not 0: that is treated as a clean stop, not a
-// failure. Note the upstream contract: after a host stop the guest
-// cannot be released, so a later boot in the same process may be
-// refused until the app is relaunched (see KERNARIUM-ENGINE.md).
+// Stops the guest: request_stop, then waits (bounded, logged) for
+// the run() thread to actually return before the guest counts as
+// stopped and bootable again. A host stop returns an error from
+// run(), not 0: that is treated as a clean stop, not a failure.
+// Every lifecycle call (boot, quiesce, resume, stop) is serialized
+// on one queue, so a boot requested during a stop queues behind the
+// stop's completion and run() is never called while a previous run
+// thread is alive. A boot whose run() fails with a runtime error
+// (-1..-4) before the login prompt retries once after full
+// teardown; a second failure reports the error.
 - (void)stopGuest;
+
+// Background/foreground lifecycle (the restart-after-background
+// fix). On background: with Running in Background keep-alive
+// active the guest keeps running (GPU requests hold only);
+// otherwise the guest quiesces via quiesce_resident and the
+// quiesced flag is set only when the settle report confirms the
+// guest suspended. On foreground: a quiesced guest resumes first
+// (verified by console activity), the GPU hold releases, and the
+// completion runs on the main queue so the caller can re-probe
+// the server and rebind bridges if the probe fails.
+- (void)guestEnterBackground:(BOOL)keepAliveActive;
+- (void)guestEnterForeground:(void (^)(BOOL guestRunning))completion;
+
+// Stop and restart the vsock bridges (4096/8000) and the localhost
+// proxy: sockets can die across an iOS suspension even when the
+// process lived. Completion runs on the main queue.
+- (void)rebindBridges:(void (^)(void))completion;
+
+// YES while a run() thread is alive.
+@property (nonatomic, readonly) BOOL guestRunning;
+
+// YES when the guest shows signs of life: console output or
+// display activity within the last three minutes.
+@property (nonatomic, readonly) BOOL guestShowsActivity;
 
 // Restart the localhost proxy with the current configured ports
 // (after the user edits them in Settings). No-op when the guest is

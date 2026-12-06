@@ -174,25 +174,10 @@ nonisolated extension OpenCodeClient {
     var parentID: String?
     var agent: String?
     var cost: Double?
-    var metadata: SessionMetadataPayload?
     var revert: RevertPayload?
   }
 
   struct RevertPayload: Decodable, Sendable { var messageID: String }
-
-  /// Only what the app reads from free-form session metadata; anything else,
-  /// or another shape, decodes as off rather than failing the session.
-  struct SessionMetadataPayload: Decodable, Sendable {
-    private enum Keys: String, CodingKey { case notification }
-    private enum NotificationKeys: String, CodingKey { case always }
-    var alwaysNotify: Bool
-
-    init(from decoder: any Decoder) throws {
-      let notification = try? decoder.container(keyedBy: Keys.self)
-        .nestedContainer(keyedBy: NotificationKeys.self, forKey: .notification)
-      alwaysNotify = (try? notification?.decodeIfPresent(Bool.self, forKey: .always)) == true
-    }
-  }
 
   struct ModelInfoPayload: Decodable, Sendable {
     struct Capabilities: Decodable, Sendable { var input: [String]? }

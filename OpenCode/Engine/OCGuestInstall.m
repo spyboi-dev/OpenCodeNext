@@ -7,8 +7,11 @@
 #import <mach/mach.h>
 #import <zlib.h>
 
-// Guest image published 2026-11-26 as release rootfs-20261126-slim
-// (opencode-debian-trixie-arm64.ext4.gz, 472,629,946 bytes).
+// Guest image published 2026-12-06 as release rootfs-20261206-slim
+// (opencode-debian-trixie-arm64.ext4.gz, 474,994,797 bytes), built
+// on the TermX slim fix10 base: guest user termx, home
+// /home/termx, hostname iphone (the pre-rename image renamed the
+// user to termux; phase 1 migrates old overlays' homes).
 // Hashes from rootfs-build/SHA256SUMS. A version difference is an
 // update, not a failure: an installed image from an older release
 // boots as-is (see guestInstalledAt:), and only a file that cannot
@@ -72,13 +75,13 @@
 // gunzip cleanly instead of being frozen mid-write and killed
 // while suspended.
 NSString *const kOCGuestImageChunkBaseURL =
-    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-20261126-slim/";
+    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-20261206-slim/";
 NSString *const kOCGuestImageName = @"opencode-debian-trixie-arm64.ext4";
-NSString *const kOCGuestImageGzSHA256 = @"68dfee689d778c4628a5b91d4afc274b7b0910dddc41234a20904ef1a1cd434e";
-NSString *const kOCGuestImageSHA256 = @"70d25c189d42b62ee39e0e2366eff854bb925c17ed4491ee653b15092f045358";
-const long long kOCGuestImageSize = 1778384896; // extracted .ext4 size in bytes
+NSString *const kOCGuestImageGzSHA256 = @"5beaf03374af03fe51d1cb83816ea1974182c62524a88f16906898e07526fc59";
+NSString *const kOCGuestImageSHA256 = @"3b5087d25d8a1ce727170adbbc6117634031aa136796d45395700f68355e5905";
+const long long kOCGuestImageSize = 1795162112; // extracted .ext4 size in bytes
 
-// Chunk table: 5 parts, 100 MiB each except the last (53,199,546 bytes).
+// Chunk table: 5 parts, 100 MiB each except the last (55,564,397 bytes).
 // Names and SHA-256 from rootfs-build/CHUNKS-SHA256SUMS.
 static const NSInteger kOCGuestImageChunkCount = 5;
 static NSString *const kOCGuestImageChunkNames[] = {
@@ -89,14 +92,14 @@ static NSString *const kOCGuestImageChunkNames[] = {
     @"opencode-debian-trixie-arm64.ext4.gz.part04",
 };
 static NSString *const kOCGuestImageChunkSHA256[] = {
-    @"90103bee8596f61830f057e883a0ad084d3d2c0a49adf41ac3b925db399cd9db",
-    @"5fd941dbef8b0f90503770f8d2a007008831ba04d2d48ea98999ec66d33c96e5",
-    @"7ff67c1c27ada73ef07fe23d8617316e9e1123942bea35af6d28cdf1eb70e706",
-    @"62231a8057380bc405687bf835b5a5d04029c77d7e8abfd21db3416d611ce5d3",
-    @"c448923f9617322f4544d458c1ec72be9d5d5d1f76ba74b3b7862706440ee4a7",
+    @"2e63aadb80f6710a81ed5583a543eee4fdccf9eeb5cdb0e15cbf05570b49a599",
+    @"9bda4656534a8c2f584b22e466353d2824986ef4f1b324c78de844ce41b40d77",
+    @"f57dfa6d0840db9729f3ceb28ca3c6f4b77eab6a58e6a9880d47a243006d6fa9",
+    @"7a88c80155841f72c53e4ac6beca5c9dcccd62ff52d562d054d360bee9050b32",
+    @"26c19e7399b141743bb13ee59e7b743c3bf35479e85558ae76e7b5ea0da9eb22",
 };
 static const long long kOCGuestImageChunkSizes[] = {
-    104857600, 104857600, 104857600, 104857600, 53199546,
+    104857600, 104857600, 104857600, 104857600, 55564397,
 };
 
 // Stop flag for the extraction: set by the install pipeline's
@@ -349,7 +352,8 @@ static OCChunkedDownload *s_sharedDownload = nil;
     OCInstallLog([NSString stringWithFormat:@"Background URL session event: %@", kOCGuestDownloadSessionID]);
 }
 
-// Resume file for a part: tmp/<partname>.resume, next to the part.
+// Resume file for a part: <partname>.resume, next to the part in
+// the Documents staging folder.
 - (NSString *)resumePathForDstPath:(NSString *)dstPath {
     return [dstPath stringByAppendingString:@".resume"];
 }
@@ -936,13 +940,40 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *guestDir = [rootfsPath stringByDeletingLastPathComponent];
     [fm createDirectoryAtPath:guestDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *tmpDir = NSTemporaryDirectory();
+    // Download staging lives in Documents (guest/downloads), not
+    // tmp: every engine-owned file sits in the Files-visible
+    // Engine folder, and a verified archive survives an iOS tmp
+    // purge between attempts. Parts and the assembled .gz are
+    // removed by the pipeline as before.
+    NSString *tmpDir = [guestDir stringByAppendingPathComponent:@"downloads"];
+    [fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *gzPath = [tmpDir stringByAppendingPathComponent:@"opencode-rootfs.ext4.gz"];
     unsigned long long gzSize = 0;
     for (NSInteger i = 0; i < kOCGuestImageChunkCount; i++) gzSize += (unsigned long long)kOCGuestImageChunkSizes[i];
     NSMutableArray<NSString *> *chunkPaths = [NSMutableArray arrayWithCapacity:(NSUInteger)kOCGuestImageChunkCount];
     for (NSInteger i = 0; i < kOCGuestImageChunkCount; i++) {
         [chunkPaths addObject:[tmpDir stringByAppendingPathComponent:kOCGuestImageChunkNames[i]]];
+    }
+    // One-time migration: an interrupted install under the old
+    // build staged parts (and possibly a verified archive) in
+    // tmp. Move whatever is still there into Documents staging so
+    // the resume below can keep it, then the tmp copies are gone.
+    {
+        NSString *legacyDir = NSTemporaryDirectory();
+        NSMutableArray<NSString *> *legacyNames = [NSMutableArray arrayWithObject:@"opencode-rootfs.ext4.gz"];
+        for (NSInteger i = 0; i < kOCGuestImageChunkCount; i++) {
+            [legacyNames addObject:kOCGuestImageChunkNames[i]];
+            [legacyNames addObject:[kOCGuestImageChunkNames[i] stringByAppendingString:@".resume"]];
+        }
+        BOOL movedAny = NO;
+        for (NSString *name in legacyNames) {
+            NSString *legacyPath = [legacyDir stringByAppendingPathComponent:name];
+            NSString *stagedPath = [tmpDir stringByAppendingPathComponent:name];
+            if ([fm fileExistsAtPath:legacyPath] && ![fm fileExistsAtPath:stagedPath]) {
+                if ([fm moveItemAtPath:legacyPath toPath:stagedPath error:nil]) movedAny = YES;
+            }
+        }
+        if (movedAny) OCInstallLog(@"Download staging moved from tmp to Documents/Engine/guest/downloads");
     }
     // The assembled .gz, once verified, is the resume point for the
     // whole install: a kill during extraction or verification must

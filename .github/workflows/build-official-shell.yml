@@ -21,6 +21,154 @@ jobs:
       - name: Check engine bootstrap payloads
         run: python3 scripts/check-engine-bootstrap.py
 
+      - name: Check Settings restores
+        run: |
+          set -e
+          for id in settings-voice settings-notifications settings-localhost settings-background settings-feedback; do
+            grep -q "$id" OpenCode/Settings/SettingsView.swift
+          done
+          grep -q '"Voice"' OpenCode/Settings/SettingsView.swift
+          grep -q '"Notifications"' OpenCode/Settings/SettingsView.swift
+          grep -q '"Localhost"' OpenCode/Settings/SettingsView.swift
+          grep -q '"Running in Background"' OpenCode/Settings/SettingsView.swift
+          grep -q '"Send Feedback"' OpenCode/Settings/SettingsView.swift
+          if grep -R "disableVoice" OpenCode/Engine; then echo "FAIL disableVoice present"; exit 1; fi
+          if grep -R "api.blhp.app" OpenCode OpenCodeShare; then echo "FAIL Bellhop endpoint present"; exit 1; fi
+          if grep -R "bh_pub_" OpenCode OpenCodeShare; then echo "FAIL Bellhop key present"; exit 1; fi
+          if grep -R "mobile-notifications/pair" OpenCode OpenCodeShare; then echo "FAIL notification pairing call present"; exit 1; fi
+          grep -q "https://github.com/spyboi-dev/opencode-ios/issues/new" OpenCode/Settings/Feedback/FeedbackPayload.swift
+          test -f OpenCode/Settings/WhatsNew/Entries/2026-12-06-01-voice-notifications-feedback.swift
+          python3 - <<'PY'
+          import plistlib
+          p = plistlib.load(open("OpenCode/Info.plist", "rb"))
+          modes = p.get("UIBackgroundModes", [])
+          assert "audio" in modes and "location" in modes, modes
+          assert p.get("NSLocationAlwaysAndWhenInUseUsageDescription") == "OpenCode keeps its on-device engine running in the background using low-precision location. Your location is never stored or shared."
+          assert "NotifyRelayURL" not in p
+          PY
+          grep -q "kCLLocationAccuracyThreeKilometers" OpenCode/Engine/BackgroundKeepAlive.swift
+          grep -q "CLLocationDistanceMax" OpenCode/Engine/BackgroundKeepAlive.swift
+          grep -q "pausesLocationUpdatesAutomatically = false" OpenCode/Engine/BackgroundKeepAlive.swift
+          grep -q "allowsBackgroundLocationUpdates = true" OpenCode/Engine/BackgroundKeepAlive.swift
+          grep -q "object(forKey: Self.enabledKey) as? Bool ?? true" OpenCode/Engine/BackgroundKeepAlive.swift
+          grep -q "isEnabled && engineActive && authorizationStatus == .authorizedAlways" OpenCode/Engine/BackgroundKeepAlive.swift
+          if grep -q "locations.first\|locations.last\|\.coordinate" OpenCode/Engine/BackgroundKeepAlive.swift; then echo "FAIL location fix is read"; exit 1; fi
+          grep -q "settings-background-toggle" OpenCode/Engine/BackgroundSettingsView.swift
+          if grep -q "Toggle" OpenCode/Settings/NotificationSettingsView.swift; then echo "FAIL background toggle in Notifications page"; exit 1; fi
+          if grep -q "BackgroundKeepAlive" OpenCode/Settings/NotificationSettingsView.swift; then echo "FAIL background control in Notifications page"; exit 1; fi
+          echo "settings restore checks passed"
+
+      - name: Check engine lifecycle, guest identity, and Files visibility
+        run: |
+          set -e
+          # Restart-after-background lifecycle discipline.
+          grep -q 'dispatch_queue_create("dev.spyboy.opencode.lifecycle"' OpenCode/Engine/KernGlue.m
+          grep -q "quiesce_resident" OpenCode/Engine/KernGlue.m
+          grep -q -e "->resume()" OpenCode/Engine/KernGlue.m
+          grep -q "waitForRunThreadExitWithTimeout" OpenCode/Engine/KernGlue.m
+          grep -q "dispatch_semaphore_wait" OpenCode/Engine/KernGlue.m
+          grep -q "Boot attempt 1 failed" OpenCode/Engine/KernGlue.m
+          grep -q "_bootAttempt" OpenCode/Engine/KernGlue.m
+          grep -q "KERNARIUM_RUNTIME_GUEST_SUSPENSION_SUSPENDED" OpenCode/Engine/KernGlue.m
+          grep -q "Background: guest quiesced" OpenCode/Engine/KernGlue.m
+          grep -q "Background: quiesce did not suspend" OpenCode/Engine/KernGlue.m
+          grep -q "Previous session end:" OpenCode/Engine/KernGlue.m
+          grep -q "rebindBridges" OpenCode/Engine/KernGlue.m
+          grep -q "handleForegroundReturn" OpenCode/Engine/OCEngine.m
+          grep -q "guestEnterBackground" OpenCode/Engine/EngineHost.swift
+          grep -q "guestEnterForeground" OpenCode/Engine/EngineHost.swift
+          # Guest identity: user termx on host iphone; the old name
+          # survives only in the home-migration compat lines.
+          grep -q "termx@iphone" OpenCode/Engine/OCEngine.m
+          if grep -q "termux@termx" OpenCode/Engine/OCEngine.m; then echo "FAIL old prompt marker present"; exit 1; fi
+          if grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration" | grep -q .; then echo "FAIL termux outside home migration"; grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration"; exit 1; fi
+          if grep -R "termux" OpenCode/Engine --include='*.swift' --include='*.h' | grep -q .; then echo "FAIL termux in Engine Swift/headers"; exit 1; fi
+          grep -q "Home migration: moved /home/termux contents to /home/termx" OpenCode/Engine/OCEngine.m
+          grep -q "Home migration: nothing to move" OpenCode/Engine/OCEngine.m
+          grep -q "rootfs-20261206-slim" OpenCode/Engine/OCGuestInstall.m
+          # Files visibility: Documents exposure, Files row, and no
+          # engine data paths outside Documents (the legacy tmp
+          # overlay migration source is the one named exception).
+          grep -q "settings-files" OpenCode/Settings/SettingsView.swift
+          grep -q "shareddocuments://" OpenCode/Settings/SettingsView.swift
+          python3 - <<'PY'
+          import plistlib
+          p = plistlib.load(open("OpenCode/Info.plist", "rb"))
+          assert p.get("UIFileSharingEnabled") is True
+          assert p.get("LSSupportsOpeningDocumentsInPlace") is True
+          PY
+          if grep -R "NSCachesDirectory\|NSLibraryDirectory\|NSApplicationSupportDirectory\|cachesDirectory\|applicationSupportDirectory" OpenCode/Engine | grep -q .; then echo "FAIL engine data path outside Documents"; exit 1; fi
+          grep -q "localhost-ports.json" OpenCode/Engine/OCLocalhostProxy.m
+          grep -q "guest/downloads" OpenCode/Engine/OCGuestInstall.m || grep -q '"downloads"' OpenCode/Engine/OCGuestInstall.m
+          grep -q "Guest image missing from Documents" OpenCode/Engine/OCEngine.m
+          grep -q "Overlay recreated" OpenCode/Engine/KernGlue.m
+          echo "engine lifecycle, identity, and Files checks passed"
+
+      - name: Check System Files and project import/export
+        run: |
+          set -e
+          # System Files entry, landing folder, and shortcuts.
+          grep -q "settings-system-files" OpenCode/Settings/SettingsView.swift
+          grep -q "landingPath = Shortcut.config.path" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          grep -q "/root/.config/opencode/skills" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          grep -q "/root/.config/opencode/agents" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          grep -q "/root/.local/share/opencode" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          grep -q "routeChain" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          grep -q "system-files-shortcut-" OpenCode/Settings/SystemFiles/SystemFilesView.swift
+          grep -q "system-files-segment-" OpenCode/Settings/SystemFiles/SystemFilesView.swift
+          grep -q "system-files-refresh" OpenCode/Settings/SystemFiles/SystemFilesView.swift
+          grep -q "typeLabel" OpenCode/Files/FileEntry.swift
+          grep -q "Copy Path" OpenCode/Settings/SystemFiles/SystemFilesView.swift
+          grep -q "system-files-parent" OpenCode/Settings/SystemFiles/SystemFilesView.swift
+          grep -q "Parent folder" OpenCode/Settings/SystemFiles/SystemFilesView.swift
+          # File manager layers: path model, backend, cache,
+          # operations engine, text buffer.
+          test -f OpenCode/Files/GuestPath.swift
+          test -f OpenCode/Files/FileEntry.swift
+          test -f OpenCode/Files/FileBackend.swift
+          test -f OpenCode/Files/DirectoryCache.swift
+          test -f OpenCode/Files/FileOperations.swift
+          test -f OpenCode/Files/TextBuffer.swift
+          grep -q "FileOperations.copyLocalToGuest" OpenCode/Session/ImportProjectFeature.swift
+          grep -q "FileOperations.copyGuestToLocal" OpenCode/Session/ExportProjectFeature.swift
+          grep -q "FileOperations.copyLocalFilesToGuest" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          # Serve runs as root with HOME=/root; config migrated.
+          grep -q "sudo env HOME=/root" OpenCode/Engine/OCEngine.m
+          grep -q "Config migration:" OpenCode/Engine/OCEngine.m
+          grep -q "Serve user:" OpenCode/Engine/OCEngine.m
+          # Browser uses the existing file routes plus the shell
+          # route for mkdir/rename/delete; no invented endpoints.
+          grep -q "systemFilesList" OpenCode/Server/OpenCodeClient.swift
+          grep -q '"/api/fs/list"' OpenCode/Server/OpenCodeClient+Files.swift
+          grep -q '"/api/shell"' OpenCode/Server/OpenCodeClient+Shells.swift
+          grep -q "isProtectedTopLevel" OpenCode/Files/GuestPath.swift
+          grep -q "shellQuoted" OpenCode/Files/FileBackend.swift
+          # Import/Export Project entries and records.
+          grep -q '"import-project"' OpenCode/Session/DraftProjects.swift
+          grep -q '"export-project"' OpenCode/Session/DraftProjects.swift
+          grep -q "Import project:" OpenCode/Session/ProjectTransfer.swift
+          grep -q "Export project:" OpenCode/Session/ProjectTransfer.swift
+          grep -q "project-exports.json" OpenCode/Session/ProjectTransfer.swift
+          grep -q "Last exported" OpenCode/Session/DraftProjects.swift
+          grep -q "In Files · Tap to import" OpenCode/Session/DraftProjects.swift
+          grep -q "Not exported yet" OpenCode/Session/DraftProjects.swift
+          grep -q "phoneProjectTapped" OpenCode/Session/DraftProjects.swift
+          grep -q "Projects: phone folders=" OpenCode/Session/ProjectTransfer.swift
+          grep -q "rescanPhoneFolders" OpenCode/Session/SessionFeature+Models.swift
+          grep -q "rescanPhoneProjects" OpenCode/Session/SessionFeature+Stream.swift
+          grep -q "mirrorCreatedProject" OpenCode/Session/SessionFeature+Models.swift
+          grep -q "mirrorCreatedProject" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
+          grep -q "sourceIsPhoneCopy" OpenCode/Session/ImportProjectFeature.swift
+          grep -q "Copying to This iPhone" OpenCode/Session/ProjectTransferViews.swift
+          grep -q "Copying into OpenCode" OpenCode/Session/ProjectTransferViews.swift
+          grep -q "Replace the Copy in Files?" OpenCode/Session/ProjectTransferViews.swift
+          grep -q "Downloading from iCloud" OpenCode/Session/ProjectTransferViews.swift
+          # No Shared sync anywhere: the user cancelled it for
+          # manual import/export.
+          if grep -R "SharedSync\|shared-sync-manifest" OpenCode --include='*.swift' | grep -q .; then echo "FAIL Shared sync present"; exit 1; fi
+          if grep -R '"Shared"' OpenCode/Engine --include='*.swift' | grep -q .; then echo "FAIL Shared folder creation present"; exit 1; fi
+          echo "System Files and project transfer checks passed"
+
       - name: Select Xcode 27
         run: |
           ls -d /Applications/Xcode*.app

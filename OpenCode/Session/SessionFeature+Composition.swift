@@ -41,6 +41,8 @@ extension SessionFeature {
       case .shellOutput where state.shellOutput == nil,
            .sessionSheet where state.sessionSheet == nil,
            .folderBrowser where state.folderBrowser == nil,
+           .importProject where state.importProject == nil,
+           .exportProject where state.exportProject == nil,
            .sessionMedia where state.sessionMedia == nil,
            .voice where state.voice == nil:
         return .none
@@ -239,6 +241,12 @@ extension SessionFeature {
     }
     .ifLet(\.$folderBrowser, action: \.folderBrowser) {
       folderBrowser
+    }
+    .ifLet(\.$importProject, action: \.importProject) {
+      ImportProjectFeature()
+    }
+    .ifLet(\.$exportProject, action: \.exportProject) {
+      ExportProjectFeature()
     }
     .ifLet(\.$sessionMedia, action: \.sessionMedia) {
       sessionMedia

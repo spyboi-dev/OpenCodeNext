@@ -1,3 +1,4 @@
+import Dependencies
 import Foundation
 import Sharing
 import SwiftUI
@@ -25,6 +26,7 @@ final class EngineHost: ObservableObject {
   @Published private(set) var statusText: String = "Starting"
 
   private let engine = OCEngine.shared()
+  @Dependency(\.pasteboard) private var pasteboard
   private var stateToken: Any?
   private var started = false
   private var startInFlight = false
@@ -35,12 +37,27 @@ final class EngineHost: ObservableObject {
 
   private init() {}
 
+  deinit {
+    engine.removeStateChangeObserver(stateToken)
+  }
+
   func start() {
     guard !started else { return }
     started = true
     OCCrashLogInstallEarly()
+    // The phone-side Projects folder (Files › OpenCode ›
+    // Projects): import copies land here, export writes here.
+    if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+      do {
+        try FileManager.default.createDirectory(
+          at: documents.appendingPathComponent("Projects", isDirectory: true),
+          withIntermediateDirectories: true
+        )
+      } catch {
+        AppLog.app.notice("Projects folder create failed: \(error.localizedDescription)")
+      }
+    }
     seedLocalServer()
-    disableVoice()
     engine.appendLogSync("Engine host: app launch, official shell build")
     stateToken = engine.addStateChangeObserver { [weak self] _ in
       Task { @MainActor in self?.drive() }
@@ -56,16 +73,37 @@ final class EngineHost: ObservableObject {
     }
     engine.refreshState()
     drive()
+    syncBackgroundKeepAlive()
   }
 
   func handleScenePhase(_ phase: ScenePhase) {
+    BackgroundKeepAlive.shared.setForeground(phase == .active)
     switch phase {
     case .background:
-      OCCrashLogMarkCleanShutdown()
+      if BackgroundKeepAlive.shared.isKeepingAlive {
+        // The guest keeps running; only its GPU requests hold until
+        // the app returns. Serve and the localhost proxy stay up.
+        OCKernGlue.shared().guestEnterBackground(true)
+      } else {
+        OCCrashLogMarkCleanShutdown()
+        // Quiesce the guest so the return resumes a settled guest
+        // instead of probing a half-suspended one.
+        OCKernGlue.shared().guestEnterBackground(false)
+      }
     case .active:
       OCKernGlue.shared().parkGuestView()
-      if started, self.phase != .running, self.phase != .updateAvailable {
-        drive()
+      // Resume first (a no-op when the guest never quiesced), then
+      // re-probe the server and rebind bridges if the probe fails:
+      // sockets can die across suspension even when the process
+      // lived, with or without keep-alive.
+      OCKernGlue.shared().guestEnterForeground { [weak self] _ in
+        Task { @MainActor in
+          guard let self else { return }
+          self.engine.handleForegroundReturn()
+          if self.started, self.phase != .running, self.phase != .updateAvailable {
+            self.drive()
+          }
+        }
       }
     default:
       break
@@ -86,11 +124,13 @@ final class EngineHost: ObservableObject {
     engine.bootInstalledImageAsIs()
     phase = .starting
     statusText = "Starting"
+    syncBackgroundKeepAlive()
   }
 
   func retryTapped() {
     phase = .starting
     statusText = "Starting"
+    syncBackgroundKeepAlive()
     startEngine()
   }
 
@@ -99,7 +139,7 @@ final class EngineHost: ObservableObject {
   }
 
   func copyEngineLog() {
-    UIPasteboard.general.string = engine.fullLogText()
+    pasteboard.setString(engine.fullLogText())
   }
 
   // MARK: - Localhost
@@ -162,6 +202,18 @@ final class EngineHost: ObservableObject {
     @unknown default:
       phase = .failed(engine.stateDescription)
     }
+    syncBackgroundKeepAlive()
+  }
+
+  /// Keep-alive may hold the process only while the engine is starting or
+  /// running; every phase change re-checks that gate.
+  private func syncBackgroundKeepAlive() {
+    BackgroundKeepAlive.shared.setEngineActive(phase == .starting || phase == .running)
+    if phase == .running {
+      // The startup gate is done: the one-time location permission flow
+      // may start now, in the foreground.
+      BackgroundKeepAlive.shared.requestPermissionIfNeeded()
+    }
   }
 
   private func startEngine() {
@@ -169,6 +221,7 @@ final class EngineHost: ObservableObject {
     startInFlight = true
     phase = .starting
     statusText = "Starting"
+    syncBackgroundKeepAlive()
     engine.start { [weak self] started, error in
       Task { @MainActor in
         guard let self else { return }
@@ -187,6 +240,7 @@ final class EngineHost: ObservableObject {
     phase = .installing
     statusText = "Downloading"
     progress = 0
+    syncBackgroundKeepAlive()
     engine.runFirstLaunchSetup { [weak self] fraction, message in
       Task { @MainActor in
         guard let self else { return }
@@ -201,6 +255,7 @@ final class EngineHost: ObservableObject {
           self.startEngine()
         } else {
           self.phase = .failed(error?.localizedDescription ?? "Couldn’t download the system image")
+          self.syncBackgroundKeepAlive()
         }
       }
     }
@@ -224,8 +279,4 @@ final class EngineHost: ObservableObject {
     }
   }
 
-  private func disableVoice() {
-    @Shared(.voiceModeEnabled) var voiceModeEnabled
-    $voiceModeEnabled.withLock { $0 = false }
-  }
 }

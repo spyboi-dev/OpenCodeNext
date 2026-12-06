@@ -238,6 +238,12 @@ nonisolated extension OpenCodeClient {
     struct Entry: Decodable, Sendable {
       var path: String
       var type: String
+      /// Present only when the server sends them; System Files
+      /// fills gaps with a stat pass.
+      var size: Double?
+      var modified: Double?
+      var mtime: Double?
+      var modifiedAt: String?
     }
     var location: Location
     var data: [Entry]
@@ -280,5 +286,171 @@ nonisolated extension OpenCodeClient {
 
   private static func directoryListing(_ payload: DirectoryListingPayload, path: String?) -> OpenCodeDirectoryListing {
     directoryListing(location: payload.location.directory, path: path, entries: payload.data.map { ($0.path, $0.type) })
+  }
+
+  // MARK: System Files
+
+  /// Every entry in one directory (`GET /api/fs/list` through the
+  /// server's default location, so no new location boots). A
+  /// missing folder throws; System Files treats an absent root as
+  /// an empty folder.
+  @concurrent
+  static func requestSystemFilesList(
+    _ server: OpenCodeServer,
+    path: String
+  ) async throws(OpenCodeClientError) -> [SystemFileEntry] {
+    let payload: DirectoryListingPayload = try await request(
+      path: "/api/fs/list",
+      query: [URLQueryItem(name: "path", value: path)],
+      server: server
+    )
+    return systemFileEntries(payload, path: path)
+  }
+
+  nonisolated static func systemFileEntries(_ payload: DirectoryListingPayload, path: String) -> [SystemFileEntry] {
+    let location = payload.location.directory
+    let directory = ServerPath.resolve(path, against: location)
+    return payload.data.compactMap { entry in
+      let absolute = ServerPath.resolve(entry.path, against: location)
+      guard absolute != directory else { return nil }
+      let modified = entry.modified ?? entry.mtime
+      return SystemFileEntry(
+        path: absolute,
+        isDirectory: entry.type == "directory",
+        size: entry.size.map { Int64($0) },
+        modifiedAt: modified.map { Date(timeIntervalSince1970: $0 > 10_000_000_000 ? $0 / 1_000 : $0) }
+          ?? entry.modifiedAt.flatMap { ISO8601DateFormatter().date(from: $0) }
+      )
+    }
+  }
+
+  /// One file's bytes (`GET /api/fs/read`), capped: a file larger
+  /// than `maxBytes` throws naming its size. The read is scoped to
+  /// the file's own folder, so it boots no other location.
+  @concurrent
+  static func requestSystemFileRead(
+    _ server: OpenCodeServer,
+    path: String,
+    maxBytes: Int64
+  ) async throws(OpenCodeClientError) -> Data {
+    guard let parent = ServerPath.parent(of: path) else {
+      throw OpenCodeClientError(message: "That path can’t be read.")
+    }
+    @Dependency(\.serverLink) var link
+    @Dependency(\.openCodeTransport) var transport
+    let target = await link.route(server)
+    guard var request = target.fileReadRequest(location: parent, relativePath: ServerPath.name(of: path)) else {
+      throw OpenCodeClientError(message: "Enter a valid HTTP or HTTPS server URL.")
+    }
+    request.setValue("bytes=0-\(maxBytes)", forHTTPHeaderField: "Range")
+    request.timeoutInterval = 60
+    let (data, urlResponse) = try await NetworkRetry.run(
+      NetworkRetry.currentPolicy,
+      idempotency: .idempotent,
+      label: "GET /api/fs/read",
+      reachable: { await ServerContact.shared.next(from: server.persistenceID) }
+    ) { _ throws(OpenCodeClientError) in
+      do {
+        return try await transport.measuredRequest.data(for: request)
+      } catch {
+        throw TransportFailure(error).map(OpenCodeClientError.unreachable)
+          ?? OpenCodeClientError(message: OpenCodeClientError.unreachableMessage)
+      }
+    }
+    guard let http = urlResponse as? HTTPURLResponse else {
+      throw OpenCodeClientError(message: "The server returned an invalid response.")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      throw OpenCodeClientError(
+        message: http.statusCode == 401 ? "The server rejected these credentials." : "The server returned HTTP \(http.statusCode).",
+        statusCode: http.statusCode,
+        retryAfter: OpenCodeClientError.retryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+      )
+    }
+    ServerContact.shared.heard(from: server.persistenceID)
+    let total = contentRangeTotal(http.value(forHTTPHeaderField: "Content-Range"))
+      ?? (http.expectedContentLength > 0 ? http.expectedContentLength : nil)
+    if let total, total > maxBytes {
+      throw OpenCodeClientError(message: "This file is \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)).")
+    }
+    guard Int64(data.count) <= maxBytes else {
+      throw OpenCodeClientError(message: "This file is larger than \(ByteCountFormatter.string(fromByteCount: maxBytes, countStyle: .file)).")
+    }
+    return data
+  }
+
+  nonisolated static func contentRangeTotal(_ header: String?) -> Int64? {
+    guard let header, let slash = header.lastIndex(of: "/") else { return nil }
+    return Int64(header[header.index(after: slash)...])
+  }
+
+  /// Writes `data` to an absolute path through the same upload
+  /// path attachments use (`POST /api/experimental/fs/write`,
+  /// parent directories created).
+  @concurrent
+  static func requestSystemFileWrite(
+    _ server: OpenCodeServer,
+    path: String,
+    data: Data
+  ) async throws(OpenCodeClientError) -> Void {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("opencode-system-file-\(UUID().uuidString)")
+    do { try data.write(to: scratch, options: .atomic) }
+    catch { throw OpenCodeClientError(message: "The file couldn’t be prepared for writing.") }
+    defer {
+      do { try FileManager.default.removeItem(at: scratch) }
+      catch { AppLog.network.notice("System file scratch cleanup failed: \(error.localizedDescription)") }
+    }
+    for try await event in uploadSystemFile(server, path: path, file: scratch) {
+      if case .finished = event { return }
+    }
+    throw OpenCodeClientError(message: "The server didn’t confirm the write.")
+  }
+
+  /// Streams a local file to an absolute path on the server.
+  nonisolated static func uploadSystemFile(
+    _ server: OpenCodeServer,
+    path: String,
+    file: URL
+  ) -> AsyncThrowingStream<OpenCodeUploadEvent, any Error> {
+    AsyncThrowingStream { continuation in
+      let task = Task {
+        do throws(OpenCodeClientError) {
+          let written = try await writeSystemFile(server, path: path, file: file) { sent in
+            continuation.yield(.progress(sent: sent))
+          }
+          continuation.yield(.finished(path: written))
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in task.cancel() }
+    }
+  }
+
+  @concurrent
+  private static func writeSystemFile(
+    _ server: OpenCodeServer,
+    path: String,
+    file: URL,
+    progress: @escaping @Sendable (Int64) -> Void
+  ) async throws(OpenCodeClientError) -> String {
+    @Dependency(\.serverLink) var link
+    let target = await link.route(server)
+    guard let url = target.endpoint(
+      path: "/api/experimental/fs/write",
+      query: locationQuery(ServerPath.parent(of: path)) + [URLQueryItem(name: "path", value: path)]
+    ) else {
+      throw OpenCodeClientError(message: "Enter a valid HTTP or HTTPS server URL.")
+    }
+    return try await NetworkRetry.run(
+      NetworkRetry.currentPolicy,
+      idempotency: .nonIdempotent,
+      label: "POST /api/experimental/fs/write",
+      reachable: { await ServerContact.shared.next(from: server.persistenceID) }
+    ) { _ throws(OpenCodeClientError) in
+      try await writeUpload(to: url, file: file, server: target, progress: progress)
+    }
   }
 }

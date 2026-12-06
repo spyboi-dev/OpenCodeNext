@@ -327,7 +327,6 @@ struct HomeFeature {
       var sentAt: Date
     }
     @Shared(.initializedInboxServerIDs) var initializedInboxServerIDs: Set<String>
-    typealias NotifyPluginCheck = HomeNotificationsFeature.NotifyPluginCheck
     var notificationPermission: NotificationPermission? {
       get { notificationState.notificationPermission }
       set { notificationState.notificationPermission = newValue }
@@ -339,10 +338,6 @@ struct HomeFeature {
     var notificationSetupError: String? {
       get { notificationState.notificationSetupError }
       set { notificationState.notificationSetupError = newValue }
-    }
-    var notifyPlugin: NotifyPluginCheck? {
-      get { notificationState.notifyPlugin }
-      set { notificationState.notifyPlugin = newValue }
     }
     var pendingDeletion: OpenCodeSession?
     var deletionError: String?
@@ -458,6 +453,10 @@ struct HomeFeature {
     /// Events already shown or passed over, newest last, so a repeat never
     /// shows again.
     @ObservationStateIgnored var noticedEvents: [String] = []
+    /// Session events already handled by local notifications, newest last.
+    /// Separate from `noticedEvents`: an event In-App Notices passes over
+    /// while the app is away can still notify locally.
+    @ObservationStateIgnored var locallyNotifiedEvents: [String] = []
     /// Whether the drawer last arrived open.
     var isDrawerOpen = false
 
@@ -717,10 +716,6 @@ struct HomeFeature {
     case enableNotificationsTapped
     case notificationPermissionRequested(NotificationPermission)
     case notificationSettingsOpened(Bool)
-    case notifyPluginCheckRequested
-    case notifyPluginChecked(OpenCodeNotifyPluginStatus?)
-    /// Opens a draft whose prompt asks OpenCode to install the plugin.
-    case notifyPluginSetUpTapped
     case settingsTapped
     /// The drawer visually reached the other edge: its haptic.
     case sessionDrawerArrived(isOpen: Bool)
@@ -890,7 +885,7 @@ struct HomeFeature {
   @Dependency(\.backgroundTask) var backgroundTask
   @Dependency(\.voiceWork) var voiceWork
   @Dependency(\.promptOutbox) var promptOutbox
-  @Dependency(\.sessionNotifications) var sessionNotifications
+  @Dependency(\.localNotifications) var localNotifications
   @Dependency(\.systemIntegration) var systemIntegration
   @Dependency(\.pageReader) var pageReader
   @Dependency(\.voiceSessionBoard) var voiceSessionBoard

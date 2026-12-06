@@ -47,7 +47,7 @@ nonisolated extension OpenCodeClient {
   ) async throws(OpenCodeClientError) {
     let body = try encodedBody(promptBody(
       messageID: messageID, text: text, attachments: attachments, files: files, delivery: delivery,
-      page: PromptPageContext.current, callbackURL: PromptNotification.callbackURL,
+      page: PromptPageContext.current,
       mentions: PromptAutocompleteMentions.current
     ), describing: "message")
     // The server admits a message ID once (first admission wins), so a retry
@@ -66,7 +66,6 @@ nonisolated extension OpenCodeClient {
     files: [OpenCodeFileReference],
     delivery: OpenCodeDelivery?,
     page: OpenCodePageContext? = nil,
-    callbackURL: URL? = nil,
     mentions: OpenCodeAutocompleteMentions? = nil
   ) -> PromptBody {
     let page = page?.bounded
@@ -84,7 +83,7 @@ nonisolated extension OpenCodeClient {
       agents: agents,
       skills: skills,
       delivery: delivery?.rawValue,
-      metadata: .init(text: text, files: files, page: page, callbackURL: callbackURL)
+      metadata: .init(text: text, files: files, page: page)
     )
   }
 
@@ -101,7 +100,6 @@ nonisolated extension OpenCodeClient {
       var mention: OpenCodeMention?
     }
     struct Metadata: Encodable, Sendable {
-      struct Notification: Encodable, Sendable { var callbackURL: String }
       /// The page a message was sent from in the in-app browser. Its visible
       /// text travels in `text` as a `<page>` block; clients read this to
       /// strip the block and show the user's words.
@@ -115,22 +113,17 @@ nonisolated extension OpenCodeClient {
       /// Desktop only reads `displayText` when `comments` is an array.
       var comments: [String]?
       var attachments: [OpenCodeFileReference]?
-      /// Read by the server's notify plugin: POSTs here when this run ends.
-      var notification: Notification?
       var page: Page?
 
       /// Nil when there is nothing to say, so plain prompts carry no metadata.
-      init?(text: String, files: [OpenCodeFileReference], page: OpenCodePageContext? = nil, callbackURL: URL?) {
-        guard !files.isEmpty || page != nil || callbackURL != nil else { return nil }
-        if !files.isEmpty || page != nil {
-          displayText = text
-          comments = []
-        }
+      init?(text: String, files: [OpenCodeFileReference], page: OpenCodePageContext? = nil) {
+        guard !files.isEmpty || page != nil else { return nil }
+        displayText = text
+        comments = []
         if !files.isEmpty { attachments = files }
         if let page {
           self.page = Page(url: page.url.absoluteString, title: page.title, selection: page.selection, scroll: page.scroll)
         }
-        notification = callbackURL.map { Notification(callbackURL: $0.absoluteString) }
       }
     }
     var id: String

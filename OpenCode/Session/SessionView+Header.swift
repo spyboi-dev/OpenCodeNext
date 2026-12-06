@@ -414,10 +414,8 @@ extension SessionView {
       Button("Media", systemImage: "photo.on.rectangle") { store.send(.sessionMediaTapped) }
         .accessibilityIdentifier("session-menu-media")
       Button("Session Info", systemImage: "info.circle") { showSessionInfo() }
-      if FeedbackConfiguration.isAvailable {
-        Button("Send Feedback", systemImage: "text.bubble") { store.send(.sendFeedbackTapped) }
-          .accessibilityIdentifier("session-menu-feedback")
-      }
+      Button("Send Feedback", systemImage: "text.bubble") { store.send(.sendFeedbackTapped) }
+        .accessibilityIdentifier("session-menu-feedback")
 #if !APP_STORE
       if developerMode {
         Button("Report a Problem", systemImage: "exclamationmark.bubble") {

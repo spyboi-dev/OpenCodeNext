@@ -2,18 +2,6 @@ import ComposableArchitecture
 import Foundation
 
 extension HomeFeature {
-  /// Asks the user's own OpenCode to install the plugin; they review it before sending.
-  static let notifyPluginSetUpPrompt = """
-    Set up OpenCode iOS notifications on this server. Run `opencode plugin add \
-    \(OpenCodeNotifyPluginStatus.packageEntry)`, which installs the plugin and adds it to my global OpenCode \
-    config. If that command isn't available, add "\(OpenCodeNotifyPluginStatus.packageEntry)" to the "plugins" \
-    array of ~/.config/opencode/opencode.json (or opencode.jsonc, whichever exists), keeping every other entry \
-    and any comments. If the config lists "\(OpenCodeNotifyPluginStatus.legacyPackageEntry)", remove that entry. \
-    Don't restart the server: OpenCode reloads config changes on its own. Then confirm a plugin with ID \
-    "\(OpenCodeNotifyPluginStatus.pluginID)" is active (`opencode api get /api/plugin`). If it's listed but not \
-    active, tell me why (the server log says) before changing anything else. Tell me if anything went wrong.
-    """
-
   func reduceNotifications(into state: inout State, action: Action) -> Effect<Action> {
     switch action {
     case let .notificationPermissionLoaded(permission):
@@ -21,11 +9,6 @@ extension HomeFeature {
       // Share credentials and the app badge belong to Home's cross-feature publication.
       let credentials = changed && state.hasConnected ? publishShareCredentials(state.server) : .none
       return .merge(credentials, changed && permission == .enabled ? publishAppBadge(state) : .none)
-
-    case .notifyPluginSetUpTapped:
-      // Try It's path: onto the new-session draft, keeping anything already typed there.
-      return tryWhatsNew(.prompt(HomeFeature.notifyPluginSetUpPrompt), from: "notification-plugin-setup", &state)
-
 
     default:
       return .none
@@ -62,7 +45,7 @@ extension HomeFeature {
     )
 
     var signal: InAppNoticeSignal {
-      guard mode != .off, isLive, let server else { return .none }
+      guard isLive, let server else { return .none }
       let status = State.StatusSnapshot(
         serverID: server.persistenceID,
         showsActivity: true,
@@ -87,10 +70,11 @@ extension HomeFeature {
     }
   }
 
-  /// Home's live state as In-App Notices reads it; nothing while it's off.
+  /// Home's live state as session notices read it. The signal is built
+  /// whether In-App Notices is on or off: local notifications use the same
+  /// transitions, with their own filters and ledger.
   func noticeInput(_ state: State) -> InAppNoticeInput {
     let mode = noticeMode(state)
-    guard mode != .off else { return .off }
     let isLive = state.isConnected && state.hasConnected && state.snapshotLoaded && state.noticeReadiness == .settled
     guard isLive else {
       return InAppNoticeInput(
@@ -181,5 +165,51 @@ extension HomeFeature {
       await send(.inAppNoticeExpired(id: id))
     }
     .cancellable(id: CancelID.inAppNotice, cancelInFlight: true)
+  }
+
+  /// Local notifications for the same transitions In-App Notices reads:
+  /// a session finishing or asking for input posts on this iPhone while
+  /// OpenCode is running. The ledger is separate from `noticedEvents`, so
+  /// an event the drawer label passes over in the background still posts.
+  func localNotificationsSignalChanged(from oldInput: InAppNoticeInput, to newInput: InAppNoticeInput, state: inout State) -> Effect<Action> {
+    let old = oldInput.signal
+    let new = newInput.signal
+    guard new.isLive else { return .none }
+    // A request answered may come back later as a new one.
+    state.locallyNotifiedEvents.removeAll { key in
+      key.hasPrefix("input|") && new.sessions[String(key.dropFirst("input|".count))]?.needsInput != true
+    }
+
+    var effects: [Effect<Action>] = []
+    // Read on another client: its delivered Done notification goes too.
+    let readElsewhere = Set(old.sessions.compactMap { id, session -> String? in
+      guard session.unread, !session.needsInput else { return nil }
+      let event = InAppNotice.Event(sessionID: id, title: session.title, kind: .done)
+      return new.stillHolds(event) ? nil : id
+    })
+    if !readElsewhere.isEmpty {
+      let deliveredNotifications = deliveredNotifications
+      effects.append(.run { _ in await deliveredNotifications.removeAll(readElsewhere) })
+    }
+
+    let openIDs = state.openSessionIDs
+    let inBackground = state.connection.isInBackground
+    let serverKey = state.server.persistenceID
+    let localNotifications = localNotifications
+    for (event, key) in InAppNoticeSignal.events(from: old, to: new) where !state.locallyNotifiedEvents.contains(key) {
+      // Handled now is handled for good: granting permission later does
+      // not post old events, and the session on screen stays quiet.
+      state.locallyNotifiedEvents.append(key)
+      guard state.notificationPermission == .enabled else { continue }
+      guard inBackground || !openIDs.contains(event.sessionID) else { continue }
+      // With several windows, only the one in use posts in the foreground;
+      // the deterministic request identifier dedupes the background.
+      guard inBackground || sceneWindow.isFront else { continue }
+      effects.append(.run { _ in await localNotifications.post(event, key, serverKey) })
+    }
+    if state.locallyNotifiedEvents.count > Self.noticedEventLimit {
+      state.locallyNotifiedEvents.removeFirst(state.locallyNotifiedEvents.count - Self.noticedEventLimit)
+    }
+    return .merge(effects)
   }
 }

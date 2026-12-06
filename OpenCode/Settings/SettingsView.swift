@@ -21,7 +21,7 @@ struct SessionSettingsView: View {
   /// Opened from a failed call's card: Voice, and the page under it, are
   /// pushed at once.
   var voicePage: VoiceSettingsPage? = nil
-  /// Nil when this build offers no notifications.
+  /// The Home store backing the Notifications page.
   var notifications: StoreOf<HomeFeature>? = nil
   /// Home, for What’s New and the pages its features try.
   let home: StoreOf<HomeFeature>
@@ -29,6 +29,7 @@ struct SessionSettingsView: View {
   let navigator: SettingsNavigator
   /// Back at the root closes Settings.
   let onClose: () -> Void
+  @EnvironmentObject private var keepAlive: BackgroundKeepAlive
   @Shared(.appTheme) private var appTheme = .system
   @Shared(.voiceModeEnabled) private var voiceModeEnabled = false
 #if !APP_STORE
@@ -94,7 +95,8 @@ struct SessionSettingsView: View {
       ServerDetailsSettingsSection(server: server)
 #endif
 
-      // Preferences: Appearance, Sessions, Voice, and Notifications; then What’s New.
+      // Preferences: Appearance, Sessions, Voice, Notifications, Localhost,
+      // Running in Background, and Files; then What’s New.
       Section {
         NavigationLink {
           AppearanceSettingsView { home.send(.settings($0)) }
@@ -121,11 +123,11 @@ struct SessionSettingsView: View {
           .accessibilityIdentifier("settings-models")
         }
         NavigationLink {
-          LocalhostSettingsView()
+          VoiceSettingsView(server: home.server, sessions: home.sessions) { home.send(.settings($0)) }
         } label: {
-          SettingsRow("Localhost", symbol: "network", color: .teal)
+          SettingsRow("Voice", symbol: "waveform", color: .indigo, value: voiceModeEnabled ? "On" : "Off")
         }
-        .accessibilityIdentifier("settings-localhost")
+        .accessibilityIdentifier("settings-voice")
         if let notifications {
           NavigationLink {
             NotificationSettingsView(store: notifications)
@@ -135,6 +137,32 @@ struct SessionSettingsView: View {
           }
           .accessibilityIdentifier("settings-notifications")
         }
+        NavigationLink {
+          LocalhostSettingsView()
+        } label: {
+          SettingsRow("Localhost", symbol: "network", color: .teal)
+        }
+        .accessibilityIdentifier("settings-localhost")
+        NavigationLink {
+          BackgroundSettingsView()
+        } label: {
+          SettingsRow("Running in Background", symbol: "moon.fill", color: .purple,
+                      value: keepAlive.isEnabled ? "On" : "Off")
+        }
+        .accessibilityIdentifier("settings-background")
+        Link(destination: URL(string: "shareddocuments://")!) {
+          SettingsRow("Files", symbol: "folder.fill", color: .blue,
+                      subtitle: "Guest data, logs, and Projects on this iPhone")
+        }
+        .foregroundStyle(.primary)
+        .accessibilityIdentifier("settings-files")
+        NavigationLink {
+          SystemFilesView(server: home.server)
+        } label: {
+          SettingsRow("System Files", symbol: "folder.fill", color: .indigo,
+                      subtitle: "Skills, agents, config, and data")
+        }
+        .accessibilityIdentifier("settings-system-files")
       }
 #if APP_STORE
       Section {
@@ -145,15 +173,13 @@ struct SessionSettingsView: View {
           SettingsRow("About", symbol: "info.circle.fill", color: .gray)
         }
         .accessibilityIdentifier("settings-about")
-        if FeedbackConfiguration.isAvailable {
-          Button {
-            home.send(.feedback(.requested(FeedbackContext(screen: "Settings", instance: server.friendlyName))))
-          } label: {
-            SettingsRow("Send Feedback", symbol: "text.bubble.fill", color: .green)
-          }
-          .foregroundStyle(.primary)
-          .accessibilityIdentifier("settings-feedback")
+        Button {
+          home.send(.feedback(.requested(FeedbackContext(screen: "Settings", instance: server.friendlyName))))
+        } label: {
+          SettingsRow("Send Feedback", symbol: "text.bubble.fill", color: .green)
         }
+        .foregroundStyle(.primary)
+        .accessibilityIdentifier("settings-feedback")
         Link(destination: AppLinks.privacyPolicy) {
           SettingsRow("Privacy Policy", symbol: "hand.raised.fill", color: .blue)
         }
@@ -190,15 +216,13 @@ struct SessionSettingsView: View {
         }
         .accessibilityIdentifier("settings-whats-new")
         ControlsAndShortcutsSettingsRow()
-        if FeedbackConfiguration.isAvailable {
-          Button {
-            home.send(.feedback(.requested(FeedbackContext(screen: "Settings", instance: server.friendlyName))))
-          } label: {
-            SettingsRow("Send Feedback", symbol: "text.bubble.fill", color: .green)
-          }
-          .foregroundStyle(.primary)
-          .accessibilityIdentifier("settings-feedback")
+        Button {
+          home.send(.feedback(.requested(FeedbackContext(screen: "Settings", instance: server.friendlyName))))
+        } label: {
+          SettingsRow("Send Feedback", symbol: "text.bubble.fill", color: .green)
         }
+        .foregroundStyle(.primary)
+        .accessibilityIdentifier("settings-feedback")
       }
       Section {
         NavigationLink {

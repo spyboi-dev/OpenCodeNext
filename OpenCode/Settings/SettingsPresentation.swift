@@ -124,7 +124,7 @@ struct SettingsPresentation: ViewModifier {
       onServerAction: { store.send($0) },
       focusesServers: focusesServers,
       voicePage: store.settingsVoicePage,
-      notifications: store.notificationPermission == nil ? nil : store,
+      notifications: store,
       home: store,
       navigator: navigator,
       onClose: { store.isSettingsShown = false }

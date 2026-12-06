@@ -10,7 +10,7 @@ import SwiftUI
 #endif
 struct AppView: View {
   @Bindable var store: StoreOf<AppFeature>
-  @ObservedObject private var engine = EngineHost.shared
+  @EnvironmentObject private var engine: EngineHost
   @Environment(\.tuningOverlay) private var tuningOverlay
   private var tuning: StoreOf<TuningFeature> { tuningOverlay.store }
   @State private var revealsPassword = false

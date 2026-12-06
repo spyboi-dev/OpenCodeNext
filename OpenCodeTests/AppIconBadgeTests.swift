@@ -463,17 +463,6 @@ struct AppIconBadgeTests {
     #expect(AppBadgeLedger.load(from: nil) == nil)
   }
 
-  // MARK: Refs
-
-  @Test func aServersRefIsMadeOnceAndKept() {
-    var saved = SessionNotifications.Saved()
-    let first = saved.ref(for: "server")
-    #expect(saved.refs["server"] == first, "Saved as soon as it's made, before any relay registration")
-    #expect(saved.ref(for: "server") == first, "The callback minted later seals the same one")
-    #expect(saved.ref(for: "other") != first)
-    #expect(UUID(uuidString: first) != nil)
-  }
-
   // MARK: Permission
 
   @Test func badgesAreAddedOnlyToAFullGrantWithoutThem() {

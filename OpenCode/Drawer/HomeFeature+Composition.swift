@@ -88,10 +88,15 @@ extension HomeFeature {
       return .none
     }
 
-    // In-App Notices follow Home's live state, never the push.
+    // Session notices follow Home's live state: the drawer label in the
+    // app, and local notifications on this iPhone.
     detailReducer
     .onChange(of: { (state: State) -> InAppNoticeInput in noticeInput(state) }) { (old: InAppNoticeInput, state: inout State) -> Effect<Action> in
-      inAppNoticeSignalChanged(from: old, to: noticeInput(state), state: &state)
+      let new = noticeInput(state)
+      return .merge(
+        inAppNoticeSignalChanged(from: old, to: new, state: &state),
+        localNotificationsSignalChanged(from: old, to: new, state: &state)
+      )
     }
     // A session on screen clears its delivered notifications.
     .onChange(of: { (state: State) -> State.Viewing in state.viewing }) { (_: State.Viewing, state: inout State) -> Effect<Action> in

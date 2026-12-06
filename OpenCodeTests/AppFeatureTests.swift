@@ -266,14 +266,13 @@ struct AppFeatureTests {
       snapshot: .init(projects: [], sessions: [], activeSessionIDs: [])
     ))
 
-    // A session cached before Always Notify has no `alwaysNotify`.
-    let beforeAlwaysNotify = Data(#"{"serverID":"kit|https://saved.example","snapshot":{"projects":[],"sessions":[{"id":"ses_1","title":"Release","projectID":"global","directory":"/tmp","updatedAt":800000000,"cost":0.5}],"activeSessionIDs":[]}}"#.utf8)
-    let session = try #require(try JSONDecoder().decode(CachedHomeSnapshot.self, from: beforeAlwaysNotify).snapshot.sessions.first)
+    // A session cached by earlier builds decodes without newer fields.
+    let beforeNewerFields = Data(#"{"serverID":"kit|https://saved.example","snapshot":{"projects":[],"sessions":[{"id":"ses_1","title":"Release","projectID":"global","directory":"/tmp","updatedAt":800000000,"cost":0.5}],"activeSessionIDs":[]}}"#.utf8)
+    let session = try #require(try JSONDecoder().decode(CachedHomeSnapshot.self, from: beforeNewerFields).snapshot.sessions.first)
     #expect(session == OpenCodeSession(
       id: "ses_1", title: "Release", projectID: "global", directory: "/tmp",
       updatedAt: Date(timeIntervalSinceReferenceDate: 800000000), cost: 0.5
     ))
-    #expect(!session.alwaysNotify)
   }
 
   @Test

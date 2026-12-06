@@ -7,8 +7,8 @@ import UIKit
 @MainActor
 struct HomeFeatureTests {
 
-  /// Notifications need a server plugin most people won't have yet, so a send
-  /// never interrupts with an offer: they're turned on in Settings.
+  /// Notifications are turned on in Settings, so a send never
+  /// interrupts with an offer.
   @Test
   func sendingNeverOffersNotificationSetup() async {
     await withDependencies {
@@ -33,26 +33,6 @@ struct HomeFeatureTests {
     }
   }
 
-  @Test(arguments: [
-    (OpenCodeNotifyPluginStatus?.some(.active), HomeFeature.State.NotifyPluginCheck.checked(.active)),
-    (.some(.missing), .checked(.missing)),
-    (.some(.inactive), .checked(.inactive)),
-    (nil, .failed),
-  ])
-  func notifyPluginCheckReportsTheServersPlugin(status: OpenCodeNotifyPluginStatus?, expected: HomeFeature.State.NotifyPluginCheck) async {
-    let server = OpenCodeServer(url: "https://saved.example", username: "kit", password: "test")
-    let state = HomeFeature.State(server: server, snapshot: .init(projects: [], sessions: [], activeSessionIDs: []))
-    let store = TestStore(initialState: state) { HomeFeature() } withDependencies: {
-      $0.openCodeClient.notifyPluginStatus = { requested throws(OpenCodeClientError) in
-        #expect(requested == server)
-        guard let status else { throw OpenCodeClientError(message: "offline") }
-        return status
-      }
-    }
-    await store.send(.notifyPluginCheckRequested) { $0.notifyPlugin = .checking }
-    await store.receive(.notifyPluginChecked(status)) { $0.notifyPlugin = expected }
-  }
-
   /// The drawer's Settings pushes Settings over the drawer rather than
   /// presenting a sheet, and Back (the binding) returns to it.
   @Test
@@ -71,47 +51,17 @@ struct HomeFeatureTests {
   }
 
   @Test
-  func notifyPluginSetUpOpensADraftAskingOpenCodeToInstallIt() async {
+  func notificationSettingsLoadPermissionWithoutARelay() async {
     let server = OpenCodeServer(url: "https://saved.example", username: "kit", password: "test")
-    var state = HomeFeature.State(server: server, snapshot: .init(projects: [], sessions: [], activeSessionIDs: []))
-    state.isSettingsShown = true
-    state.notifyPlugin = .checked(.missing)
-    let store = TestStore(initialState: state) { HomeFeature() }
-    store.exhaustivity = .off(showSkippedAssertions: false)
-    await store.send(.notifyPluginSetUpTapped)
-    #expect(store.state.isSettingsShown == false)
-    let draft = try? #require(store.state.sessionDetail)
-    #expect(draft?.session == nil)
-    #expect(draft?.draft.contains(OpenCodeNotifyPluginStatus.packageEntry) == true)
-    #expect(draft?.draft.contains(OpenCodeNotifyPluginStatus.pluginID) == true)
-  }
-
-  @Test
-  func buildsWithoutARelayNeverOfferNotifications() async {
-    await withDependencies {
-      $0.defaultAppStorage = .inMemory
-    } operation: {
-      let server = OpenCodeServer(url: "https://saved.example", username: "kit", password: "test")
-      let session = OpenCodeSession(id: "ses_first", title: "First", projectID: "p", directory: "/work", updatedAt: .now)
-      var state = HomeFeature.State(server: server, snapshot: .init(projects: [], sessions: [session], activeSessionIDs: []))
-      state.sessionDetail = SessionFeature.State(server: server, session: session, cachedItems: [])
-      let store = TestStore(initialState: state) { HomeFeature() } withDependencies: {
-        $0.sessionNotifications.isAvailable = false
-        $0.notificationPermission.status = {
-          Issue.record("Without a relay the app must not read or ask for permission")
-          return .notDetermined
-        }
-        $0.openCodeClient.pendingInputs = { _, _ in [] }
-        $0.openCodeClient.message = { _, _, _ throws(OpenCodeClientError) in
-          throw OpenCodeClientError(message: "Missing", statusCode: 404)
-        }
-      }
-      store.exhaustivity = .off(showSkippedAssertions: false)
-      await store.send(.notificationSettingsRequested)
-      await store.send(.sessionDetail(.presented(.promptAdmitted(sessionID: session.id, messageID: "msg_test", requestEpoch: 1))))
-      #expect(store.state.notificationPermission == nil)
-      await store.skipInFlightEffects(strict: false)
+    let state = HomeFeature.State(server: server, snapshot: .init(projects: [], sessions: [], activeSessionIDs: []))
+    let store = TestStore(initialState: state) { HomeFeature() } withDependencies: {
+      $0.notificationPermission.status = { .enabled }
     }
+    await store.send(.notificationSettingsRequested)
+    await store.receive(.notificationPermissionLoaded(.enabled)) {
+      $0.notificationPermission = .enabled
+    }
+    await store.finish()
   }
 
   @Test(arguments: [NotificationPermission.enabled, .disabled, .notDetermined])
@@ -119,10 +69,8 @@ struct HomeFeatureTests {
     let server = OpenCodeServer(url: "https://saved.example", username: "kit", password: "test")
     var state = HomeFeature.State(server: server, snapshot: .init(projects: [], sessions: [], activeSessionIDs: []))
     state.notificationPermission = .notDetermined
-    let prepared = LockIsolated<[OpenCodeServer]>([])
     let store = TestStore(initialState: state) { HomeFeature() } withDependencies: {
       $0.notificationPermission.request = { permission }
-      $0.sessionNotifications.prepare = { server in prepared.withValue { $0.append(server) } }
     }
     await store.send(.enableNotificationsTapped) { $0.isRequestingNotifications = true }
     await store.receive(.notificationPermissionRequested(permission)) {
@@ -137,8 +85,6 @@ struct HomeFeatureTests {
       }
     }
     await store.finish()
-    // Granting permission mints the callback ahead of the next send.
-    #expect(prepared.value == (permission == .enabled ? [server] : []))
   }
 
   @Test

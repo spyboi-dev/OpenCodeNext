@@ -420,7 +420,6 @@ struct ComposerPersistenceTests {
       $0.composerPersistence = firstPersistence
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.sendPrompt = { _, _, _, _, _, id, _ throws(OpenCodeClientError) in
         postedIDs.withValue { $0.append(id) }
         await firstGate.wait()
@@ -480,7 +479,6 @@ struct ComposerPersistenceTests {
       $0.composerPersistence = secondPersistence
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.message = { _, _, _ throws(OpenCodeClientError) in
         throw OpenCodeClientError(message: "Missing", statusCode: 404)
       }
@@ -560,7 +558,6 @@ struct ComposerPersistenceTests {
       $0.composerPersistence = relaunchedPersistence
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.message = { _, _, id throws(OpenCodeClientError) in
         [.userText(id: id, text: "Already reached server")]
       }
@@ -613,7 +610,6 @@ struct ComposerPersistenceTests {
       $0.composerPersistence = firstPersistence
       $0.promptOutbox = firstOutbox
       $0.undeliveredPrompts = UndeliveredPrompts()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.message = { _, _, _ throws(OpenCodeClientError) in
         throw OpenCodeClientError(message: "Missing", statusCode: 404)
       }
@@ -725,7 +721,6 @@ struct ComposerPersistenceTests {
       $0.composerPersistence = secondPersistence
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.message = { _, _, _ throws(OpenCodeClientError) in
         throw OpenCodeClientError(message: "Missing", statusCode: 404)
       }
@@ -818,7 +813,6 @@ struct ComposerPersistenceTests {
       $0.promptOutbox = sharedOutbox
       $0.undeliveredPrompts = sharedUndelivered
       $0.dictation.prepare = {}
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.createSession = { _, directory, _ throws(OpenCodeClientError) in
         await firstGate.wait()
         return OpenCodeSession(
@@ -952,7 +946,6 @@ struct ComposerPersistenceTests {
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
       $0.dictation.prepare = {}
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.createSession = { _, directory, _ throws(OpenCodeClientError) in
         createdDirectories.withValue { $0.append(directory) }
         return createdSession
@@ -1049,7 +1042,6 @@ struct ComposerPersistenceTests {
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
       $0.dictation.prepare = {}
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.createSession = { _, _, _ throws(OpenCodeClientError) in
         createdSession
       }
@@ -1145,7 +1137,6 @@ struct ComposerPersistenceTests {
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
       $0.dictation.prepare = {}
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.createSession = { _, _, _ throws(OpenCodeClientError) in
         createSessionCalls.withValue { $0 += 1 }
         return createdSession
@@ -1368,7 +1359,6 @@ struct ComposerPersistenceTests {
       $0.composerPersistence = persistence
       $0.promptOutbox = PromptOutbox()
       $0.undeliveredPrompts = UndeliveredPrompts()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.sendPrompt = { _, _, _, _, _, _, _ throws(OpenCodeClientError) in }
       $0.openCodeClient.waitForIdle = { _, _ throws(OpenCodeClientError) in
         throw OpenCodeClientError(message: "Idle wait not under test")
@@ -1745,7 +1735,6 @@ struct ComposerPersistenceTests {
       $0.undeliveredPrompts = undelivered
       $0.uuid = .incrementing
       $0.continuousClock = ImmediateClock()
-      $0.sessionNotifications.callbackURL = { _ in nil }
       $0.openCodeClient.createSession = { _, _, _ throws(OpenCodeClientError) in createdSession }
       $0.openCodeClient.getSession = { _, _ throws(OpenCodeClientError) in createdSession }
       $0.openCodeClient.message = { _, _, _ throws(OpenCodeClientError) in

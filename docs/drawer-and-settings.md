@@ -913,8 +913,8 @@ window and every path below is off there (`SceneWindows.isSupported`,
   `Motion.surface`; a swipe's release commits by `MotionRelease.shouldCommit` and settles
   from the finger's speed. Reduce Motion cross-fades, a swipe's release included. Every way
   in sets `HomeFeature.State.isSettingsShown`.
-- Root (D-145 option 2): the connection card; then Appearance, Sessions, Voice, and
-  Notifications; What’s New, **Controls & Shortcuts** (`settings-controls-and-shortcuts`) and
+- Root (D-145 option 2): the connection card; then Appearance, Sessions, Voice,
+  Notifications, Localhost, Running in Background, and Files; What’s New, **Controls & Shortcuts** (`settings-controls-and-shortcuts`) and
   **Send Feedback** (`settings-feedback`); Server Details while
   that experiment is on; then
   **Experimental** (`settings-experimental`, value “2 On” while experiments are on, a style
@@ -966,13 +966,77 @@ window and every path below is off there (`SceneWindows.isSupported`,
   window traits (`AppThemeTrait` with `affectsColorAppearance = true`) live in place without
   cell teardown; `System` delegates directly to UIKit system colours and is pixel-identical
   to default iOS.
-- **Notifications** page: this iPhone's notification permission; **Server**, whether the
-  server runs the notify plugin (`GET /api/plugin`, read each time the page opens) with
-  **Set Up with OpenCode** while it's missing or not running and **Check Again**; and the
-  **In-App Notices** picker (`Off`, `Needs Input`, `All Activity`). Set Up takes What's
-  New's Try It path: the new-session draft, keeping anything typed, gets
-  `HomeFeature.notifyPluginSetUpPrompt` (`opencode plugin add opencode-mobile-notifications`,
-  dropping the old private-repo entry) for the user to review and send.
+- **Notifications** page: this iPhone's notification permission (status, **Turn On
+  Notifications**, or **Open iOS Settings** when denied) and the **In-App Notices**
+  picker (`Off`, `Needs Input`, `All Activity`). Notifications are local: Home posts
+  them on this iPhone while OpenCode is running. No push service, relay, or server
+  plugin sits behind them.
+- **Running in Background** page (`BackgroundSettingsView`, `settings-background`): on
+  by default. It keeps the engine running after OpenCode leaves the foreground with
+  background location at three-kilometer accuracy; fixes are discarded and never stored
+  or sent. The permission flow starts once the engine is running in the foreground.
+  Denied or downgraded location permission turns it off, and the page says why, with
+  **Open iOS Settings**. Updates run only while it is on, the engine is starting or
+  running, and Always location is granted. iOS can still close OpenCode when memory is
+  tight.
+- **Files** row (`settings-files`): opens the Files app at OpenCode's folder
+  (`shareddocuments://`), where `Documents/Engine/` holds the guest data and logs
+  and `Documents/Projects/` holds imported and exported projects. Engine files
+  live in Documents only; the server password stays in the Keychain. Deleting
+  the guest image there returns the engine to setup (guest data kept); deleting
+  the guest data file recreates it fresh on the next start.
+- **System Files** page (`settings-system-files`, `SystemFilesFeature`): a file
+  manager for the whole guest filesystem, opening in the agent folder
+  `/root/.config/opencode` so agents and skills show first (serve runs as root
+  with `HOME=/root`; config, data, and state live under `/root`, with the
+  `termx` paths symlinked to them). Back and the `..` parent row walk parents
+  to `/` (`..` dims at `/`; back exits only there); the path bar's segments
+  and the shortcut chips (Skills, Agents, Config, Data, Home, Projects, Root)
+  jump. Folder rows show a blue folder, “Folder”, and a circular chevron;
+  file rows show a document icon with a type badge, `TYPE · size`, and a ⋮
+  menu (Open, Edit, Share, Copy Path, Rename, Delete), with sizes filled by
+  one stat pass per folder. Text files open in a buffer-backed editor with
+  find and Save; other files preview with QuickLook. Sort by Name or Date;
+  refresh and the overflow menu (New Folder, New File, Import File) sit
+  top-right. The browser is built on the file manager layers in
+  `OpenCode/Files/` (path model, backend, directory cache, operations
+  engine, text buffer); file routes (`fs/list`, `fs/read`, `fs/write`) carry
+  listing, reads, and writes, and the shell route carries stat, mkdir,
+  rename, delete, and copy, which OpenCode 2.3.0 has no file routes for.
+  Reads and writes work everywhere because serve runs as root; deleting or
+  renaming the top-level system folders themselves (`/`, `/etc`, `/usr`,
+  `/bin`, `/sbin`, `/lib`, `/home`, `/root`, `/proc`, `/sys`, `/dev`) is
+  refused. Shortcut folders that do not exist yet (Skills, Agents) list as
+  empty. Deleting inside Data names the file and warns it can remove
+  sessions or sign-ins; deleting outside the home folder names the full
+  path. The page needs the engine running and shows the engine state with
+  Start actions otherwise.
+- **Import Project** (`import-project`, in the Project sheet): copies a folder
+  picked in Files (iCloud folders download first) into
+  `Documents/Projects/<name>`, then into the guest at
+  `/home/termx/Projects/<name>`, and opens it as a project. A name collision
+  offers Replace or Keep Both once for both copies; projects over 500 MB ask
+  first. Progress covers both stages with one Cancel; a cancelled import keeps
+  the partial folder and says where. After copying, the guest file count must
+  match the source count. `.DS_Store` and symlinks are skipped and logged.
+- **Export Project** (`export-project`, project row menu): copies the guest
+  project back into `Documents/Projects/<name>` through a temporary sibling,
+  verifies the file count, then swaps it into place, so a failed or cancelled
+  export leaves the previous copy untouched. Replacing an existing copy asks
+  first. The project row shows **Last exported** from
+  `Documents/Engine/project-exports.json`. The phone copy is a snapshot from
+  import or export time; nothing syncs in the background.
+- **Merged project list:** the Project sheet merges guest projects with the
+  folders in `Documents/Projects`, rescanned when the sheet opens and on
+  foreground (`Projects: phone folders=<n> guest=<n>` in the engine log). A
+  phone folder with no matching guest project (`/home/termx/Projects/<name>`)
+  lists as **In Files · Tap to import**; tapping runs the import (phone copy
+  → guest, collision prompt as above) and opens the project. Creating a new
+  project in the guest (folder pick, or System Files New Folder under
+  `/home/termx/Projects`) creates the mirror folder in Files at once, shown
+  as **Not exported yet** until the first Export. Deletions stay independent:
+  deleting the phone folder clears only its export state, and deleting a
+  guest project leaves its phone folder listed as importable.
 - **Voice** page (`VoiceSettingsView`, `VoiceSettingsFeature`): the dot scope plays a
   simulated exchange while Voice is on, above the **Voice** switch. For GPT-Live and
   Realtime, one **Voice Provider** row (`VoiceProviderPage.swift`) comes first: who runs
@@ -1037,50 +1101,30 @@ window and every path below is off there (`SceneWindows.isSupported`,
 
 ## Send Feedback
 
-A form that posts to Bellhop, the team's feedback inbox (`OpenCode/Settings/Feedback/`,
-`FeedbackFeature` on Home). One multipart `POST https://api.blhp.app/v1/feedback`, no SDK;
-the contract is <https://blhp.app/docs/feedback.md>, which rejects unknown fields.
+A form that opens a prefilled GitHub issue (`OpenCode/Settings/Feedback/`,
+`FeedbackFeature` on Home). The app sends nothing: the person reviews and submits the
+issue on GitHub under their own account.
 
-- **Ways in:** Settings › **Send Feedback** and the session header's **…** menu. Both send
-  `HomeFeature.Action.feedback(.requested(context))`; the sheet presents from Home's root,
-  over Settings too. Neither shows when the build has no report key.
-- **Report key:** `BELLHOP_REPORT_KEY` in `Project.swift`, read from Info.plist
-  (`BellhopReportKey`, `FeedbackConfiguration`). It is publishable: it can only send feedback
-  to this app. Rotate it there.
-- **Screenshot:** the app's own key window, rendered as the form opens
-  (`FeedbackImage.windowJPEG`), never the device's screen, through `ScreenCaptureFeedback`
-  (flash and shutter). `ScreenshotPolicy.problemReport` applies, so Settings, other marked
-  screens and password fields give no picture. The person can remove it and add photos, up
-  to 5 images. Every image leaves as a JPEG at 80%, at most 2048 px on its longest side.
-- **Form:** category (Bug, Idea, Question), optional subject, message (required), the
-  images and an optional email; **Send** is in the navigation bar, where the keyboard never
-  covers it, and turns into a spinner while sending. There is no anonymous switch (Ryan,
-  November 2026): feedback without an email is the anonymous kind, and the email is never
-  remembered, so the next one starts anonymous too.
-- **What's sent:** the app's name, version (the Settings one) and build; `ios`, the iOS
-  version, model identifier and locale; `install_id` (`@Shared(.feedbackInstallID)`, a random
-  UUID made on the first send with an email, never a hardware ID); and `metadata`: `screen` (the
-  top `.screenName`), `instance` (the server's name in the app), `model`, `agent`, `commit`.
-- **Without an email** it goes as `"anonymous": true`: no install ID and no `instance` (a
-  server's name can name its owner). The field's footer says so, and what is still sent.
-- **Sending:** an `Idempotency-Key` (a UUID made at Send) and the body are built once
-  (`FeedbackRequest`) and repeated for every retry, and for **Try Again** while nothing the
-  send carries has changed. `FeedbackSender` retries network failures and 5xx up to 4 times
-  with backoff, and `409`/`429` after `Retry-After` (up to 20 s); no other 4xx.
-- **Errors**, in a row at the top of the form that scrolls into view (Send tries again):
-  offline, an image too large (`413`) or
-  unreadable (`415`), too many sends (`429`), and “Feedback is unavailable right now.” for a
-  key problem (`401`/`403`, logged).
-- **Privacy:** the app's `PrivacyInfo.xcprivacy` declares what a send carries (email address,
-  customer support, photos, user ID for the install ID, other diagnostic data), linked and not
-  tracking, for app functionality. The App Store build keeps the form (Settings › Send
-  Feedback, beside About, and the session menu): it's started by the person, shows what it
-  sends, and carries no timeline or app log.
-- **After:** “Thanks for the Feedback”. When the response says `"email": "pending"`: “If the
-  team replies, you’ll get an email. You’ll need to confirm your address once.” Nothing is
-  emailed at submission.
-- Haptics: `.confirm` on Send, `.success` or `.error` on the result, `.warning` for an email
-  that doesn't parse.
+- **Ways in:** Settings › **Send Feedback** and the session header's **…** menu. Both
+  send `HomeFeature.Action.feedback(.requested(context))`; the sheet presents from
+  Home's root, over Settings too. The row always shows.
+- **Form:** category (Bug, Idea, Question), optional subject, and message. **Open
+  GitHub** sits in the navigation bar. Screenshots attach on the GitHub page; the form
+  carries no images and asks for no email.
+- **Prefill:** the title comes from the subject, or the category and the message's first
+  line. The body carries the message, the category, the app version and build, and the
+  server's friendly label. No logs, tokens, server addresses, model, agent, or screen
+  name.
+- **Opening:** `FeedbackIssueURL` builds
+  `https://github.com/spyboi-dev/opencode-ios/issues/new` with the encoded title and
+  body. `FeedbackFeature` opens it through the `openURL` dependency and dismisses the
+  form when the page opens. When it cannot, the form stays with “Couldn’t open GitHub.
+  Try again.”
+- **Privacy:** `PrivacyInfo.xcprivacy` declares customer support and other diagnostic
+  data for the version and build in the prefill, linked and not tracking, for app
+  functionality. Nothing leaves the phone until the person submits on GitHub.
+- Haptics: `.confirm` on Open GitHub, `.success` when the page opens, `.error` when it
+  cannot.
 
 ## What’s New
 
@@ -1143,34 +1187,31 @@ the contract is <https://blhp.app/docs/feedback.md>, which rejects unknown field
 
 ## Notifications and the app badge
 
-- Notifications are opt-in and anonymous. Composer sends (never voice delegations)
-  attach `metadata.notification.callbackURL` (`PromptNotification`); the server's notify
-  plugin (`packages/notify-plugin`) encrypts the title, body, session ID and status on
-  the user's server, for this phone. The app automatically exchanges P-256 public keys
-  directly with the plugin over the saved server's HTTPS connection (never via the relay);
-  it uses a saved HTTPS alternate if the current address is HTTP. No additional setting
-  or pairing code. With no secure enrollment, the updated plugin sends only a generic alert.
-- The stateless relay (`anomalyco/opencode-notify-relay`) receives a sealed callback on `/v2/notify`
-  and forwards only ciphertext and a random ref under “OpenCode” / “New activity”. The
-  notification extension authenticates and decrypts locally before showing a preview or
-  counting it. A failed or unavailable key leaves the placeholder; a tap routes only
-  from verified content. Removing the server forgets the ref, key and cached callback.
-  The app reads keys off the main actor (`NotificationKeysClient`) and caches each
-  ref's derived key until it is paired again or removed. Clearing delivered
-  notifications reads the session from the `<ref>:<sessionID>` thread the extension
-  wrote after verifying, decrypting only when it isn't there.
-  Empty `NOTIFY_RELAY_URL` hides notifications. Older plugins do not understand v2 URLs;
-  deploy the relay first, then update the plugin and app. See the relay's README for its protocol.
+- Notifications are local and opt-in. Home reads the same live session transitions as
+  In-App Notices (`localNotificationsSignalChanged`) and posts through
+  `LocalNotificationsClient` when a root session finishes or needs input: the session's
+  title, “Done” or “Needs your input”, threaded by session ID. The session on screen
+  stays quiet in the foreground; in the background the last-viewed session posts too.
+  Muted sessions and subagents never post. A cold launch, reconnect, or return sets the
+  baseline and posts nothing for what already finished. Events handled while permission
+  is off stay handled, so granting permission later does not post old events. Reading a
+  session elsewhere removes its delivered Done notification.
+- Taps route through `LocalNotifications.destination`: the payload names the server key
+  and session ID, carries no push version key, and must pass
+  `NotificationDestination.isValid`. Foreground presentation follows
+  `DeliveredNotifications.presentation`: the visible session shows nothing, In-App
+  Notices on keeps the notification in the list, and off shows banner and sound.
+- Running in Background keeps the engine alive so these events keep arriving after
+  OpenCode leaves the foreground. Without it, notifications stop when iOS suspends or
+  closes the app, and sessions that finish then do not notify later.
 - The app badge (`AppIconBadge.swift`) is Catch Up's count for the server in use.
   Publish `appBadgeLedger` only once list and attention reads have settled on a live
   connection, so outages hold the last count. Permission requests include `.badge`, and
   the notification center's answer is remembered for the run (looked at again when a
   scene comes back active, a prompt is answered, or the notification settings page
-  opens), so a badge update never waits on it. `AppIconBadge` writes the ledger and calls
-  `setBadgeCount` only when they change, so a session switch that keeps the count costs
-  no badge call; the scene going inactive or coming back active makes the next publish
-  write both, since the extension may have changed them meanwhile.
-- The ledger (session IDs, hashed server key `ShareConversation.serverKey(for:)`, and
-  notification ref) goes to the App Group; the notification service extension adds a
-  finished run's session while the app isn't live (not for another server, a muted
-  session, or the one on screen). The relay and plugin know nothing about it.
+  opens), so a badge update never waits on it. `AppIconBadge` writes the ledger and
+  calls `setBadgeCount` only when they change, so a session switch that keeps the count
+  costs no badge call.
+- The ledger (session IDs and hashed server key `ShareConversation.serverKey(for:)`)
+  goes to the App Group so the badge count survives relaunches. This build ships no
+  notification extension, so nothing updates the count while the app is not live.

@@ -4,7 +4,7 @@ import SwiftUI
 /// OpenCode's system are reachable at the same 127.0.0.1 address
 /// on this iPhone (Safari, other apps, tools).
 struct LocalhostSettingsView: View {
-  @ObservedObject private var engine = EngineHost.shared
+  @EnvironmentObject private var engine: EngineHost
   @State private var newPort = ""
   @State private var listening: [Int] = []
 
@@ -12,6 +12,8 @@ struct LocalhostSettingsView: View {
     List {
       Section {
         LabeledContent("Status", value: engine.localhostProxyRunning ? "Running" : "Stopped")
+      } footer: {
+        Text("Running in Background keeps these ports reachable while OpenCode is in the background.")
       }
       Section {
         ForEach(engine.localhostPorts, id: \.self) { port in

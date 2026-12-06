@@ -6,9 +6,7 @@ import UserNotifications
 /// The app icon's badge: how many sessions Catch Up holds on the server in
 /// use. iOS shows it only while notifications may badge the icon.
 nonisolated struct AppIconBadgeClient: Sendable {
-  /// Shows the ledger's count on the icon and leaves the ledger for the
-  /// notification service extension, with the `ref` of the server named by
-  /// `persistenceID` filled in.
+  /// Shows the ledger's count on the icon and saves the ledger.
   var publish: @Sendable (_ ledger: AppBadgeLedger, _ persistenceID: String) async -> Void
   /// Clears the badge if it counts this server (by persistence ID), which is
   /// no longer saved under it.
@@ -42,7 +40,7 @@ final class AppIconBadge {
   /// The count the icon shows as far as this run knows; nil when it may not
   /// (around leaving and coming back, or after setting failed).
   private var shownCount: Int?
-  /// The ledger as last saved, `ref` included.
+  /// The ledger as last saved.
   private var savedLedger: AppBadgeLedger?
   /// The server the badge last counted, for builds without an App Group.
   private var countedKey: String?
@@ -56,9 +54,9 @@ final class AppIconBadge {
   ) {
     self.defaults = defaults
     self.setBadgeCount = setBadgeCount
-    // The notification service extension badges pushes and updates the
-    // ledger, so leaving and coming back write both again, as they always
-    // did. The app's one instance keeps its observers for good.
+    // Leaving and coming back write the badge and ledger again, so a
+    // count changed while away never lingers. The app's one instance
+    // keeps its observers for good.
     for name in [UIScene.willDeactivateNotification, UIScene.didActivateNotification] {
       _ = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
         MainActor.assumeIsolated { self?.resync() }
@@ -71,13 +69,9 @@ final class AppIconBadge {
     generation += 1
     let current = generation
     countedKey = ledger.serverKey
-    if let defaults {
-      var ledger = ledger
-      ledger.ref = sessionNotifications.ref(persistenceID)
-      if ledger != savedLedger {
-        ledger.save(to: defaults)
-        savedLedger = ledger
-      }
+    if let defaults, ledger != savedLedger {
+      ledger.save(to: defaults)
+      savedLedger = ledger
     }
     await sessionNotifications.includeBadges()
     // A later publish has the newer count.

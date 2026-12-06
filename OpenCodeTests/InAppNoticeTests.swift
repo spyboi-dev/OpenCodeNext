@@ -35,6 +35,7 @@ struct InAppNoticeTests {
     let announcements = LockIsolated<[String]>([])
     let cleared = LockIsolated<[Set<String>]>([])
     let clearedNeedsInput = LockIsolated<[Set<String>]>([])
+    let posts = LockIsolated<[String]>([])
   }
 
   func store(
@@ -57,6 +58,9 @@ struct InAppNoticeTests {
         removeAll: { ids in recorded.cleared.withValue { $0.append(ids) } },
         removeNeedsInput: { ids in recorded.clearedNeedsInput.withValue { $0.append(ids) } }
       )
+      $0.localNotifications = .init(post: { event, key, _ in
+        recorded.posts.withValue { $0.append("\(event.sessionID)|\(event.kind == .needsInput ? "needs-input" : "done")|\(key)") }
+      })
       $0.openCodeClient.viewSession = { _, _, _ in }
       $0.openCodeClient.transcript = { _, _, _ in [] }
       $0.openCodeClient.homeAttention = { _, _, _ in attention.value }
@@ -402,4 +406,117 @@ struct InAppNoticeTests {
     #expect(!DeliveredNotifications.isNeedsInput(content("succeeded")))
     #expect(DeliveredNotifications.sessionID(of: content("succeeded")) == "ses_a")
   }
+  // MARK: Local notifications
+
+  @Test func localNotificationsPostInTheBackgroundIncludingTheLastViewedSession() async {
+    var state = home()
+    state.notificationPermission = .enabled
+    let recorded = Recorded()
+    let store = store(state, mode: .off, recorded: recorded)
+    await store.send(.sessionTapped("upload"))
+    await store.send(.sceneEnteredBackground)
+    await store.send(.attentionRefreshed(["upload"]))
+    await finish("login", in: store)
+    #expect(recorded.posts.value == ["upload|needs-input|input|upload", "login|done|done|login|2000"])
+    #expect(store.state.inAppNotice == nil, "In-App Notices Off still posts locally")
+    await store.skipInFlightEffects()
+  }
+
+  @Test func foregroundVisibleSessionStaysQuietAndOthersPost() async {
+    var state = home()
+    state.notificationPermission = .enabled
+    let recorded = Recorded()
+    let store = store(state, mode: .all, recorded: recorded)
+    await store.send(.sessionTapped("upload"))
+    await store.send(.attentionRefreshed(["upload"]))
+    #expect(recorded.posts.value.isEmpty)
+    await finish("login", in: store)
+    #expect(recorded.posts.value == ["login|done|done|login|2000"])
+    await store.skipInFlightEffects()
+  }
+
+  @Test func permissionOffPostsNothingAndLaterGrantDoesNotPostOldEvents() async {
+    var state = home()
+    state.notificationPermission = .disabled
+    let recorded = Recorded()
+    let store = store(state, mode: .all, recorded: recorded)
+    await finish("login", in: store)
+    #expect(recorded.posts.value.isEmpty)
+    await store.send(.notificationPermissionLoaded(.enabled))
+    #expect(recorded.posts.value.isEmpty, "Granting permission does not post old events")
+    await finish("login", in: store, idle: 3_000)
+    #expect(recorded.posts.value == ["login|done|done|login|3000"])
+    await store.skipInFlightEffects()
+  }
+
+  @Test func localNotificationsDedupeAndReask() async {
+    var state = home()
+    state.notificationPermission = .enabled
+    let recorded = Recorded()
+    let store = store(state, mode: .all, recorded: recorded)
+    await store.send(.attentionRefreshed(["upload"]))
+    await store.send(.attentionRefreshed(["upload"]))
+    #expect(recorded.posts.value == ["upload|needs-input|input|upload"])
+    await store.send(.attentionRefreshed([]))
+    await store.send(.attentionRefreshed(["upload"]))
+    #expect(recorded.posts.value == ["upload|needs-input|input|upload", "upload|needs-input|input|upload"])
+    await store.skipInFlightEffects()
+  }
+
+  @Test func mutedAndSubagentSessionsNeverPostLocally() async {
+    var state = home()
+    state.notificationPermission = .enabled
+    state.$mutedSessionKeys.withLock { _ = $0.insert(state.sessionKey("upload")) }
+    defer { state.$mutedSessionKeys.withLock { $0 = [] } }
+    let recorded = Recorded()
+    let store = store(state, mode: .all, recorded: recorded)
+    await store.send(.attentionRefreshed(["upload", "sub"]))
+    await finish("sub", in: store)
+    #expect(recorded.posts.value.isEmpty)
+    await store.skipInFlightEffects()
+  }
+
+  @Test func coldBaselinePostsNothingLocally() async {
+    let clock = TestClock()
+    let recorded = Recorded()
+    var state = home()
+    state.notificationPermission = .enabled
+    state.noticeReadiness = .unsettled
+    let store = store(state, mode: .all, clock: clock, recorded: recorded, attention: .init(["upload"]))
+    await store.send(.snapshotRefreshed(.init(projects: [], sessions: waitingAlready(store.state.sessions), activeSessionIDs: [])))
+    #expect(store.state.noticeReadiness == .listed)
+    await clock.advance(by: .milliseconds(200))
+    await store.receive(\.attentionRefreshed)
+    #expect(store.state.noticeReadiness == .settled)
+    #expect(recorded.posts.value.isEmpty)
+    await store.skipInFlightEffects()
+  }
+
+  @Test func readElsewhereClearsTheDeliveredNotification() async {
+    var state = home()
+    state.notificationPermission = .enabled
+    let recorded = Recorded()
+    let store = store(state, mode: .all, recorded: recorded)
+    await finish("login", in: store)
+    #expect(recorded.posts.value == ["login|done|done|login|2000"])
+    var sessions = store.state.sessions
+    sessions[1].viewedMilliseconds = 2_000
+    await store.send(.snapshotRefreshed(.init(projects: [], sessions: sessions, activeSessionIDs: [])))
+    #expect(recorded.cleared.value.contains(["login"]))
+    await store.skipInFlightEffects()
+  }
+
+  @Test func localNotificationContentAndTapDestination() {
+    let event = InAppNotice.Event(sessionID: "ses_abc", title: "Fix login flow", kind: .needsInput)
+    let content = LocalNotifications.content(for: event, serverKey: "server-key")
+    #expect(content.title == "Fix login flow")
+    #expect(content.body == "Needs your input")
+    #expect(content.threadIdentifier == "ses_abc")
+    #expect(LocalNotifications.destination(in: content.userInfo) == NotificationDestination(serverKey: "server-key", sessionID: "ses_abc"))
+    let forged: [AnyHashable: Any] = ["opencode": ["sessionID": "upload", "status": "done", "serverKey": "server-key"]]
+    #expect(LocalNotifications.destination(in: forged) == nil)
+    let pushShaped: [AnyHashable: Any] = ["opencode": ["v": 2, "sessionID": "ses_abc", "serverKey": "server-key"]]
+    #expect(LocalNotifications.destination(in: pushShaped) == nil)
+  }
+
 }

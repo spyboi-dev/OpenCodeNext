@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 SUBSYSTEMS: tuple[str, ...] = (
     "App", "Core", "Server", "Session", "Transcript", "Composer", "Drawer",
-    "Settings", "Voice", "Media", "Browser", "System", "Tuning", "Diagnostics",
+    "Settings", "Voice", "Media", "Browser", "System", "Tuning", "Diagnostics", "Engine", "Files",
 )
 
 # Not code, or needed at OpenCode/'s root by Project.swift.

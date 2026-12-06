@@ -336,7 +336,6 @@ nonisolated extension OpenCodeClient {
       parentID: payload.parentID,
       agent: payload.agent,
       cost: payload.cost,
-      alwaysNotify: payload.metadata?.alwaysNotify == true,
       revertMessageID: payload.revert?.messageID,
       archivedMilliseconds: payload.time.archived.map { Int64($0) }
     )

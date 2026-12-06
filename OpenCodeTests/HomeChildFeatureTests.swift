@@ -42,10 +42,8 @@ struct HomeChildFeatureTests {
   func notificationPermissionDecisionIsOwnedByChild(_ permission: NotificationPermission) async {
     var state = HomeNotificationsFeature.State(server: server)
     state.status.notificationPermission = .notDetermined
-    let prepared = LockIsolated<[OpenCodeServer]>([])
     let store = TestStore(initialState: state) { HomeNotificationsFeature() } withDependencies: {
       $0.notificationPermission.request = { permission }
-      $0.sessionNotifications.prepare = { server in prepared.withValue { $0.append(server) } }
     }
     await store.send(.enableNotificationsTapped) { $0.status.isRequestingNotifications = true }
     await store.receive(.notificationPermissionRequested(permission)) {
@@ -62,32 +60,6 @@ struct HomeChildFeatureTests {
       }
     }
     await store.finish()
-    #expect(prepared.value == (permission == .enabled ? [server] : []))
-  }
-
-  @Test func notificationPluginCheckCancelsThePreviousRead() async {
-    let clock = TestClock()
-    let calls = LockIsolated(0)
-    let store = TestStore(initialState: HomeNotificationsFeature.State(server: server)) {
-      HomeNotificationsFeature()
-    } withDependencies: {
-      $0.openCodeClient.notifyPluginStatus = { _ throws(OpenCodeClientError) in
-        let call = calls.withValue { $0 += 1; return $0 }
-        do {
-          try await clock.sleep(for: .seconds(call == 1 ? 2 : 1))
-        } catch {
-          throw OpenCodeClientError(message: "Cancelled")
-        }
-        return call == 1 ? .missing : .active
-      }
-    }
-    await store.send(.notifyPluginCheckRequested) { $0.status.notifyPlugin = .checking }
-    await store.send(.notifyPluginCheckRequested)
-    await clock.advance(by: .seconds(1))
-    await store.receive(.notifyPluginChecked(.active)) { $0.status.notifyPlugin = .checked(.active) }
-    await clock.advance(by: .seconds(1))
-    await store.finish()
-    #expect(calls.value == 2)
   }
 
   @Test func connectionRetriesReplaceThePreviousTimerWithoutDisconnecting() async {

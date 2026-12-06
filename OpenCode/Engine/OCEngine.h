@@ -109,6 +109,13 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 - (void)refreshState;
 - (void)startEngineWithCompletion:(void (^)(BOOL started, NSError * _Nullable error))completion;
 - (void)stopEngine;
+// Foreground return, after the guest resume (KernGlue): re-probe
+// the server; if the probe fails, rebind the bridges and probe
+// once more; only when the guest is truly dead (probe failing
+// and no console/display activity) restart the engine. Every
+// step is logged by name. No-op unless the engine is starting or
+// running (the restart path owns recovery otherwise).
+- (void)handleForegroundReturn;
 - (void)checkHealthWithCompletion:(void (^)(BOOL healthy, NSDictionary * _Nullable info))completion;
 // Guest diagnostics through the server's file API (the console
 // drops post-TUI output): reads ~/cli-diag.txt via /api/fs/read

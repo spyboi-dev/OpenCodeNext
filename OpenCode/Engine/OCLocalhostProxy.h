@@ -57,7 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface OCLocalhostProxy : NSObject
 
 // The ports forwarded while the guest is up, as the user configured
-// them (NSUserDefaults "opencode.localhostPorts"). When nothing is
+// them (Documents/Engine/localhost-ports.json). When nothing is
 // saved yet, the default set below. Ports are sorted, unique, and
 // in 1...65535; 4096 and 8000 are dropped (already bridged by
 // OCVsockBridge); anything else out of range is dropped on read.

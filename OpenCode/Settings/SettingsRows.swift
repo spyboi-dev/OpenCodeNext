@@ -6,12 +6,14 @@ struct SettingsRow: View {
   let symbol: String
   let color: Color
   var value: String?
+  var subtitle: String?
 
-  init(_ title: String, symbol: String, color: Color, value: String? = nil) {
+  init(_ title: String, symbol: String, color: Color, value: String? = nil, subtitle: String? = nil) {
     self.title = title
     self.symbol = symbol
     self.color = color
     self.value = value
+    self.subtitle = subtitle
   }
 
   var body: some View {
@@ -25,7 +27,14 @@ struct SettingsRow: View {
   /// Picker labels use the same icon without nesting another LabeledContent.
   var label: some View {
     Label {
-      Text(title)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+        if let subtitle {
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
     } icon: {
       SettingsIcon(symbol: symbol, color: color)
     }

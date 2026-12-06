@@ -97,8 +97,7 @@ nonisolated enum ShareComposition {
     newSessionID: String,
     text: String,
     images: [ShareSendRequest.Image],
-    files: [ComposerStagedFile],
-    callbackURL: URL?
+    files: [ComposerStagedFile]
   ) -> ShareSendRequest? {
     let target: ShareSendRequest.Target
     switch destination {
@@ -109,7 +108,7 @@ nonisolated enum ShareComposition {
       target = .newSession(id: newSessionID, directory: directory)
     }
     return ShareSendRequest(
-      target: target, messageID: messageID, text: text, images: images, files: files, callbackURL: callbackURL
+      target: target, messageID: messageID, text: text, images: images, files: files
     )
   }
 

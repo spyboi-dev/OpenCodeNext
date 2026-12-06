@@ -87,4 +87,54 @@ nonisolated extension OpenCodeClient {
       server: server
     )
   }
+
+  /// Runs one non-interactive command (`POST /api/shell`) in
+  /// `directory` and waits for it to exit, returning its exit
+  /// code and combined output. System Files and project import
+  /// use it for the mutations the file routes cannot do (mkdir,
+  /// rename, delete); callers build commands only from validated
+  /// paths. The shell is removed afterwards so no output is
+  /// retained.
+  @concurrent
+  static func requestShellCommand(
+    _ server: OpenCodeServer,
+    directory: String,
+    command: String
+  ) async throws(OpenCodeClientError) -> ShellCommandResult {
+    struct CreateBody: Encodable, Sendable {
+      var command: String
+      var cwd: String
+    }
+    let body: Data
+    do { body = try JSONEncoder().encode(CreateBody(command: command, cwd: directory)) }
+    catch { throw OpenCodeClientError(message: "The command couldn’t be prepared.") }
+    let created: DataPayload<ShellInfo> = try await request(
+      path: "/api/shell",
+      query: locationQuery(directory),
+      method: "POST",
+      body: body,
+      timeout: 20,
+      server: server
+    )
+    let shellID = created.data.id
+    var shell = created.data.shell(isListed: true)
+    let deadline = ContinuousClock.now + .seconds(40)
+    while shell.status == .running, ContinuousClock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(300))
+      shell = try await requestShell(server, directory: directory, shellID: shellID)
+    }
+    var output = ""
+    var cursor = 0
+    while true {
+      let page = try await requestShellOutput(server, directory: directory, shellID: shellID, cursor: cursor, limit: 65_536)
+      output += page.output
+      if page.cursor <= cursor || page.cursor >= page.size { break }
+      cursor = page.cursor
+    }
+    _ = try? await requestStopShell(server, directory: directory, shellID: shellID)
+    guard shell.status != .running else {
+      throw OpenCodeClientError(message: "The command didn’t finish in time.")
+    }
+    return ShellCommandResult(exitCode: shell.exitCode ?? -1, output: output)
+  }
 }

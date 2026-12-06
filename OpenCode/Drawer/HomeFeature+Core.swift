@@ -26,10 +26,7 @@ extension HomeFeature {
          .notificationPermissionLoaded,
          .enableNotificationsTapped,
          .notificationPermissionRequested,
-         .notificationSettingsOpened,
-         .notifyPluginCheckRequested,
-         .notifyPluginChecked,
-         .notifyPluginSetUpTapped:
+         .notificationSettingsOpened:
       return reduceNotifications(into: &state, action: action)
 
     case .task,

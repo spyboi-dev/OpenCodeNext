@@ -41,7 +41,48 @@
 // keeps it in their own list.)
 #define OC_LOCALHOST_DEFAULT_PORTS 3000, 5000, 8080, 8888
 
+// The configured ports live in Documents/Engine/localhost-ports.json
+// (a JSON array of port numbers), beside the guest data and logs,
+// so every engine-owned file is visible in the Files app. The old
+// NSUserDefaults key is read once for the migration, then removed.
 static NSString * const kOCLocalhostPortsDefaultsKey = @"opencode.localhostPorts";
+
+static NSString *OCLocalhostPortsFilePath(void) {
+    return [[[OCEngine shared] engineDirectory] stringByAppendingPathComponent:@"localhost-ports.json"];
+}
+
+// The saved ports from the Documents file, or nil when nothing was
+// ever saved (the file is absent). A file that exists but does not
+// parse reads as an empty list: the user's file is theirs to fix,
+// and an empty list is the honest "no ports" state.
+static NSArray<NSNumber *> *OCLocalhostSavedPorts(void) {
+    NSString *path = OCLocalhostPortsFilePath();
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) {
+        // One-time migration from the old defaults key.
+        NSArray *legacy = [[NSUserDefaults standardUserDefaults] arrayForKey:kOCLocalhostPortsDefaultsKey];
+        if (legacy == nil) return nil;
+        NSMutableArray<NSNumber *> *ports = [NSMutableArray array];
+        for (id value in legacy) {
+            if ([value isKindOfClass:[NSNumber class]]) [ports addObject:value];
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:ports options:0 error:nil];
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        if (json && [json writeToFile:path atomically:YES]) {
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:kOCLocalhostPortsDefaultsKey];
+            [[OCEngine shared] appendEngineLog:@"Localhost ports moved to Documents/Engine/localhost-ports.json"];
+        }
+        return ports;
+    }
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<NSNumber *> *ports = [NSMutableArray array];
+    for (id value in parsed) {
+        if ([value isKindOfClass:[NSNumber class]]) [ports addObject:value];
+    }
+    return ports;
+}
 
 // Forward declaration: defined below with the proxied-connection
 // helpers. The winsize push (sendWinsizeLocked) uses it.
@@ -78,7 +119,7 @@ static BOOL OCPortIsExcluded(long port) {
 @implementation OCLocalhostProxy
 
 + (NSArray<NSNumber *> *)configuredPorts {
-    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kOCLocalhostPortsDefaultsKey];
+    NSArray<NSNumber *> *saved = OCLocalhostSavedPorts();
     // An explicitly saved empty list means "no ports": only fall
     // back to the defaults when nothing was ever saved (nil).
     if (saved == nil) {
@@ -106,7 +147,13 @@ static BOOL OCPortIsExcluded(long port) {
         if (p >= 1 && p <= 65535 && !OCPortIsExcluded(p)) [clean addObject:@(p)];
     }
     NSArray *sorted = [[clean array] sortedArrayUsingSelector:@selector(compare:)];
-    [[NSUserDefaults standardUserDefaults] setObject:sorted forKey:kOCLocalhostPortsDefaultsKey];
+    NSString *path = OCLocalhostPortsFilePath();
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:sorted options:0 error:nil];
+    if (!json || ![json writeToFile:path atomically:YES]) {
+        [[OCEngine shared] appendEngineLog:@"Localhost ports could not be saved to Documents/Engine/localhost-ports.json"];
+    }
 }
 
 - (instancetype)init {

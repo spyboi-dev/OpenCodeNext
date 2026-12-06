@@ -157,10 +157,6 @@ var openCode = AppTarget(
         <> .set("ENABLE_DEBUG_DYLIB", false)
         <> .set("ENABLE_USER_SCRIPT_SANDBOXING", false)
         <> .linkerFlags(["-framework", "MetalKit", "-framework", "Metal", "-framework", "Security", "-framework", "SystemConfiguration", "-framework", "CFNetwork"])
-        <> .set("NOTIFY_RELAY_URL", "")
-        // Send Feedback's publishable report key (docs/drawer-and-settings.md#send-feedback): it
-        // can only send feedback to this app. Rotate it here; without it the app offers no form.
-        <> .set("BELLHOP_REPORT_KEY", "")
         <> .set("INFOPLIST_FILE", "$(DERIVED_FILE_DIR)/Staged-Info.plist", in: .debug)
         <> .swiftFlags([
             "-Xfrontend", "-warn-long-function-bodies=500",

@@ -260,28 +260,6 @@ nonisolated extension OpenCodeClient {
   }
 
   @concurrent
-  static func requestSetAlwaysNotify(
-    _ server: OpenCodeServer,
-    sessionID: String,
-    callbackURL: URL?
-  ) async throws(OpenCodeClientError) {
-    // PATCH replaces the whole metadata object, so merge into what's there.
-    let current = try await perform(path: "/api/session/\(sessionID)", server: server)
-    let info = (try? JSONSerialization.jsonObject(with: current.data) as? [String: Any])?["data"] as? [String: Any]
-    var metadata = info?["metadata"] as? [String: Any] ?? [:]
-    if let callbackURL {
-      metadata["notification"] = ["always": true, "callbackURL": callbackURL.absoluteString]
-    } else {
-      metadata.removeValue(forKey: "notification")
-    }
-    guard let body = try? JSONSerialization.data(withJSONObject: ["metadata": metadata]) else {
-      throw OpenCodeClientError(message: "Couldn’t update the session")
-    }
-    // Sets the whole metadata object to the same value each time.
-    _ = try await perform(path: "/api/session/\(sessionID)", method: "PATCH", body: body, idempotency: .idempotent, server: server)
-  }
-
-  @concurrent
   static func requestCompactSession(
     _ server: OpenCodeServer,
     sessionID: String

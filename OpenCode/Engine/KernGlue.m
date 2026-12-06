@@ -103,12 +103,73 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     return YES;
 }
 
+// Words for the quiesce settle report (KernariumRuntime.h: the
+// KERNARIUM_RUNTIME_GUEST_STORAGE_* and
+// KERNARIUM_RUNTIME_GUEST_SUSPENSION_* values), so the log reads
+// instead of numbering.
+static NSString *OCGuestStorageWord(uint32_t storage) {
+    switch (storage) {
+        case KERNARIUM_RUNTIME_GUEST_STORAGE_NOT_REPORTED: return @"not-reported";
+        case KERNARIUM_RUNTIME_GUEST_STORAGE_CONFIRMED: return @"confirmed";
+        case KERNARIUM_RUNTIME_GUEST_STORAGE_NO_GUEST: return @"no-guest";
+        case KERNARIUM_RUNTIME_GUEST_STORAGE_UNCONFIRMED: return @"unconfirmed";
+        case KERNARIUM_RUNTIME_GUEST_STORAGE_REFUSED: return @"refused";
+        case KERNARIUM_RUNTIME_GUEST_STORAGE_UNREACHABLE: return @"unreachable";
+        default: return @"?";
+    }
+}
+
+static NSString *OCGuestSuspensionWord(uint32_t suspension) {
+    switch (suspension) {
+        case KERNARIUM_RUNTIME_GUEST_SUSPENSION_NOT_ASKED: return @"not-asked";
+        case KERNARIUM_RUNTIME_GUEST_SUSPENSION_SUSPENDED: return @"suspended";
+        case KERNARIUM_RUNTIME_GUEST_SUSPENSION_NOT_SUSPENDED: return @"not-suspended";
+        default: return @"?";
+    }
+}
+
 @interface OCKernGlue () {
     const kernarium_runtime_api *_api;
-    BOOL _running;
+    // _Atomic: written on the run thread, read on the lifecycle
+    // queue and the main thread.
+    _Atomic(BOOL) _running;
     BOOL _booted;
     BOOL _booting;
     BOOL _hostRequestedStop;
+    // Serial queue ordering every guest lifecycle call (boot,
+    // quiesce, resume, stop): a boot requested during a stop queues
+    // behind the stop's completion, and run() is never called
+    // while a previous run thread is alive (the
+    // restart-after-background fix; TermX's discipline).
+    dispatch_queue_t _lifecycleQueue;
+    // YES while a block is executing on _lifecycleQueue.
+    _Atomic(BOOL) _lifecycleBusy;
+    // YES once quiesce_resident has suspended the guest: the
+    // foreground must call resume() before the guest can run
+    // again. Set only when the settle report confirms suspension.
+    _Atomic(BOOL) _quiesced;
+    // Signaled by the run thread after run() returns; the stop and
+    // boot paths wait on it (bounded, logged) so a new run()
+    // never races the previous session's teardown.
+    dispatch_semaphore_t _runThreadDone;
+    // Boot-failure recovery: 0 on the first attempt, 1 after the
+    // one automatic retry. Never loops.
+    NSInteger _bootAttempt;
+    // Each run() launch bumps _runGeneration; boot waiters belong
+    // to _pendingBootGeneration, so a superseded run's end cannot
+    // drain a newer boot's waiters.
+    NSUInteger _runGeneration;
+    NSUInteger _pendingBootGeneration;
+    // YES once the current run reached the login prompt: the
+    // automatic boot retry applies only to runs that never did.
+    BOOL _reachedLoginThisRun;
+    // YES from stopGuest until the stop completes on the lifecycle
+    // queue: a boot requested meanwhile queues behind it.
+    BOOL _stopping;
+    // Last console byte time (CFAbsoluteTime), guarded by
+    // @synchronized(self): the foreground resume verifies the
+    // guest answered, and the dead-guest verdict reads it.
+    CFAbsoluteTime _lastConsoleByteTime;
     // Held for the whole run: the boot struct hands the runtime C
     // strings, and they must stay alive until run() returns. The
     // boot struct itself is an ivar for the same reason: run() runs
@@ -133,6 +194,15 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
 - (void)stopBridges;
 - (NSString *)overlayPath;
 - (NSString *)legacyOverlayPath;
+// Lifecycle (see guestEnterBackground: in KernGlue.h). The boot,
+// quiesce, resume and stop bodies run on _lifecycleQueue; the
+// boot's UIKit work hops to the main queue inside it.
+- (void)bootOnLifecycleQueue;
+- (void)prepareAndLaunchRun;
+- (BOOL)waitForRunThreadExitWithTimeout:(NSTimeInterval)timeout label:(NSString *)label;
+- (void)classifyRunEnd:(int)result generation:(NSUInteger)generation reachedLogin:(BOOL)reachedLogin;
+- (void)quiesceGuestForBackground;
+- (void)logPreviousSessionEndState;
 @end
 
 @implementation OCKernGlue
@@ -148,6 +218,11 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     if ((self = [super init])) {
         _bootWaiters = [NSMutableArray array];
         _consoleQueue = dispatch_queue_create("com.spyboy.opencode.kernConsole", DISPATCH_QUEUE_SERIAL);
+        // Serial queue for the guest lifecycle calls (boot, quiesce,
+        // resume, stop): the order is the fix — a resume must wait
+        // for a quiesce in flight, and a boot must wait for a stop.
+        _lifecycleQueue = dispatch_queue_create("dev.spyboy.opencode.lifecycle", DISPATCH_QUEUE_SERIAL);
+        _quiesced = NO;
         // The runtime framework is deliberately NOT loaded here.
         // dlopen runs the framework's static initializers, and one
         // that dies under LiveContainer would kill the launch before
@@ -350,7 +425,13 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
         return NO;
     }
     _overlayPath = path;
-    [[OCEngine shared] appendEngineLogSync:@"Overlay created (4 GiB, first boot)"];
+    // A session record means a guest ran before: the overlay was
+    // deleted (the Files app can reach it) and this fresh one
+    // replaces it. Name that instead of calling it a first boot.
+    BOOL hadPreviousSession = [fm fileExistsAtPath:[[self guestDirectory] stringByAppendingPathComponent:@"session.json"]];
+    [[OCEngine shared] appendEngineLogSync:hadPreviousSession
+        ? @"Overlay recreated (4 GiB; the previous guest data file was missing)"
+        : @"Overlay created (4 GiB, first boot)"];
     return YES;
 }
 
@@ -472,12 +553,80 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
 }
 
 - (void)bootWithCompletion:(void (^)(BOOL, NSError * _Nullable))completion {
-    if (_booted) {
+    if (_booted && !_stopping) {
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
         return;
     }
     if (completion) [_bootWaiters addObject:[completion copy]];
     if (_booting) return;
+    // Claim the boot synchronously so concurrent calls queue as
+    // waiters; the work runs on the lifecycle queue, behind any
+    // stop or quiesce in flight.
+    _booting = YES;
+    _bootAttempt = 0;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_lifecycleQueue, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf bootOnLifecycleQueue];
+    });
+}
+
+- (void)bootOnLifecycleQueue {
+    // No run() while a previous run thread is alive: the runtime
+    // still holds the previous session until run() returns, and a
+    // second run() against it fails instantly (-4 — the
+    // restart-after-background failure). Wait for the exit first.
+    if (_running) {
+        [[OCEngine shared] appendEngineLogSync:@"Boot: waiting for the previous run thread to exit"];
+        if (![self waitForRunThreadExitWithTimeout:60 label:@"Boot"]) {
+            [self finishBootWithSuccess:NO error:GlueError(10, @"The previous guest run did not finish stopping")];
+            return;
+        }
+        [[OCEngine shared] appendEngineLogSync:@"Boot: previous run thread exited — booting"];
+    }
+    _lifecycleBusy = YES;
+    // The boot body touches UIKit (guest view, parking), so it
+    // runs on the main queue; the lifecycle queue waits for the
+    // launch, not for the boot itself (the login prompt arrives
+    // via the console).
+    __weak typeof(self) weakSelf = self;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf prepareAndLaunchRun];
+    });
+    _lifecycleBusy = NO;
+}
+
+// Bounded wait for the run thread to return, on the lifecycle
+// queue: polls _running with the run's semaphore as the wakeup,
+// logs once when the wait passes 5 s, and names the overrun when
+// the bound expires.
+- (BOOL)waitForRunThreadExitWithTimeout:(NSTimeInterval)timeout label:(NSString *)label {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    BOOL loggedWait = NO;
+    while (_running) {
+        NSTimeInterval remaining = [deadline timeIntervalSinceNow];
+        if (remaining <= 0) {
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"%@: run thread did not exit in %.0f s", label, timeout]];
+            return NO;
+        }
+        if (!loggedWait && remaining < timeout - 5) {
+            loggedWait = YES;
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"%@: run thread still exiting after 5 s — still waiting", label]];
+        }
+        dispatch_semaphore_t done = _runThreadDone;
+        if (done) {
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)));
+        } else {
+            [NSThread sleepForTimeInterval:0.05];
+        }
+    }
+    return YES;
+}
+
+// Runs on the main queue (from bootOnLifecycleQueue): the boot
+// preparation and the run() launch.
+- (void)prepareAndLaunchRun {
     if (!_api && ![self ensureRuntimeLoaded]) {
         [self finishBootWithSuccess:NO error:GlueError(1, @"The Kernarium runtime framework did not load in this build")];
         return;
@@ -492,8 +641,17 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
         [self finishBootWithSuccess:NO error:GlueError(3, overlayError ?: @"Could not create the overlay disk")];
         return;
     }
-    _booting = YES;
     _hostRequestedStop = NO;
+    _stopping = NO;
+    // A stale _quiesced from a previous run must not survive into
+    // a fresh boot: a stopped guest has nothing to resume, and a
+    // YES here would make the next foreground call resume() on a
+    // guest that never suspended.
+    _quiesced = NO;
+    _reachedLoginThisRun = NO;
+    // Clear any GPU hold left over from a backgrounded boot that
+    // failed: this boot must start with the GPU free.
+    if (_api && _api->set_gpu_hold) _api->set_gpu_hold(0);
     // The bridge claims 127.0.0.1:4096 before the guest boots, so
     // health checks fail fast with connection-refused instead of
     // hanging while the server is not up yet.
@@ -577,6 +735,15 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     _boot.rootfs_path = bootRootfs;
     _boot.overlay_path = bootOverlay;
     _boot.session_record_path = bootSession;
+    _runGeneration++;
+    _pendingBootGeneration = _runGeneration;
+    NSUInteger generation = _runGeneration;
+    dispatch_semaphore_t runDone = dispatch_semaphore_create(0);
+    _runThreadDone = runDone;
+    // The runtime's guidance: read session.json before booting
+    // again; it names how the previous session ended (clean
+    // power-off, host stop, or running-without-end = killed).
+    [self logPreviousSessionEndState];
     _running = YES;
     [[OCEngine shared] appendEngineLogSync:@"Guest boot started (Kernarium, Debian 13)"];
     // The runtime's own display activity log
@@ -597,7 +764,7 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf) { dispatch_semaphore_signal(runDone); return; }
         int result = strongSelf->_api->run(view, &strongSelf->_boot);
         free((void *)strongSelf->_boot.rootfs_path);
         free((void *)strongSelf->_boot.overlay_path);
@@ -605,24 +772,110 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
         strongSelf->_boot.rootfs_path = NULL;
         strongSelf->_boot.overlay_path = NULL;
         strongSelf->_boot.session_record_path = NULL;
+        BOOL reachedLogin = strongSelf->_reachedLoginThisRun;
         strongSelf->_running = NO;
         strongSelf->_booted = NO;
         [strongSelf stopBridges];
-        if (result == 0) {
-            [[OCEngine shared] appendEngineLogSync:@"Guest powered off"];
-            [strongSelf finishBootWithSuccess:NO error:GlueError(4, @"Guest powered off")];
-        } else if (result == KERNARIUM_RUNTIME_RESULT_RESTART_LOOP) {
-            [strongSelf finishBootWithSuccess:NO error:GlueError(5, @"Guest kept restarting — see the console log")];
-        } else if (strongSelf->_hostRequestedStop) {
-            // A host stop returns an error from run(), not 0. That
-            // is a clean stop, not a failure.
-            [[OCEngine shared] appendEngineLogSync:@"Guest stopped by the app"];
-            [strongSelf finishBootWithSuccess:NO error:GlueError(6, @"Guest stopped")];
-        } else {
-            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest run failed (%d) — see Boot paths above for the paths passed", result]];
-            [strongSelf finishBootWithSuccess:NO error:GlueError(7, [NSString stringWithFormat:@"Guest run failed (%d)", result])];
-        }
+        // Wake any stop or boot waiting on this run's exit, then
+        // classify the end on the lifecycle queue, behind whatever
+        // is already queued there.
+        dispatch_semaphore_signal(runDone);
+        dispatch_async(strongSelf->_lifecycleQueue, ^{
+            [strongSelf classifyRunEnd:result generation:generation reachedLogin:reachedLogin];
+        });
     });
+}
+
+// Runs on _lifecycleQueue after run() returns and the run thread
+// has exited: names the end, finishes the pending boot when this
+// run is still the pending one, and runs the one bounded boot
+// retry for a runtime-error failure before the login prompt.
+- (void)classifyRunEnd:(int)result generation:(NSUInteger)generation reachedLogin:(BOOL)reachedLogin {
+    BOOL isPendingBoot = (_booting && generation == _pendingBootGeneration);
+    if (result == 0) {
+        [[OCEngine shared] appendEngineLogSync:@"Guest powered off"];
+        if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(4, @"Guest powered off")];
+        return;
+    }
+    if (result == KERNARIUM_RUNTIME_RESULT_RESTART_LOOP) {
+        if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(5, @"Guest kept restarting — see the console log")];
+        return;
+    }
+    if (_hostRequestedStop || _stopping) {
+        // A host stop returns an error from run(), not 0. That is
+        // a clean stop, not a failure.
+        [[OCEngine shared] appendEngineLogSync:@"Guest stopped by the app"];
+        if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(6, @"Guest stopped")];
+        return;
+    }
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest run failed (%d) — see Boot paths above for the paths passed", result]];
+    // One automatic retry after full teardown (bridges stopped,
+    // run thread exited — both done before this runs): a runtime
+    // still holding the previous session refuses run() instantly
+    // with -4, and the retry is the boot that session's teardown
+    // now allows. Only for a run that never reached the login
+    // prompt; a guest that died mid-run is the health restart's
+    // job. Never loops: _bootAttempt caps it at one.
+    BOOL retryable = (result >= -4 && result <= -1) && !reachedLogin && _bootAttempt == 0 && isPendingBoot;
+    if (retryable) {
+        _bootAttempt = 1;
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Boot attempt 1 failed (%d); retrying after teardown", result]];
+        [self logPreviousSessionEndState];
+        _lifecycleBusy = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (strongSelf) [strongSelf prepareAndLaunchRun];
+        });
+        _lifecycleBusy = NO;
+        return;
+    }
+    if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(7, [NSString stringWithFormat:@"Guest run failed (%d)", result])];
+}
+
+// Read session.json (the runtime records how the guest's session
+// ended there) and log the previous end state by name: clean
+// power-off, host stop, or running-without-end (killed). Called
+// before every run() launch and before the boot retry.
+- (void)logPreviousSessionEndState {
+    NSString *path = [[self guestDirectory] stringByAppendingPathComponent:@"session.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) {
+        [[OCEngine shared] appendEngineLogSync:@"Previous session end: no record (first boot)"];
+        return;
+    }
+    if (data.length > 65536) data = [data subdataWithRange:NSMakeRange(0, 65536)];
+    NSString *record = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!record) record = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    NSCharacterSet *pad = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *endWord = nil;
+    NSString *message = nil;
+    for (NSString *line in [record componentsSeparatedByString:@"\n"]) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:pad];
+        if ([trimmed hasPrefix:@"end "]) {
+            NSString *rest = [[trimmed substringFromIndex:4] stringByTrimmingCharactersInSet:pad];
+            endWord = [[rest componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] firstObject];
+        } else if ([trimmed hasPrefix:@"message "]) {
+            message = [trimmed substringFromIndex:8];
+        }
+    }
+    if (!endWord.length) {
+        [[OCEngine shared] appendEngineLogSync:@"Previous session end: record present but no end state recorded"];
+        return;
+    }
+    NSString *name;
+    if ([endWord isEqualToString:@"running"]) name = @"running without end (killed)";
+    else if ([endWord isEqualToString:@"stopped"]) name = @"host stop";
+    else if ([endWord isEqualToString:@"powered-off"] || [endWord isEqualToString:@"poweroff"] || [endWord isEqualToString:@"shutdown"]) name = @"clean power-off";
+    else if ([endWord isEqualToString:@"failed"]) name = @"run failed";
+    else if ([endWord isEqualToString:@"guest-panic"] || [endWord isEqualToString:@"kernel-abort"]) name = @"guest panic";
+    else if ([endWord isEqualToString:@"host-fault"]) name = @"host fault";
+    else if ([endWord isEqualToString:@"process-exit"]) name = @"process exited";
+    else name = endWord;
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Previous session end: %@ (session.json end '%@')", name, endWord]];
+    if (message.length) {
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Previous session message: %@", [message stringByTrimmingCharactersInSet:pad]]];
+    }
 }
 
 - (void)startBridges {
@@ -698,6 +951,7 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
 
 - (void)handleConsoleData:(NSData *)data {
     if (!data.length) return;
+    @synchronized (self) { _lastConsoleByteTime = CFAbsoluteTimeGetCurrent(); }
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!text) return;
     // The bootstrap types the password with echo off, so it should
@@ -709,7 +963,9 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
     }
     if ([text containsString:@"UML_BOOT_ERROR:"]) {
         [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest boot error: %@", text]];
-        [self finishBootWithSuccess:NO error:GlueError(8, @"Guest boot failed — see the console log")];
+        if (_booting && !_booted) {
+            [self finishBootWithSuccess:NO error:GlueError(8, @"Guest boot failed — see the console log")];
+        }
         return;
     }
     if (_booting && !_booted) {
@@ -720,6 +976,7 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
         // `login: ` prompt on the console.
         if ([text containsString:@"login: "]) {
             _booted = YES;
+            _reachedLoginThisRun = YES;
             [[OCEngine shared] appendEngineLogSync:@"Guest up (login prompt seen)"];
             [self finishBootWithSuccess:YES error:nil];
         }
@@ -728,28 +985,209 @@ static BOOL OCPathUsableOnKernelCommandLine(const char *path) {
 }
 
 - (void)stopGuest {
-    if (!_api || !_running) {
-        [self stopBridges];
-        return;
-    }
+    // Mark the stop synchronously so a boot requested right after
+    // sees the guest as not booted and queues behind the stop on
+    // the lifecycle queue instead of racing it.
     _hostRequestedStop = YES;
     _booted = NO;
-    // Settle first, best effort, off the main thread: ask the guest
-    // to write its filesystems back before it is stopped. This only
-    // flushes the overlay file; the overlay itself is persistent
-    // now, so the guest's files survive the next boot.
+    _stopping = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(_lifecycleQueue, ^{
         typeof(self) strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf->_api) return;
-        if (strongSelf->_api->sync) {
-            kernarium_runtime_settle settle;
-            memset(&settle, 0, sizeof(settle));
-            settle.struct_size = (uint32_t)sizeof(settle);
-            (void)strongSelf->_api->sync(&settle);
+        if (!strongSelf) return;
+        strongSelf->_lifecycleBusy = YES;
+        if (strongSelf->_api && strongSelf->_running) {
+            // Settle first, best effort: ask the guest to write
+            // its filesystems back before it is stopped. This only
+            // flushes the overlay file; the overlay itself is
+            // persistent now, so the guest's files survive the
+            // next boot.
+            if (strongSelf->_api->sync) {
+                kernarium_runtime_settle settle;
+                memset(&settle, 0, sizeof(settle));
+                settle.struct_size = (uint32_t)sizeof(settle);
+                (void)strongSelf->_api->sync(&settle);
+            }
+            if (strongSelf->_api->request_stop) strongSelf->_api->request_stop();
+            [[OCEngine shared] appendEngineLogSync:@"Stop: request_stop issued — waiting for the run thread to exit"];
+            // Only a clean power-off releases the runtime for
+            // another in-process run at once; a host stop must
+            // wait for run() to return before the guest counts as
+            // bootable again.
+            BOOL exited = [strongSelf waitForRunThreadExitWithTimeout:10 label:@"Stop"];
+            [[OCEngine shared] appendEngineLogSync:exited
+                ? @"Stop: run thread exited — guest is bootable again"
+                : @"Stop: run thread did not exit in 10 s — a boot now would race the previous session"];
         }
-        if (strongSelf->_api->request_stop) strongSelf->_api->request_stop();
         [strongSelf stopBridges];
+        strongSelf->_quiesced = NO;
+        strongSelf->_stopping = NO;
+        strongSelf->_lifecycleBusy = NO;
+    });
+}
+
+- (BOOL)guestRunning { return _running; }
+
+- (BOOL)guestShowsActivity {
+    if (!_running) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime consoleAt;
+    @synchronized (self) { consoleAt = _lastConsoleByteTime; }
+    if (consoleAt > 0 && now - consoleAt < 180) return YES;
+    // Display activity: the runtime's scanout log, refreshed
+    // while the guest presents frames.
+    NSString *displayLogPath = [[[OCEngine shared] engineDirectory] stringByAppendingPathComponent:@"display-activity.log"];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:displayLogPath error:nil];
+    NSDate *modified = attrs[NSFileModificationDate];
+    if (modified && [modified timeIntervalSinceNow] > -180) return YES;
+    return NO;
+}
+
+// Background: with Running in Background keep-alive active the
+// guest keeps running (GPU requests hold only); otherwise the
+// guest quiesces so the next foreground return resumes a settled
+// guest instead of probing a half-suspended one.
+- (void)guestEnterBackground:(BOOL)keepAliveActive {
+    if (!_api) return;
+    if (!_running) {
+        [[OCEngine shared] appendEngineLogSync:@"Background: no guest running — nothing to quiesce"];
+        return;
+    }
+    if (keepAliveActive) {
+        if (_booted) [self setGpuHold:YES];
+        [[OCEngine shared] appendEngineLogSync:@"Background: Running in Background active — guest keeps running"];
+        return;
+    }
+    if (!_booted) {
+        // Mid-boot: the guest cannot suspend cleanly yet. iOS
+        // freezes the process; the boot continues on return and
+        // the foreground path re-probes.
+        [[OCEngine shared] appendEngineLogSync:@"Background during boot: guest not quiesced (boot in flight)"];
+        return;
+    }
+    // Hold the guest GPU while backgrounded: iOS revokes the GPU
+    // within seconds, and the runtime must not submit work while
+    // it is gone.
+    [self setGpuHold:YES];
+    __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+    __block BOOL bgTaskEnded = NO;
+    void (^endBgTask)(void) = ^{
+        if (!bgTaskEnded && bgTask != UIBackgroundTaskInvalid) {
+            bgTaskEnded = YES;
+            [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+        }
+    };
+    bgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:^{
+        [[OCEngine shared] appendEngineLogSync:@"Background time expired during guest quiesce — ending the background task; the quiesce keeps running and the foreground resume waits for it"];
+        dispatch_async(dispatch_get_main_queue(), endBgTask);
+    }];
+    if (bgTask == UIBackgroundTaskInvalid) {
+        [[OCEngine shared] appendEngineLogSync:@"Could not begin a background task for the guest quiesce — quiescing anyway"];
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_lifecycleQueue, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) { dispatch_async(dispatch_get_main_queue(), endBgTask); return; }
+        strongSelf->_lifecycleBusy = YES;
+        [strongSelf quiesceGuestForBackground];
+        strongSelf->_lifecycleBusy = NO;
+        dispatch_async(dispatch_get_main_queue(), endBgTask);
+    });
+}
+
+// Runs on _lifecycleQueue only: has the guest write its
+// filesystems back, trims its cold page cache, enters full system
+// suspend and flushes the host's files, with the guest RAM kept
+// resident (no hibernation image). Sets _quiesced only when the
+// report says the guest suspended; a guest that refused or did
+// not answer is still running, and there is nothing to resume.
+- (void)quiesceGuestForBackground {
+    if (!_api || !_running || !_booted) return;
+    if (_quiesced) {
+        [[OCEngine shared] appendEngineLogSync:@"Background: guest already quiesced"];
+        return;
+    }
+    kernarium_runtime_settle settle;
+    memset(&settle, 0, sizeof(settle));
+    settle.struct_size = (uint32_t)sizeof(settle);
+    [[OCEngine shared] appendEngineLogSync:@"Background: quiescing the guest (quiesce_resident)"];
+    int rc = _api->quiesce_resident ? _api->quiesce_resident(&settle) : -1;
+    _quiesced = (rc >= 0 &&
+                 settle.guest_suspension == KERNARIUM_RUNTIME_GUEST_SUSPENSION_SUSPENDED);
+    if (_quiesced) {
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Background: guest quiesced (storage %@)", OCGuestStorageWord(settle.guest_storage)]];
+    } else {
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Background: quiesce did not suspend (rc=%d, storage=%@, suspension=%@)", rc, OCGuestStorageWord(settle.guest_storage), OCGuestSuspensionWord(settle.guest_suspension)]];
+    }
+}
+
+// Foreground: resume a quiesced guest first (on the lifecycle
+// queue, so it waits for a quiesce still in flight), verify it
+// answered, release the GPU hold, then hand back on the main
+// queue for the server re-probe.
+- (void)guestEnterForeground:(void (^)(BOOL))completion {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_lifecycleQueue, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        strongSelf->_lifecycleBusy = YES;
+        if (strongSelf->_quiesced && strongSelf->_api && strongSelf->_running) {
+            [[OCEngine shared] appendEngineLogSync:@"Foreground: resuming the quiesced guest"];
+            CFAbsoluteTime mark;
+            @synchronized (strongSelf) { mark = strongSelf->_lastConsoleByteTime; }
+            if (strongSelf->_api->resume) strongSelf->_api->resume();
+            // resume() returns void and says nothing about whether
+            // the guest came back: wait briefly for a console byte
+            // after the resume before claiming it resumed. If
+            // nothing answers, _quiesced stays set so the next
+            // foreground retries instead of stranding a suspended
+            // guest labelled running.
+            BOOL answered = NO;
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while ([deadline timeIntervalSinceNow] > 0) {
+                CFAbsoluteTime now;
+                @synchronized (strongSelf) { now = strongSelf->_lastConsoleByteTime; }
+                if (now > mark) { answered = YES; break; }
+                [NSThread sleepForTimeInterval:0.05];
+            }
+            if (answered) {
+                strongSelf->_quiesced = NO;
+                [[OCEngine shared] appendEngineLogSync:@"Foreground: guest resumed (console answered)"];
+            } else {
+                [[OCEngine shared] appendEngineLogSync:@"Foreground: resume did not answer within 2 s — guest may still be suspended"];
+            }
+        } else if (strongSelf->_api && strongSelf->_running) {
+            [[OCEngine shared] appendEngineLogSync:@"Foreground: guest was not quiesced — no resume needed"];
+        }
+        strongSelf->_lifecycleBusy = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // Release unconditionally (guard only on _api): a boot
+            // that failed while backgrounded leaves _running NO,
+            // and gating on it would leave the retry booting with
+            // the GPU held.
+            if (strongSelf->_api && strongSelf->_api->set_gpu_hold) strongSelf->_api->set_gpu_hold(0);
+            if (completion) completion(strongSelf->_running && strongSelf->_booted);
+        });
+    });
+}
+
+- (void)rebindBridges:(void (^)(void))completion {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_lifecycleQueue, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_api || !strongSelf->_running) {
+            [[OCEngine shared] appendEngineLogSync:@"Bridge rebind skipped: guest not running"];
+            if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+            return;
+        }
+        [[OCEngine shared] appendEngineLogSync:@"Rebinding bridges (4096/8000 + localhost proxy)"];
+        [strongSelf stopBridges];
+        [strongSelf startBridges];
+        [[OCEngine shared] appendEngineLogSync:@"Bridges rebound"];
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
     });
 }
 

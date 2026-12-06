@@ -113,41 +113,4 @@ nonisolated extension OpenCodeClient {
     failure.connectionFailures = details
     return failure
   }
-
-  /// Exchange public keys on the saved server, never on the push relay. A plain LAN
-  /// connection can't authenticate this exchange; use a paired HTTPS alternate if available.
-  @concurrent
-  static func pairNotificationPreview(
-    server: OpenCodeServer, callbackURL: URL, ref: String, publicKey: String
-  ) async throws(OpenCodeClientError) -> String {
-    struct Input: Encodable { var callbackURL: URL; var ref: String; var publicKey: String }
-    struct Body: Encodable { var input: Input }
-    struct Reply: Decodable, Sendable {
-      struct Output: Decodable, Sendable { var publicKey: String }
-      var output: Output
-    }
-    guard let secure = server.candidateURLs.first(where: { URLComponents(string: $0)?.scheme?.lowercased() == "https" }) else {
-      throw OpenCodeClientError(message: "Encrypted notification previews need an HTTPS server connection.")
-    }
-    let response: Reply = try await request(
-      path: "/api/rpc/mobile-notifications/pair", method: "POST",
-      body: encodedBody(Body(input: .init(callbackURL: callbackURL, ref: ref, publicKey: publicKey))),
-      timeout: 3, idempotency: .idempotent, retry: .once, followsRedirects: false, server: server.at(url: secure)
-    )
-    return response.output.publicKey
-  }
-
-  @concurrent
-  static func requestNotifyPluginStatus(_ server: OpenCodeServer) async throws(OpenCodeClientError) -> OpenCodeNotifyPluginStatus {
-    /// Lenient: the list mixes builtins and packages, and only the ID and
-    /// status matter here.
-    struct Plugin: Decodable, Sendable {
-      struct State: Decodable, Sendable { var status: String? }
-      var id: String?
-      var state: State?
-    }
-    let payload: DataPayload<[Plugin]> = try await request(path: "/api/plugin", server: server)
-    guard let plugin = payload.data.first(where: { $0.id == OpenCodeNotifyPluginStatus.pluginID }) else { return .missing }
-    return plugin.state?.status == "active" ? .active : .inactive
-  }
 }

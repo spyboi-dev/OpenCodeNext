@@ -7,7 +7,7 @@ Specs: [docs/system-integrations.md](../../docs/system-integrations.md), [docs/d
 - **App Intents, Siri, Shortcuts, Controls & Spotlight (`Intents/`):** `AppShortcuts.swift`, `ControlIntents.swift`, `QuickActions.swift`, `SessionDirectory.swift`, `SystemAction.swift`, `SystemEntities.swift`, `SystemIntegrationClient.swift`, `SystemIntents.swift`, `SystemPromptSender.swift`.
 - **Live Activities (`LiveActivity/`):** `VoiceCallActivity.swift`, `VoiceLiveActivityClient.swift`, `DictationActivity.swift`, `DictationLiveActivityClient.swift`, `SessionActivity.swift`, `SessionLiveActivityClient.swift` (Session Live Activity, Experimental).
 - **Share Extension handoff & sender (`Share/`):** `ShareComposition.swift`, `ShareConversation.swift`, `ShareCredentials.swift`, `ShareHandoff.swift` (models and the `Shares/` queue), `SharedImageEncoder.swift`, `ComposerFileStaging.swift`, `SharedItemLoader.swift`, `ShareInbox.swift`, `ShareSender.swift`, `ShareSuggestion.swift`.
-- **Push notifications & app badge (`Notifications/`):** `SessionNotifications.swift`, `AppBadgeLedger.swift`, `AppIconBadge.swift`.
+- **Local notifications & app badge (`Notifications/`):** `SessionNotifications.swift` (permission, foreground presentation, tap routing), `LocalNotifications.swift` (posting and tap payloads), `AppBadgeLedger.swift`, `AppIconBadge.swift`.
 - **Does not belong here:** Extension-only UI controllers/views (`OpenCodeShare/`, `OpenCodeWidgets/`, `OpenCodeNotifications/`).
 
 ## Cross-target compilation rules (`Project.swift`)
