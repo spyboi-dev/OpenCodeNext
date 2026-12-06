@@ -37,7 +37,7 @@ final class EngineHost: ObservableObject {
 
   private init() {}
 
-  deinit {
+  isolated deinit {
     engine.removeStateChangeObserver(stateToken)
   }
 
