@@ -333,7 +333,7 @@ struct SystemFilesFeature {
         return .none
 
       case .saveTapped:
-        guard var file = state.openFile, file.isDirty, !file.isSaving, var buffer = file.buffer else { return .none }
+        guard var file = state.openFile, file.isDirty, !file.isSaving, let buffer = file.buffer else { return .none }
         file.isSaving = true
         file.saveError = nil
         state.openFile = file
@@ -341,7 +341,7 @@ struct SystemFilesFeature {
         let cache = cache(&state)
         return .run { send in
           do throws(FileBackendError) {
-            try await buffer.save(backend: backend, server: server)
+            try await backend.write(server, buffer.path, Data(buffer.text.utf8))
             await cache.invalidate(buffer.path.parent)
             await send(.saved(.success(true)))
           } catch {
@@ -496,9 +496,9 @@ struct SystemFilesFeature {
         .cancellable(id: CancelID.mutation, cancelInFlight: true)
 
       case let .copyPathTapped(entry):
-        pasteboard.setString(entry.path.rawValue)
         haptics.play(.tap)
-        return .none
+        let path = entry.path.rawValue
+        return .run { _ in await pasteboard.setString(path) }
 
       case let .importPicked(folder, urls):
         guard !urls.isEmpty else { return .none }
