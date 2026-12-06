@@ -6,13 +6,13 @@
 # the Kernarium overlay is wiped every boot: nothing the server needs
 # may be downloaded at first launch.
 #
-# Base: TermX slim (termx-debian-trixie-arm64-slim.ext4) — 173
-# packages, 500 MB used — NOT the full TermX image. The slim base's
-# user is `termx` and its hostname is `iphone`; the OpenCode app
-# expects user `termux` and host `termx` (the console prompt the app
-# watches for is "termux@termx", and the bootstrap writes to
-# /home/termux), so this script renames the user and the hostname
-# FIRST, before anything else.
+# Base: TermX slim (rootfs-20261129-slim-fix10,
+# termx-debian-trixie-arm64-slim.ext4.gz; SHA-256 verified against
+# TermX's GuestInstall.m before extraction) — NOT the full TermX
+# image. The base's identity ships as-is: user `termx`, home
+# /home/termx, hostname `iphone`, autologin termx, sudoers termx.
+# The app watches for the "termx@iphone" prompt and writes to
+# /home/termx; nothing here renames the user or the hostname.
 #
 #   - Node 22 LTS arm64 v22.23.5 (official .tar.gz: the guest has
 #     gzip but no xz, so no .tar.xz)
@@ -87,32 +87,20 @@ apt_install_retry() {
   return 1
 }
 
-echo "== rename slim user termx -> termux, hostname iphone -> termx"
-# The slim base ships user `termx` (home /home/termx) and hostname
-# `iphone`; the app expects user `termux`, home /home/termux, host
-# `termx` (the console prompt it watches for is "termux@termx", and
-# the bootstrap writes the service config and diagnostics to
-# /home/termux). Rename every user record, move the home dir, fix
-# the autologin drop-in and the sudoers file, then set the hostname.
-sed -i 's|^termx:x:1000:1000::/home/termx:/bin/bash$|termux:x:1000:1000::/home/termux:/bin/bash|' /etc/passwd
-sed -i 's/^termx:x:1000:$/termux:x:1000:/' /etc/group
-sed -i 's/:termx$/:termux/' /etc/group
-sed -i 's/^termx:/termux:/' /etc/shadow
-sed -i 's/^termx:/termux:/' /etc/gshadow
-sed -i 's/^termx:/termux:/' /etc/subuid /etc/subgid
-mv /etc/sudoers.d/termx /etc/sudoers.d/termux
-sed -i 's/^termx /termux /' /etc/sudoers.d/termux
-sed -i 's/--autologin termx/--autologin termux/' /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf
-mv /home/termx /home/termux
-echo termx > /etc/hostname
-sed -i 's/^127.0.1.1 iphone$/127.0.1.1 termx/' /etc/hosts
-# Prove the rename before anything else depends on it.
-grep -q '^termux:x:1000:1000::/home/termux:/bin/bash$' /etc/passwd || { echo "FATAL: passwd rename failed" >&2; exit 1; }
-[ -d /home/termux ] || { echo "FATAL: /home/termux missing after rename" >&2; exit 1; }
-grep -q -- '--autologin termux' /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf || { echo "FATAL: autologin rename failed" >&2; exit 1; }
-[ "$(cat /etc/hostname)" = termx ] || { echo "FATAL: hostname rename failed" >&2; exit 1; }
-id termux
-echo "rename done: user termux, home /home/termux, host termx"
+echo "== verify the base identity ships as-is (user termx, host iphone)"
+# TermX's latest slim base already carries the right identity:
+# user `termx` (home /home/termx), hostname `iphone`, autologin
+# termx, sudoers termx. Nothing is renamed; a base that does not
+# match fails the build instead of shipping a guest whose prompt
+# ("termx@iphone") the app would never recognize.
+grep -q '^termx:x:1000:1000::/home/termx:/bin/bash$' /etc/passwd || { echo "FATAL: base passwd has no termx user with /home/termx" >&2; exit 1; }
+[ -d /home/termx ] || { echo "FATAL: /home/termx missing in base" >&2; exit 1; }
+[ ! -e /home/termux ] || { echo "FATAL: base unexpectedly carries /home/termux" >&2; exit 1; }
+grep -q -- '--autologin termx' /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf || { echo "FATAL: base autologin is not termx" >&2; exit 1; }
+grep -q '^termx ' /etc/sudoers.d/termx || { echo "FATAL: base sudoers has no termx entry" >&2; exit 1; }
+[ "$(cat /etc/hostname)" = iphone ] || { echo "FATAL: base hostname is not iphone" >&2; exit 1; }
+id termx
+echo "identity verified: user termx, home /home/termx, host iphone"
 
 echo "== apt update"
 apt-get update -o Acquire::Queue-Mode=access || apt-get update -o Acquire::Queue-Mode=access
@@ -146,7 +134,14 @@ opencode --version
 
 echo "== bun (npm -g)"
 npm install -g bun
+# npm's bun package lands its binary root-only (0770 dirs and
+# bun.exe), so the guest user cannot execute it and the app's
+# baked-in tool check fails on device while root's check here
+# passes. Open the modes, then prove the tool as the guest user.
+chmod 755 /usr/local/lib/node_modules/bun /usr/local/lib/node_modules/bun/bin
+chmod 755 /usr/local/lib/node_modules/bun/bin/bun.exe /usr/local/lib/node_modules/bun/bin/bunx.exe
 bun --version
+su termx -c 'command -v bun && bun --version' || { echo "FATAL: bun not runnable as user termx" >&2; exit 1; }
 
 echo "== vsock proxy + localhost bridge systemd units"
 # The unit files are written here (not copied in) so this script is
@@ -188,6 +183,19 @@ systemctl enable opencode-vsock-proxy.service opencode-vsock-proxy-8000.service 
 echo "== project dir (restored by the persistence sync; empty until then)"
 mkdir -p /root/Projects
 
+echo "== boot script (all boot logic lives in the image)"
+# The app types one short line invoking this script; typed
+# multi-line boot scripts lose whole groups on the serial
+# console while the shell is busy (device logs 2026-12-06).
+# The script is fixture-tested on the host before the chroot
+# (test-opencode-boot.sh); here it is installed and parsed
+# again inside the guest's own bash.
+[ -f /tmp/guest-dl/opencode-boot.sh ] || { echo "FATAL: /tmp/guest-dl/opencode-boot.sh not found" >&2; exit 1; }
+install -m 0755 /tmp/guest-dl/opencode-boot.sh /usr/local/bin/opencode-boot.sh
+bash -n /usr/local/bin/opencode-boot.sh || { echo "FATAL: opencode-boot.sh does not parse" >&2; exit 1; }
+su termx -c 'test -x /usr/local/bin/opencode-boot.sh' || { echo "FATAL: opencode-boot.sh not executable as termx" >&2; exit 1; }
+echo "opencode-boot.sh installed (0755, parses, executable as termx)"
+
 echo "== verify the new units parse and are enabled"
 systemd-analyze verify opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service || echo "systemd-analyze verify reported issues (see above)"
 systemctl is-enabled opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service
@@ -201,4 +209,14 @@ jq --version
 rg --version
 socat -V | head -1
 ls -l /usr/local/bin/tx-vsock-bridge
+
+echo "== baked-in tools runnable as user termx (the app's own check)"
+# The app's post-serve check runs `command -v` for each tool in
+# the autologin shell; run the identical check as termx here so a
+# correct image passes it on device.
+su termx -c 'command -v git && command -v python3 && command -v jq && command -v rg && command -v gh && command -v bun && command -v node && command -v opencode && command -v socat' || {
+  echo "FATAL: a baked-in tool is not runnable as user termx" >&2
+  exit 1
+}
+echo "all baked-in tools runnable as termx"
 echo "OPENCODE GUEST ADDITIONS DONE"
