@@ -306,8 +306,7 @@ the last two moved there with one-time migrations); the server
 password stays in the Keychain. The Settings Files row opens
 shareddocuments://. A rootfs deleted in Files returns the app
 to the install state with guest data kept; a missing overlay is
-recreated fresh and logged. Documents/Projects is created at
-engine start.
+recreated fresh and logged.
 
 System Files: a full guest-disk browser from `/`, opening in
 the agent folder /root/.config/opencode (agents and skills
