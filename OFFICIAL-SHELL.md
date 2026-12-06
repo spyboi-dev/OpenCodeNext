@@ -598,7 +598,19 @@ and hash-verified. The image carries
 /usr/local/bin/opencode-boot.sh (0755, 6,130 bytes, debugfs
 stat verified; fixture test green in the build log).
 
-Build record: TBD.
+Build record: fix commit fe70a09, CI grep fix f87cc4e. CI
+run 47666932993 green (bootstrap payloads, Settings
+restores, lifecycle/identity/Files, System Files/import-
+export, build, linkage, release). IPA
+OpenCode-Official-f87cc4e.ipa, 60,071,015 bytes, SHA-256
+9362babcc29e7777d798bf1a59dc8f4c1f60fbc27674cf47dde9174f5a280ef7,
+release official-shell-f87cc4e. Verified locally: bundle
+dev.spyboy.opencode, MinimumOSVersion 26.0, four engine/GPU
+framework hashes match the verified assets, no appex, the
+r2 image URL + ext4 hash and the relaunch reason present in
+the binary, the removed grain shader absent. CI proves
+compilation and linkage only; boot, power-off stop, and the
+setup-screen look are device checks below.
 
 ## Device test
 
