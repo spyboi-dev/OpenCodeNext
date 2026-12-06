@@ -101,9 +101,8 @@ jobs:
           test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/MesaEGL.framework/MesaEGL | cut -d' ' -f1)" = "e139bfdfa79cc3558e0c54c5800aacca68de01a89b5baaac5bb46d9ad1322a7d"
           test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/MesaGallium.framework/MesaGallium | cut -d' ' -f1)" = "2e978b037ce2373593f9937d43c73e0a0682e658c5625a765ba029ee0c4873d9"
           test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/KosmicKrisp.framework/KosmicKrisp | cut -d' ' -f1)" = "d4829a389610a5d14e0972f59dd30c4620acae5aee2d36116ce80a110ff758be"
-          for fw in KRuntime_6_18_4K MesaEGL MesaGallium KosmicKrisp; do
-            codesign --force --sign - "Payload/OpenCode.app/Frameworks/$fw.framework"
-          done
+          # Frameworks keep the exact bytes verified above; signing stays
+          # with the deep app sign below, as in every earlier build.
           codesign --force --deep --sign - --entitlements OpenCode/OpenCode.entitlements Payload/OpenCode.app
           SHORT=$(git rev-parse --short=7 HEAD)
           zip -qr "OpenCode-Official-$SHORT.ipa" Payload
@@ -138,6 +137,11 @@ jobs:
             if [ ! -f "Payload/OpenCode.app/Frameworks/$fw.framework/$fw" ]; then echo "FAIL missing $fw.framework"; exit 1; fi
             echo "OK $fw.framework present"
           done
+          test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/KRuntime_6_18_4K.framework/KRuntime_6_18_4K | cut -d' ' -f1)" = "5d02e367ecc004631cd912d2354c7322312d9ab11a774afd1ca5df6816c728de"
+          test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/MesaEGL.framework/MesaEGL | cut -d' ' -f1)" = "e139bfdfa79cc3558e0c54c5800aacca68de01a89b5baaac5bb46d9ad1322a7d"
+          test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/MesaGallium.framework/MesaGallium | cut -d' ' -f1)" = "2e978b037ce2373593f9937d43c73e0a0682e658c5625a765ba029ee0c4873d9"
+          test "$(shasum -a 256 Payload/OpenCode.app/Frameworks/KosmicKrisp.framework/KosmicKrisp | cut -d' ' -f1)" = "d4829a389610a5d14e0972f59dd30c4620acae5aee2d36116ce80a110ff758be"
+          echo "embedded framework sha256 checks passed"
           echo "--- @rpath dependencies resolve inside the app ---"
           check_rpath_deps() {
             echo "deps of $1:"
