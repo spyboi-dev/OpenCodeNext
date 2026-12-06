@@ -1,62 +1,86 @@
-// Adapted from ShipSwift by signerlabs, MIT License.
-// Source: ShipSwift/SWPackage/SWAnimation/SWMetal/SWGrainGradient.swift
-// (renderer only; the demo controls sheet is not taken). The
-// palette, frame cap, and accessibility behavior are this app's:
-// colors derive from ThemePalette tokens so light mode gets a
-// light field, the timeline caps at 30 fps, Reduce Motion
-// freezes time, and Reduce Transparency removes the shader.
-
 import SwiftUI
 
-/// The startup window's background: a slow tri-color grain
-/// gradient (Metal stitchable shader, StartupGrainGradient.metal)
-/// behind the approved layout. Near-canvas colors with a subtle
-/// accent drift keep text and the stage card fully legible; the
-/// card keeps its solid surface. The view exists only while the
-/// startup gate is on screen, so no shader work runs after entry.
+/// The startup window's background: Apple's MeshGradient (a
+/// GPU shader-backed field) drifting slowly behind the setup
+/// column — deep near-black with soft accent, blue, and violet
+/// blooms in dark mode, soft light blooms on the light canvas
+/// in light mode. Clearly visible but calm: a ~20 s cycle, so
+/// a screenshot differs from flat black and motion reads over
+/// a few seconds, while text and the stage card stay legible
+/// (the card carries its own material). Colors derive from
+/// ThemePalette tokens so the field follows the app theme.
+/// Reduce Motion holds a static mesh (still textured, never
+/// blank); Reduce Transparency drops to the plain grouped
+/// canvas. The view exists only while the startup gate is on
+/// screen, so no shader work runs after entry.
 struct StartupBackground: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.colorScheme) private var colorScheme
 
   @State private var start: Date = .now
-
-  /// Canvas-dominant palette: the grouped canvas carries the
-  /// field, the accent tints two drifting regions at low weight.
-  /// Tokens resolve per color scheme, so light mode stays light.
-  private var color1: Color { ThemePalette.groupedCanvas }
-  private var color2: Color { ThemePalette.groupedCanvas.mix(with: ThemePalette.accent, by: 0.16) }
-  private var color3: Color { ThemePalette.groupedCanvas.mix(with: ThemePalette.accent, by: 0.07) }
 
   var body: some View {
     if reduceTransparency {
       ThemePalette.groupedCanvas
     } else if reduceMotion {
-      // One frozen frame: the field without the drift.
-      shaderView(elapsed: 12)
+      mesh(elapsed: 0)
     } else {
       TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: scenePhase != .active)) { ctx in
-        shaderView(elapsed: Float(ctx.date.timeIntervalSince(start)))
+        mesh(elapsed: ctx.date.timeIntervalSince(start))
       }
     }
   }
 
-  private func shaderView(elapsed: Float) -> some View {
-    // Base layer is color1 so the first frame matches the field
-    // tone before the shader runs — avoids any black flash.
-    color1
-      .colorEffect(
-        ShaderLibrary.startupGrainGradient(
-          .boundingRect,
-          .float(elapsed),
-          .float(0.55),
-          .float(1.2),
-          .float(0.035),
-          .float(0.85),
-          .color(color1),
-          .color(color2),
-          .color(color3)
-        )
-      )
+  // MARK: - Palette
+
+  /// The canvas carries the field's base; the blooms are the
+  /// accent and two neighbouring hues mixed toward the canvas
+  /// far enough to stay soft, near enough to stay visible.
+  /// Dark mode mixes less (blooms glow against near-black);
+  /// light mode mixes more (pastel on the light canvas).
+  private var base: Color { ThemePalette.groupedCanvas }
+  private var deepBase: Color {
+    ThemePalette.groupedCanvas.mix(with: ThemePalette.text, by: colorScheme == .dark ? 0.04 : 0.02)
+  }
+  private var accentBloom: Color {
+    ThemePalette.accent.mix(with: ThemePalette.groupedCanvas, by: colorScheme == .dark ? 0.52 : 0.74)
+  }
+  private var blueBloom: Color {
+    Color.blue.mix(with: ThemePalette.groupedCanvas, by: colorScheme == .dark ? 0.62 : 0.80)
+  }
+  private var violetBloom: Color {
+    Color.indigo.mix(with: ThemePalette.groupedCanvas, by: colorScheme == .dark ? 0.58 : 0.78)
+  }
+
+  // MARK: - Mesh
+
+  /// A 3×3 mesh: canvas corners, blooms at the edges and
+  /// centre. The five interior points drift on slow sine
+  /// paths (~20 s cycle, ±0.05 of the field), so the blooms
+  /// breathe without ever sliding under the text column fast
+  /// enough to distract.
+  private func mesh(elapsed: TimeInterval) -> some View {
+    let t = elapsed * (2 * Double.pi / 20)
+    func drift(_ phase: Double, _ amount: Double) -> Float {
+      Float(sin(t + phase) * amount)
+    }
+    return MeshGradient(
+      width: 3,
+      height: 3,
+      points: [
+        [0, 0], [0.5 + drift(0.0, 0.05), 0], [1, 0],
+        [0, 0.45 + drift(1.7, 0.04)],
+        [0.5 + drift(3.1, 0.06), 0.5 + drift(0.8, 0.05)],
+        [1, 0.55 + drift(4.4, 0.04)],
+        [0, 1], [0.5 + drift(2.3, 0.05), 1], [1, 1],
+      ],
+      colors: [
+        deepBase, violetBloom, base,
+        blueBloom, accentBloom, deepBase,
+        base, blueBloom, deepBase,
+      ]
+    )
   }
 }

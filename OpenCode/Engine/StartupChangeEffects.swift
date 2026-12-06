@@ -126,7 +126,7 @@ struct SWShimmerBand: View {
       colors: [
         .clear,
         .clear,
-        .white.opacity(0.2),
+        .white.opacity(0.35),
         .clear,
         .clear
       ],

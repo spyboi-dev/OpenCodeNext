@@ -491,18 +491,135 @@ framework hashes match the verified assets, no appex, and
 default.metallib contains the compiled startupGrainGradient
 shader.
 
+## c8fa75d device result and the boot/design fix
+
+Device test 2026-12-06 19:56–20:01 IST on c8fa75d. The
+install fix worked: resume at stage=extract (19:56:05),
+install complete 19:56:10, boot on the new image ("Guest up"
+19:56:16), keep-alive held the guest 19:59–20:00. Three
+defects then chained, all proven from engine-db7bbf94.log +
+guest-eb4dc6d9.log:
+
+- **Server never started (typed phase-1 group loss, again).**
+  Phase 1 sent 5 groups / 2037 bytes. The home-migration line
+  typed; the mkdir/config-migration group produced no output
+  (`tee: /root/.config/opencode/service.json: No such file or
+  directory` proves the mkdir never executed) and the nohup
+  serve line never executed (`cat: /tmp/opencode-serve.log:
+  No such file or directory` on recovery). Whole typed groups
+  are swallowed while the shell is busy with a slow line;
+  prompt-awaited grouping is not sufficient. Fix (structural):
+  all boot logic moved into the guest image as
+  /usr/local/bin/opencode-boot.sh (home migration, config
+  migration, service.json, serve launch, listening check;
+  markers identical, output teed to /tmp/opencode-boot.log).
+  Phase 1 is now one invocation: 224 typed bytes, 1 group
+  (CI asserts under 256 bytes + the invocation present). The
+  script is fixture-tested at image build
+  (test-opencode-boot.sh: migrations, symlinks, service.json,
+  assembled serve command, markers, idempotent second run).
+  New image release rootfs-20261206-slim-r2 (rootfs-20261206-slim
+  untouched). A pre-r2 image names the cause on screen
+  ("ERROR boot script missing (update the system image)").
+- **Foreground re-probe killed a boot in flight.** 20:00:48
+  relaunch auto-start boot; 20:00:51 the foreground path
+  logged "probe still failing but the guest shows activity —
+  server unresponsive, restarting engine" and stopped the
+  boot ("Guest boot failed: Guest powered off"). Fix: the
+  foreground probe/restart never runs while the engine is
+  Starting; it logs "Foreground: boot in flight — deferring
+  probe/restart", records the intent, and runs the probe +
+  bridge rebind once the boot reaches Running.
+- **In-process reboot after a host stop is unsupported.**
+  20:01:02 retry boot returned -3 forever. Runtime semantics:
+  a process runs one guest; only a clean guest power-off
+  releases resources for another in-process run, and run()
+  returns -UML_EMULATOR_UNSUPPORTED once the process is spent.
+  Our stop used request_stop (host stop), and the log's
+  "guest is bootable again" after run-thread exit was false
+  in that case. Fix: stop asks the guest to power off over
+  the console (`sudo poweroff`, resuming first if quiesced)
+  and waits bounded 15 s; request_stop is the fallback only.
+  The run thread records the end kind (power-off / host stop
+  / memory refused / failure) before signalling exit. Only a
+  clean power-off marks the guest bootable; after a host stop
+  or failure the process is spent and boots short-circuit
+  with "The engine needs the app relaunched to start again"
+  (startup detail + log) instead of a -3 loop. Run failures
+  never retry; the one retryable end is a memory refusal
+  (nothing started), retried once at 768 MiB. Boot config is
+  logged before run() (memory, vCPUs, display, rootfs bytes +
+  fingerprint SHA-256, overlay bytes) and run results log by
+  name (-3 UNSUPPORTED), so the next failure names itself.
+  Quiesce/keep-alive paths are unchanged (quiesce_resident is
+  not a stop).
+
+Also recorded from the same logs: d27a4d9's original install
+failure cause was background expiration (18:53:02 "Background
+time expired during install"), after which the old size gate
+looped "guest image is damaged (wrong size)" at 18:54 — both
+already fixed by c8fa75d's resume + fingerprint-first gate.
+
+Startup window (same build): full Apple setup-screen redesign
+(user: "this is not looking apple design"; c8fa75d's shader
+read as flat black and its buttons as oversized). Background
+is Apple's MeshGradient — 3×3, accent/blue/violet blooms
+drifting on a ~20 s cycle, 30 fps, paused off-scene; static
+mesh under Reduce Motion, plain grouped canvas under Reduce
+Transparency; the grain .metal is removed. Layout: 72 pt
+app-icon tile (continuous 16 pt corners, Liquid Glass,
+inner highlight, one accent glow sweep) in the upper third,
+title1 bold wordmark, subheadline status, 5 pt progress with
+footnote percent/MB digits and the shimmer while downloading,
+stage card as an inset grouped list on .regularMaterial
+(radius 20, 52 pt rows, 28 pt symbol column, separators
+inset to title; solid grouped card under Reduce
+Transparency), footnote detail under the card. Buttons:
+glassProminent primary 50 pt (34 pt label at regular control
+size, set inside the shared style so the size wins), glass
+secondaries 44 pt side by side (stacked at accessibility
+text sizes), Log alone centred at hug width; spring press
+retained. Entrance: tile swap pose (0.96 → 1) + staggered
+fade-up. Symbol-replace flips, ping, and shake retained.
+
+Image record: rootfs-20261206-slim-r2 — ext4 1,795,162,112
+bytes, SHA-256
+5577fbda1db2755d5166d54c97cde32d97e3525027f2c51294c585e1d32f0073;
+gz 474,995,340 bytes, SHA-256
+754bbed4daadf1ea6c101c0b0ee2c70ccfd0c15693ecb5825aa684637043383f;
+5 parts (100 MiB × 4 + 55,564,940) + SHA256SUMS +
+CHUNKS-SHA256SUMS. Base: TermX slim fix10 (gz SHA-256
+58a52f4d6a88ea4ae7ce9d9e6aab44f97870f9b0d6c164768694590ca74d3990,
+verified against TermX's GuestInstall.m pin; ext4
+1d90a9d5cd5194925c495643de2732fa33544f8cd82bd589b1bb2ab3d17d0089).
+Parts reassemble to the gz hash; release asset digests match
+the app constants, and the release gz was downloaded back
+and hash-verified. The image carries
+/usr/local/bin/opencode-boot.sh (0755, 6,130 bytes, debugfs
+stat verified; fixture test green in the build log).
+
+Build record: TBD.
+
 ## Device test
 
-Install over d27a4d9 and tap Update, keeping the app
-foregrounded. If the install fails again, the startup window
-now names the reason — return a screenshot of it plus
-engine.log. Buttons sit at normal size; the download progress
-shows percent + MB with rolling digits; stage icons flip
-smoothly, Done pings once, a failure shakes once; shimmer
-shows only while downloading; Reduce Motion on = calm screen.
-After a successful update, relaunch shows no Update prompt
-and "hey" works. The log shows "Install resume: stage=…"
-lines on any retry.
+Install over c8fa75d and tap Update. The boot must reach
+"server listening" on the first try: engine.log shows one
+phase-1 group (224 bytes), guest.log shows the boot script's
+migration lines, "PROGRESS 90 Starting server", and "server
+listening". Background and foreground during boot: the boot
+keeps going, log shows "Foreground: boot in flight —
+deferring probe/restart", then the deferred probe after
+Running. Stop the engine (Settings or a health restart) and
+start it again in the same process: log shows "Stop: asked
+the guest to power off" then "guest powered off cleanly —
+bootable again", and the restart boots. Swipe-close and
+relaunch: clean boot. Startup look: mesh background visibly
+drifting but calm in light and dark, glass tile and material
+card read as a setup screen, Update ~50 pt and Start/Log
+~44 pt, large Dynamic Type holds, Reduce Motion static but
+textured, Reduce Transparency plain. If anything fails,
+return engine.log + guest.log (boot failures now name the
+boot config and the run result by name).
 
 Install over ec06304 and accept the image Update. Boot: the log
 shows the home and config migration lines, "Serve user: root",

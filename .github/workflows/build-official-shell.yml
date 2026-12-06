@@ -67,8 +67,15 @@ jobs:
           grep -q -e "->resume()" OpenCode/Engine/KernGlue.m
           grep -q "waitForRunThreadExitWithTimeout" OpenCode/Engine/KernGlue.m
           grep -q "dispatch_semaphore_wait" OpenCode/Engine/KernGlue.m
-          grep -q "Boot attempt 1 failed" OpenCode/Engine/KernGlue.m
-          grep -q "_bootAttempt" OpenCode/Engine/KernGlue.m
+          # Stop semantics: clean guest power-off first; a host
+          # stop spends the process, so boots then refuse with
+          # the relaunch reason instead of looping on -3.
+          grep -q "sudo poweroff" OpenCode/Engine/KernGlue.m
+          grep -q "_processSpent" OpenCode/Engine/KernGlue.m
+          grep -q "The engine needs the app relaunched to start again" OpenCode/Engine/KernGlue.m
+          grep -q "Boot refused for memory" OpenCode/Engine/KernGlue.m
+          grep -q "Boot config:" OpenCode/Engine/KernGlue.m
+          grep -q "boot in flight — deferring probe/restart" OpenCode/Engine/OCEngine.m
           grep -q "KERNARIUM_RUNTIME_GUEST_SUSPENSION_SUSPENDED" OpenCode/Engine/KernGlue.m
           grep -q "Background: guest quiesced" OpenCode/Engine/KernGlue.m
           grep -q "Background: quiesce did not suspend" OpenCode/Engine/KernGlue.m
@@ -83,9 +90,11 @@ jobs:
           if grep -q "termux@termx" OpenCode/Engine/OCEngine.m; then echo "FAIL old prompt marker present"; exit 1; fi
           if grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration" | grep -q .; then echo "FAIL termux outside home migration"; grep "termux" OpenCode/Engine/OCEngine.m | grep -v "Home migration"; exit 1; fi
           if grep -R "termux" OpenCode/Engine --include='*.swift' --include='*.h' | grep -q .; then echo "FAIL termux in Engine Swift/headers"; exit 1; fi
-          grep -q "Home migration: moved /home/termux contents to /home/termx" OpenCode/Engine/OCEngine.m
-          grep -q "Home migration: nothing to move" OpenCode/Engine/OCEngine.m
-          grep -q "rootfs-20261206-slim" OpenCode/Engine/OCGuestInstall.m
+          # Boot logic lives in the guest image
+          # (/usr/local/bin/opencode-boot.sh, fixture-tested at
+          # image build); phase 1 only invokes it.
+          grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
+          grep -q "rootfs-20261206-slim-r2" OpenCode/Engine/OCGuestInstall.m
           # Files visibility: Documents exposure, Files row, and no
           # engine data paths outside Documents (the legacy tmp
           # overlay migration source is the one named exception).

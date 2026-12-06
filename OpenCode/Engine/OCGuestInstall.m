@@ -7,11 +7,14 @@
 #import <mach/mach.h>
 #import <zlib.h>
 
-// Guest image published 2026-12-06 as release rootfs-20261206-slim
-// (opencode-debian-trixie-arm64.ext4.gz, 474,994,797 bytes), built
-// on the TermX slim fix10 base: guest user termx, home
-// /home/termx, hostname iphone (the pre-rename image renamed the
-// user to termux; phase 1 migrates old overlays' homes).
+// Guest image published 2026-12-06 as release
+// rootfs-20261206-slim-r2 (opencode-debian-trixie-arm64.ext4.gz,
+// 474,995,340 bytes), built on the TermX slim fix10 base: guest
+// user termx, home /home/termx, hostname iphone (the pre-rename
+// image renamed the user to termux; the in-image boot script
+// migrates old overlays' homes). r2 adds
+// /usr/local/bin/opencode-boot.sh: all boot logic lives in the
+// image and phase 1 invokes it with one short line.
 // Hashes from rootfs-build/SHA256SUMS. A version difference is an
 // update, not a failure: an installed image from an older release
 // boots as-is (see guestInstalledAt:), and only a file that cannot
@@ -75,13 +78,13 @@
 // gunzip cleanly instead of being frozen mid-write and killed
 // while suspended.
 NSString *const kOCGuestImageChunkBaseURL =
-    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-20261206-slim/";
+    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-20261206-slim-r2/";
 NSString *const kOCGuestImageName = @"opencode-debian-trixie-arm64.ext4";
-NSString *const kOCGuestImageGzSHA256 = @"5beaf03374af03fe51d1cb83816ea1974182c62524a88f16906898e07526fc59";
-NSString *const kOCGuestImageSHA256 = @"3b5087d25d8a1ce727170adbbc6117634031aa136796d45395700f68355e5905";
+NSString *const kOCGuestImageGzSHA256 = @"754bbed4daadf1ea6c101c0b0ee2c70ccfd0c15693ecb5825aa684637043383f";
+NSString *const kOCGuestImageSHA256 = @"5577fbda1db2755d5166d54c97cde32d97e3525027f2c51294c585e1d32f0073";
 const long long kOCGuestImageSize = 1795162112; // extracted .ext4 size in bytes
 
-// Chunk table: 5 parts, 100 MiB each except the last (55,564,397 bytes).
+// Chunk table: 5 parts, 100 MiB each except the last (55,564,940 bytes).
 // Names and SHA-256 from rootfs-build/CHUNKS-SHA256SUMS.
 static const NSInteger kOCGuestImageChunkCount = 5;
 static NSString *const kOCGuestImageChunkNames[] = {
@@ -92,14 +95,14 @@ static NSString *const kOCGuestImageChunkNames[] = {
     @"opencode-debian-trixie-arm64.ext4.gz.part04",
 };
 static NSString *const kOCGuestImageChunkSHA256[] = {
-    @"2e63aadb80f6710a81ed5583a543eee4fdccf9eeb5cdb0e15cbf05570b49a599",
-    @"9bda4656534a8c2f584b22e466353d2824986ef4f1b324c78de844ce41b40d77",
-    @"f57dfa6d0840db9729f3ceb28ca3c6f4b77eab6a58e6a9880d47a243006d6fa9",
-    @"7a88c80155841f72c53e4ac6beca5c9dcccd62ff52d562d054d360bee9050b32",
-    @"26c19e7399b141743bb13ee59e7b743c3bf35479e85558ae76e7b5ea0da9eb22",
+    @"c710aae1d873ad132da9632daa3ffa7857ca5953ae3105a8567520d724acca5d",
+    @"2d9a373d0979eb7ee3964298d56646b9c54a0ad034fa973e66209e40af222cdc",
+    @"3e32e62e010c5cf16dd33e0042cf98b3d4d9f7bb5d6860a5fe453a3bc35250c9",
+    @"b132e4ba1c119caf0396db8dc25a9792972b348cd33b67891701fa75b18ef9a5",
+    @"fb2f5e009bad05165a8dfea2b78f1a59b629c49cc04a34b70a63a71bb5c0d838",
 };
 static const long long kOCGuestImageChunkSizes[] = {
-    104857600, 104857600, 104857600, 104857600, 55564397,
+    104857600, 104857600, 104857600, 104857600, 55564940,
 };
 
 // Stop flag for the extraction: set by the install pipeline's

@@ -1,10 +1,14 @@
 import SwiftUI
 
-/// The startup gate: shown until the on-phone server answers. One calm
-/// screen — the mark, the live status line, real progress, and the three
-/// boot stages — with an action offered only when the person can act.
-/// The gate leaves on the same frame the app enters (a `Motion.swap`
-/// removal), so entry is never held back by an exit.
+/// The startup gate: shown until the on-phone server answers.
+/// Laid out as an Apple setup screen — the app mark in an
+/// icon-style glass tile in the upper third, the wordmark and
+/// one status line under it, real progress, the three boot
+/// stages as an inset grouped list on a system material, and
+/// the actions in the bottom safe area, offered only when the
+/// person can act. The gate leaves on the same frame the app
+/// enters (a `Motion.swap` removal), so entry is never held
+/// back by an exit.
 struct EngineStartupView: View {
   @ObservedObject var engine: EngineHost
   @State private var showingLog = false
@@ -16,28 +20,35 @@ struct EngineStartupView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   /// The gate stays phone-width, centred, on an iPad (as in `AppView`).
   private static let columnWidth: CGFloat = 520
+  /// Setup-screen side margins; the column breathes on the
+  /// 8 pt grid inside them.
+  private static let sideMargin: CGFloat = 24
 
   var body: some View {
     GeometryReader { proxy in
       ScrollView {
         VStack(spacing: 0) {
-          Spacer(minLength: 24)
+          // Content starts in the upper third, as on Apple's
+          // setup screens; the flexible space below the card
+          // hands the bottom to the action stack.
+          Spacer(minLength: max(48, proxy.size.height * 0.10))
           brand
-          statusBlock.padding(.top, 24)
+          statusBlock.padding(.top, 16)
           if showsProgress {
             progressBlock.padding(.top, 16).motionSwapTransition()
           }
           stageCard.padding(.top, 24)
           if let detailText {
             Text(detailText)
-              .font(.subheadline)
+              .font(.footnote)
               .foregroundStyle(ThemePalette.secondaryText)
               .fixedSize(horizontal: false, vertical: true)
               .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.top, 16)
+              .padding(.top, 12)
               .motionSwapTransition()
           }
           Spacer(minLength: 24)
@@ -45,7 +56,7 @@ struct EngineStartupView: View {
         .frame(maxWidth: Self.columnWidth)
         .frame(maxWidth: .infinity)
         .frame(minHeight: proxy.size.height)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, Self.sideMargin)
       }
       .scrollBounceBehavior(.basedOnSize)
     }
@@ -71,54 +82,91 @@ struct EngineStartupView: View {
 
   private var poseReduced: Bool { reduceMotion || reduceTransparency }
 
+  /// The mark as an app-icon tile: a 72 pt continuous-corner
+  /// square on Liquid Glass with the glyph centred and a
+  /// subtle inner highlight — no drop-shadow slab. Under
+  /// Reduce Transparency the tile is the solid grouped card.
   private var brand: some View {
     VStack(spacing: 16) {
-      Image("OpenCodeAppMark")
-        .resizable()
-        .scaledToFit()
-        .frame(width: 56, height: 56)
-        .background {
-          // One soft accent glow sweep behind the mark on
-          // appear, then rest: a breath, not a light show.
-          // Reduce Motion keeps the mark plain.
-          if !reduceMotion {
-            Circle()
-              .fill(
-                RadialGradient(
-                  colors: [ThemePalette.accent.opacity(0.28), .clear],
-                  center: .center,
-                  startRadius: 4,
-                  endRadius: 64
-                )
+      markTile
+        .frame(width: 72, height: 72)
+      .background {
+        // One soft accent glow sweep behind the tile on
+        // appear, then rest: a breath, not a light show.
+        // Reduce Motion keeps the tile plain.
+        if !reduceMotion {
+          Circle()
+            .fill(
+              RadialGradient(
+                colors: [ThemePalette.accent.opacity(0.32), .clear],
+                center: .center,
+                startRadius: 4,
+                endRadius: 72
               )
-              .frame(width: 128, height: 128)
-              .keyframeAnimator(initialValue: MarkGlow(), trigger: appeared) { content, glow in
-                content
-                  .scaleEffect(glow.scale)
-                  .opacity(glow.opacity)
-              } keyframes: { _ in
-                KeyframeTrack(\.scale) {
-                  CubicKeyframe(0.8, duration: 0.01)
-                  CubicKeyframe(1.15, duration: 1.1)
-                }
-                KeyframeTrack(\.opacity) {
-                  CubicKeyframe(0, duration: 0.01)
-                  CubicKeyframe(1, duration: 0.35)
-                  CubicKeyframe(0, duration: 0.75)
-                }
+            )
+            .frame(width: 144, height: 144)
+            .keyframeAnimator(initialValue: MarkGlow(), trigger: appeared) { content, glow in
+              content
+                .scaleEffect(glow.scale)
+                .opacity(glow.opacity)
+            } keyframes: { _ in
+              KeyframeTrack(\.scale) {
+                CubicKeyframe(0.8, duration: 0.01)
+                CubicKeyframe(1.15, duration: 1.1)
               }
-              .allowsHitTesting(false)
-              .accessibilityHidden(true)
-          }
+              KeyframeTrack(\.opacity) {
+                CubicKeyframe(0, duration: 0.01)
+                CubicKeyframe(1, duration: 0.35)
+                CubicKeyframe(0, duration: 0.75)
+              }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        .accessibilityHidden(true)
+      }
+      .accessibilityHidden(true)
       Text("OpenCode")
-        .font(.largeTitle.weight(.semibold))
+        .font(.title.weight(.bold))
         .foregroundStyle(ThemePalette.text)
         .accessibilityAddTraits(.isHeader)
     }
+    // Entrance: the tile arrives at the swap pose (scale
+    // 0.96, faded) and settles to identity; the rows below
+    // fade up on the stagger. Under Reduce Motion the whole
+    // column is simply present.
     .motionPose(appeared ? .identity : .swap, reduceMotion: poseReduced)
     .animation(Motion.swap.animation(reduceMotion: reduceMotion), value: appeared)
+  }
+
+  private var markTile: some View {
+    let tile = RoundedRectangle(cornerRadius: 16, style: .continuous)
+    let glyph = Image("OpenCodeAppMark")
+      .resizable()
+      .scaledToFit()
+      .frame(width: 40, height: 40)
+      .frame(width: 72, height: 72)
+    return Group {
+      if reduceTransparency {
+        glyph.background(tile.fill(ThemePalette.groupedCard))
+      } else {
+        glyph.openCodeGlass(in: tile)
+      }
+    }
+    .overlay {
+      // Inner highlight: a whisper of light from the top
+      // edge, the way a real app icon catches it.
+      tile.fill(
+        LinearGradient(
+          colors: [.white.opacity(colorScheme == .dark ? 0.10 : 0.35), .clear],
+          startPoint: .top,
+          endPoint: .center
+        )
+      )
+      .allowsHitTesting(false)
+    }
+    .overlay {
+      tile.strokeBorder(ThemePalette.border, lineWidth: 0.5)
+    }
   }
 
   private var isFailed: Bool {
@@ -133,7 +181,7 @@ struct EngineStartupView: View {
 
   /// The one status line: the engine's own words, or the failure
   /// headline. An install failure names the install; the reason
-  /// itself rides in the detail line under the stages.
+  /// itself rides in the footnote under the stages.
   private var statusLine: String {
     if isFailed {
       return engine.lastFailureWasInstall ? "Couldn’t install the system image" : "Couldn’t start"
@@ -144,7 +192,7 @@ struct EngineStartupView: View {
   private var statusBlock: some View {
     MotionSwap(statusLine) { line in
       Text(line)
-        .font(isFailed ? .body.weight(.semibold) : .body)
+        .font(isFailed ? .subheadline.weight(.semibold) : .subheadline)
         .foregroundStyle(isFailed ? ThemePalette.text : ThemePalette.secondaryText)
         .multilineTextAlignment(.center)
         .lineLimit(2)
@@ -158,7 +206,7 @@ struct EngineStartupView: View {
     .accessibilityAddTraits(.updatesFrequently)
   }
 
-  /// The supporting line under the stages: what an update means, or why
+  /// The footnote under the stages: what an update means, or why
   /// startup stopped. Nothing in the working states.
   private var detailText: String? {
     switch engine.phase {
@@ -207,12 +255,12 @@ struct EngineStartupView: View {
   /// Determinate once the engine reports a fraction; indeterminate until
   /// then, so the bar never invents progress.
   private var progressBlock: some View {
-    VStack(spacing: 6) {
+    VStack(spacing: 8) {
       progressBar
       if let progressDetail {
         Text(progressDetail)
           .font(.footnote)
-          .foregroundStyle(ThemePalette.tertiaryText)
+          .foregroundStyle(ThemePalette.secondaryText)
           .monospacedDigit()
           .contentTransition(.numericText())
           .animation(
@@ -256,7 +304,7 @@ struct EngineStartupView: View {
           }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 4)
+        .frame(height: 5)
         .motionSwapTransition()
       } else {
         ProgressView()
@@ -265,7 +313,7 @@ struct EngineStartupView: View {
           .motionSwapTransition()
       }
     }
-    .frame(height: 6)
+    .frame(height: 5)
     .frame(maxWidth: .infinity)
     .animation(
       reduceMotion ? Motion.reduced.animation(reduceMotion: true)
@@ -313,20 +361,32 @@ struct EngineStartupView: View {
     }
   }
 
-  /// Content, not a control: an opaque grouped surface, never glass.
+  /// The stages as an inset grouped list on a system
+  /// material: continuous 20 pt corners, hairline separators
+  /// inset to the titles, no shadow slab. Under Reduce
+  /// Transparency the material gives way to the solid
+  /// grouped card.
   private var stageCard: some View {
     VStack(spacing: 0) {
       stageRow("System image", state: imageState, index: 3)
-      Divider().padding(.leading, 52)
+      Divider().padding(.leading, 56)
       stageRow("Engine", state: engineState, index: 4)
-      Divider().padding(.leading, 52)
+      Divider().padding(.leading, 56)
       stageRow("Server", state: serverState, index: 5)
     }
-    .background(ThemePalette.groupedCard, in: .rect(cornerRadius: 16))
-    .overlay {
-      RoundedRectangle(cornerRadius: 16).strokeBorder(ThemePalette.border, lineWidth: 0.5)
+    .background {
+      if reduceTransparency {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+          .fill(ThemePalette.groupedCard)
+      } else {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+          .fill(.regularMaterial)
+      }
     }
-    .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.08), radius: 16, y: 6)
+    .overlay {
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .strokeBorder(ThemePalette.border, lineWidth: 0.5)
+    }
     // One decaying shake per failure (ShipSwift swShake, adapted
     // in StartupChangeEffects.swift): amplitude 6pt. Reduce
     // Motion never bumps the trigger, so the card rests.
@@ -341,10 +401,10 @@ struct EngineStartupView: View {
   private func stageRow(_ title: String, state: RowState, index: Int) -> some View {
     HStack(spacing: 12) {
       StageSymbolView(state: state, reduceMotion: reduceMotion)
-        .frame(width: 24, height: 24)
+        .frame(width: 28, height: 28)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
       Text(title)
-        .font(.body)
+        .font(.body.weight(.medium))
         .foregroundStyle(state == .pending ? ThemePalette.secondaryText : ThemePalette.text)
       Spacer(minLength: 8)
       Text(stateWord(state))
@@ -389,7 +449,7 @@ struct EngineStartupView: View {
             .transition(.opacity)
         } else {
           Image(systemName: symbolName)
-            .font(.title3)
+            .font(.system(size: 20))
             .foregroundStyle(symbolColor)
             .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace.downUp))
             .transition(.opacity)
@@ -428,11 +488,7 @@ struct EngineStartupView: View {
       case .updateAvailable:
         primaryAction("Update", identifier: "startup-update") { engine.updateTapped() }
           .motionSwapTransition()
-        HStack(spacing: 12) {
-          secondaryAction("Start", identifier: "startup-start") { engine.startAsIsTapped() }
-          logButton
-        }
-        .motionSwapTransition()
+        secondaryRow.motionSwapTransition()
       case .failed:
         primaryAction("Try Again", identifier: "startup-retry") { engine.retryTapped() }
           .motionSwapTransition()
@@ -443,11 +499,9 @@ struct EngineStartupView: View {
     }
     .frame(maxWidth: Self.columnWidth)
     .frame(maxWidth: .infinity)
-    .padding(.horizontal, 24)
+    .padding(.horizontal, Self.sideMargin)
     .padding(.top, 12)
     .padding(.bottom, 16)
-    .background(ThemePalette.groupedCanvas)
-    .overlay(alignment: .top) { Divider() }
     .opacity(appeared ? 1 : 0)
     .allowsHitTesting(appeared)
     .accessibilityHidden(!appeared)
@@ -455,15 +509,44 @@ struct EngineStartupView: View {
     .haptic(.tap, trigger: actionTapCount)
   }
 
+  /// Start and Log share the secondary row at equal width;
+  /// at accessibility text sizes they stack so neither label
+  /// squeezes.
+  private var secondaryRow: some View {
+    Group {
+      if dynamicTypeSize.isAccessibilitySize {
+        VStack(spacing: 12) {
+          secondaryAction("Start", identifier: "startup-start", fillsWidth: true) { engine.startAsIsTapped() }
+          secondaryAction("Log", identifier: "startup-log", fillsWidth: true) { showingLog = true }
+        }
+      } else {
+        HStack(spacing: 12) {
+          secondaryAction("Start", identifier: "startup-start", fillsWidth: true) { engine.startAsIsTapped() }
+          secondaryAction("Log", identifier: "startup-log", fillsWidth: true) { showingLog = true }
+        }
+      }
+    }
+  }
+
+  /// The primary action at Apple's standard height: a
+  /// glassProminent capsule 50 pt tall (a 34 pt label inside
+  /// the regular control size's insets), headline semibold,
+  /// full width within the margins. The regular size is set
+  /// inside the shared style so it wins over the style's
+  /// large default — the pattern `requestPermissionButtonShape`
+  /// uses. The label is a minimum height, so accessibility
+  /// text sizes grow the capsule instead of clipping.
   private func primaryAction(_ title: String, identifier: String, action: @escaping () -> Void) -> some View {
     Button {
       actionTapCount += 1
       action()
     } label: {
       Text(title)
-        .font(.headline)
+        .font(.headline.weight(.semibold))
         .frame(maxWidth: .infinity)
+        .frame(minHeight: 34)
     }
+    .controlSize(.regular)
     .openCodePrimaryButton()
     .tint(ThemePalette.sendButtonBackground)
     .foregroundStyle(ThemePalette.sendButtonForeground)
@@ -471,19 +554,23 @@ struct EngineStartupView: View {
     .accessibilityIdentifier(identifier)
   }
 
-  /// Secondary actions hug their content at normal height: a quiet
-  /// pill beside the primary action, never a full-width slab.
-  private func secondaryAction(_ title: String, identifier: String, action: @escaping () -> Void) -> some View {
+  /// A secondary action: a glass capsule 44 pt tall (a 28 pt
+  /// label inside the regular control size's insets),
+  /// subheadline semibold. `fillsWidth` stretches the capsule
+  /// to its share of the row; alone (Log while waiting) it
+  /// hugs its label, centred.
+  private func secondaryAction(_ title: String, identifier: String, fillsWidth: Bool = false, action: @escaping () -> Void) -> some View {
     Button {
       actionTapCount += 1
       action()
     } label: {
       Text(title)
         .font(.subheadline.weight(.semibold))
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .frame(minHeight: 44)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: fillsWidth ? .infinity : nil)
+        .frame(minHeight: 28)
     }
+    .controlSize(.regular)
     .openCodeSecondaryButton()
     .modifier(StartupPressEffect())
     .accessibilityIdentifier(identifier)
@@ -491,6 +578,7 @@ struct EngineStartupView: View {
 
   private var logButton: some View {
     secondaryAction("Log", identifier: "startup-log") { showingLog = true }
+      .frame(maxWidth: .infinity)
   }
 
   // MARK: - Log

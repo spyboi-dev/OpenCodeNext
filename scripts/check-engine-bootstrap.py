@@ -4,13 +4,16 @@
 Extracts every bootstrap shell payload from the ObjC string
 literals (phase 1 lines in order, the post-serve script, the
 diagnostics script, the terminal script), parses each with
-bash -n, and asserts the phase 1 typed payload stays small:
-at most 2048 bytes total, grouped to at most 512 bytes per
-prompt-awaited group, with the password export bracketed by
-stty -echo / stty echo in one group. Phase 1 outgrew the
-console input path once (f114063: ~3 KB typed, bytes dropped
-while the shell blocked, serve launch lost); this check makes
-that regression fail the build instead of reaching a device.
+bash -n, and asserts the phase 1 typed payload stays tiny:
+under 256 bytes total, with the password export bracketed by
+stty -echo / stty echo in one group. All boot logic lives in
+the guest image (/usr/local/bin/opencode-boot.sh); phase 1 is
+one short invocation of it. Typed multi-line scripts lost
+whole groups on the serial console twice (f114063: ~3 KB
+typed, bytes dropped while the shell blocked; 2026-12-06:
+prompt-awaited groups still swallowed the serve launch);
+this check makes that regression fail the build instead of
+reaching a device.
 """
 
 import re
@@ -79,9 +82,13 @@ def main() -> None:
 
     total = len(phase1_payload.encode())
     print(f"phase1 typed payload: {total} bytes, {len(phase1)} lines")
-    if total > 2048:
-        print(f"FAIL: phase1 payload is {total} bytes, over the 2048 byte budget")
+    if total >= 256:
+        print(f"FAIL: phase1 payload is {total} bytes, at or over the 256 byte budget (boot logic belongs in opencode-boot.sh)")
         sys.exit(1)
+    if "/usr/local/bin/opencode-boot.sh" not in phase1_payload:
+        print("FAIL: phase1 does not invoke /usr/local/bin/opencode-boot.sh")
+        sys.exit(1)
+    print("OK phase1 invokes the in-image boot script")
 
     groups: list[str] = []
     current = ""

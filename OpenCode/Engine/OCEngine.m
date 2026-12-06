@@ -109,6 +109,10 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // rebind, re-probe, verdict) is running, so a fast
 // background/foreground cycle cannot stack two recoveries.
 @property (nonatomic, assign) BOOL foregroundRecoveryInFlight;
+// YES when a foreground return landed mid-boot: the probe
+// and bridge rebind wait until the boot reaches Running (or
+// fails on its own) instead of stopping a boot in flight.
+@property (nonatomic, assign) BOOL foregroundProbeDeferred;
 @property (nonatomic, assign) BOOL lastProbeOK;
 @property (nonatomic, assign) BOOL serverProbeEverOK;
 @property (nonatomic, strong, nullable) NSString *lastProbeError;
@@ -1125,6 +1129,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.terminalBootstrapSent = NO;
     self.terminalStarting = NO;
     self.healthProbeInFlight = NO;
+    self.foregroundProbeDeferred = NO;
     self.lastProbeOK = NO;
     self.serverProbeEverOK = NO;
     self.lastProbeError = nil;
@@ -1260,9 +1265,9 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // prompt serial at send time is the baseline: any later
 // prompt means the shell consumed input and is ready again.
 // A 3 s timeout advances anyway, so a dropped console chunk
-// cannot stall the boot. The last group ends in the curl wait
-// loop, which blocks until the server answers; no group
-// follows it, so nothing waits on its prompt.
+// cannot stall the boot. Phase 1 is a single group now (the
+// boot-script invocation); the grouping stays as the guard
+// that keeps any future line from outgrowing the console.
 - (void)sendNextPhase1Group {
     if (self.phase1Generation != self.serveGeneration) return;
     if (self.state == OCEngineStateStopped) return;
@@ -1327,7 +1332,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
             return;
         }
         strongSelf.serveRecoverySent = YES;
-        [strongSelf appendEngineLog:@"Serve recovery: no server listening marker, asking the guest for the serve log"];
+        [strongSelf appendEngineLog:@"Serve recovery: no server listening marker, asking the guest for the boot and serve logs"];
+        [[OCKernGlue shared] sendConsoleText:@"tail -n 50 /tmp/opencode-boot.log\n"];
         [[OCKernGlue shared] sendConsoleText:@"cat /tmp/opencode-serve.log\n"];
         [[OCKernGlue shared] sendConsoleText:@"ss -ltn\n"];
     });
@@ -1356,94 +1362,41 @@ static NSString *OCEngineStripANSI(NSString *line) {
     return groups;
 }
 
-// Phase 1: the smallest typed script that starts the server.
-// Typed at the autologin shell (serial console ttyS0) after
-// the shell prompt ("termx@iphone"); typing before the prompt
-// eats the script as login attempts (dceea4c). Node and
-// OpenCode are baked into the guest image, so this only
-// CHECKS them (a missing binary is an ERROR line, never a
-// download). Everything that can wait until the server is
-// healthy — the tools check, the socat tuning swap, app.py,
-// the PERF probes — lives in postServeBootstrap, delivered
-// as a file. Phase 1 stays near the last device-proven size
-// (~1.6 KB typed, 890ae96): the 761a293 form grew to ~3 KB
-// with the tuning lines inline, and the console input path
-// dropped bytes while the shell blocked (f114063). CI
-// asserts this payload stays at most 2048 bytes and parses
-// with bash -n (scripts/check-engine-bootstrap.py).
+// Phase 1: one short typed invocation. All boot logic —
+// home migration, config migration, the service config, the
+// serve launch and its listening check — lives in the guest
+// image at /usr/local/bin/opencode-boot.sh (fixture-tested
+// at image build). Typed multi-line scripts lose whole
+// groups on the serial console while the shell is busy with
+// a slow line: device logs 2026-12-06 show the mkdir/config
+// group and the serve launch swallowed, so the server never
+// started. Prompt-awaited grouping did not save it; a
+// single short line has nothing to lose. Typed at the
+// autologin shell (serial console ttyS0) after the shell
+// prompt ("termx@iphone"); typing before the prompt eats
+// the script as login attempts (dceea4c). Everything that
+// can wait until the server is healthy — the tools check,
+// the socat tuning swap, app.py, the PERF probes — lives in
+// postServeBootstrap, delivered as a file. CI asserts this
+// payload stays under 256 bytes and parses with bash -n
+// (scripts/check-engine-bootstrap.py).
 //
 // Password: typed with echo off (`stty -echo` first), so the
 // tty never echoes it back into the console transcript the
 // app logs. The password is 32 hex chars, so it cannot break
-// the quoting.
+// the quoting. The boot script reads it from the exported
+// variable; the literal never lands in the transcript again.
 - (NSArray<NSString *> *)phase1Lines {
     NSString *pw = [[OCSettings shared] ensureServerPassword];
     NSString *quotedPw = [pw stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
-    // Server speed tuning, verified against the pinned 2.3.0
-    // binary/source (env names and config keys read from the
-    // shipped binary, not guessed): no update checks, no
-    // periodic models-catalog refresh (the bundled snapshot and
-    // KV cache still supply the model list), no sharing, no
-    // formatters, no LSP config work, no warming, watcher
-    // ignores for heavy dirs. Snapshots stay enabled: the
-    // chat's Changes/Revert depends on them. Filewatcher stays
-    // enabled: project file changes must keep flowing. The
-    // config rides OPENCODE_CONFIG_CONTENT so a user
-    // opencode.json in the guest is never overwritten.
-    // The server is the engine: it starts backgrounded, and
-    // the curl wait loop proves it answers in the guest; the
-    // "server listening" echo keeps the marker in guest.log.
-    // The password reaches curl only as
-    // $OPENCODE_SERVER_PASSWORD, so the literal never lands in
-    // the console transcript. Serve runs in --service mode so
-    // clients find OUR server through the service registration
-    // instead of spawning a sidecar; the service config is
-    // pre-written with the same Keychain password the native
-    // UI uses, or serve --service would generate a random one
-    // and lock the native UI out. Hostname 127.0.0.1: every
-    // consumer (vsock bridge, TUI, curl loop) reaches the
-    // server on loopback.
     return @[
-        @"echo OC-BOOTSTRAP-START\n",
-        // Home migration (compat): overlays from the pre-rename
-        // image carry the old home directory with the server's
-        // state and the user's files. Move its contents into the
-        // current home once, then leave a symlink at the old path
-        // so old sessions' stored paths keep resolving. Runs
-        // before serve starts; a failure logs by name and serve
-        // still starts. Idempotent: the symlink (or no old home)
-        // makes later boots log "nothing to move".
-        @"if [ -d /home/termux ] && [ ! -L /home/termux ]; then sudo cp -a /home/termux/. /home/termx/ && sudo rm -rf /home/termux && sudo ln -s /home/termx /home/termux && echo \"Home migration: moved /home/termux contents to /home/termx\" || echo \"Home migration failed\"; else echo \"Home migration: nothing to move\"; fi\n",
-        // Config migration: serve runs as root with HOME=/root,
-        // so OpenCode's config, data, and state live under
-        // /root. Move the termx copies there once (provider
-        // auth and sessions move with them), then symlink the
-        // termx paths back so a termx-shell `opencode` sees the
-        // same config. /root becomes traversable (711) so the
-        // symlinks resolve for termx. Idempotent: a symlink or
-        // an absent source skips. Failure logs and serve still
-        // starts.
-        @"sudo mkdir -p /root/.config/opencode /root/.local/share/opencode /root/.local/state/opencode; sudo chmod 711 /root\n",
-        @"for d in .config/opencode .local/share/opencode .local/state/opencode; do s=/home/termx/$d; r=/root/$d; if [ -d $s ] && [ ! -L $s ]; then if [ -e $r ] && [ -n \"$(ls -A $r)\" ]; then sudo cp -a $s/. $r/ && sudo rm -rf $s; else sudo rm -rf $r && sudo mv $s $r; fi && sudo ln -s $r $s && echo \"Config migration: $d\" || echo \"Config migration failed $d\"; elif [ ! -e $s ]; then mkdir -p $(dirname $s) && ln -s $r $s; fi; done\n",
         @"stty -echo\n",
         [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
         @"stty echo\n",
-        @"export OPENCODE_DISABLE_AUTOUPDATE=1\n",
-        @"export OPENCODE_DISABLE_MODELS_FETCH=1\n",
-        @"export OPENCODE_CONFIG_CONTENT='{\"update\":\"disable\",\"share\":\"disabled\",\"formatter\":false,\"lsp\":false,\"warming\":false,\"watcher\":{\"ignore\":[\"node_modules\",\".git\",\"dist\",\"build\",\"target\",\".next\",\".cache\",\"__pycache__\",\".venv\",\"venv\"]}}'\n",
-        @"echo \"PROGRESS 90 Starting server\"\n",
-        // The service config lives with the root config now;
-        // sudo tee writes it without the password ever being
-        // typed literally (it rides the shell variable).
-        @"printf '{\"password\":\"%s\"}' \"$OPENCODE_SERVER_PASSWORD\" | sudo tee /root/.config/opencode/service.json >/dev/null\n",
-        @"sudo chmod 600 /root/.config/opencode/service.json\n",
-        // Serve runs as root from the termx home directory:
-        // full file access for the agent, projects still under
-        // /home/termx. sudo strips the environment, so every
-        // tuning variable is passed explicitly.
-        @"nohup sudo env HOME=/root OPENCODE_SERVER_PASSWORD=\"$OPENCODE_SERVER_PASSWORD\" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_CONFIG_CONTENT=\"$OPENCODE_CONFIG_CONTENT\" opencode serve --service --port 4096 --hostname 127.0.0.1 >/tmp/opencode-serve.log 2>&1 &\n",
-        @"for i in $(seq 60); do if curl -fs -u \"opencode:$OPENCODE_SERVER_PASSWORD\" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then echo \"server listening\"; break; fi; sleep 2; done\n",
-        @"ss -ltn 2>/dev/null | grep -q ':4096' && echo \"Server on 4096 confirmed\" || echo \"ERROR Server did not start\"\n",
+        // An image without the boot script (pre-r2) names the
+        // cause instead of failing silently: the update flow
+        // installs the current image, whose script this is.
+        @"[ -x /usr/local/bin/opencode-boot.sh ] && /usr/local/bin/opencode-boot.sh || echo \"ERROR boot script missing (update the system image)\"\n",
     ];
 }
 
@@ -1856,6 +1809,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.terminalBootstrapSent = NO;
     self.terminalStarting = NO;
     self.healthProbeInFlight = NO;
+    self.foregroundProbeDeferred = NO;
     self.lastProbeOK = NO;
     self.serverProbeEverOK = NO;
     self.lastProbeError = nil;
@@ -1885,6 +1839,18 @@ static NSString *OCEngineStripANSI(NSString *line) {
 #ifdef OC_KERNARIUM_LINKED
     if (self.state != OCEngineStateRunning && self.state != OCEngineStateStarting) {
         [self appendEngineLog:[NSString stringWithFormat:@"Foreground: engine not running (state %@) — the restart path owns recovery", self.stateDescription]];
+        return;
+    }
+    if (self.state == OCEngineStateStarting) {
+        // A boot in flight is not a dead server: the probe
+        // would fail by definition, and the restart verdict
+        // would stop the boot it meant to save (device log
+        // 2026-12-06: foreground at "Guest init running"
+        // restarted the engine and the boot died). Record
+        // the intent; the probe and bridge rebind run when
+        // the boot reaches Running.
+        self.foregroundProbeDeferred = YES;
+        [self appendEngineLog:@"Foreground: boot in flight — deferring probe/restart"];
         return;
     }
     if (self.foregroundRecoveryInFlight) return;
@@ -2012,6 +1978,15 @@ static NSString *OCEngineStripANSI(NSString *line) {
                     // (maybePresentTabs gates on Running) and the
                     // user is stuck on "Starting…".
                     if (strongSelf.state != OCEngineStateRunning) [strongSelf setState:OCEngineStateRunning];
+                    // A foreground return that landed mid-boot
+                    // deferred its probe and bridge rebind to
+                    // now: the boot reached Running, so run
+                    // the deferred recovery once.
+                    if (strongSelf.foregroundProbeDeferred) {
+                        strongSelf.foregroundProbeDeferred = NO;
+                        [strongSelf appendEngineLog:@"Foreground: boot reached running — running the deferred probe"];
+                        [strongSelf handleForegroundReturn];
+                    }
                 }
                 return;
             }

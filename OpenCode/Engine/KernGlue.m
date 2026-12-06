@@ -119,6 +119,21 @@ static NSString *OCGuestStorageWord(uint32_t storage) {
     }
 }
 
+// Words for a run() result: the negated uml_emulator errors
+// and the runtime's own results, so the log reads instead of
+// numbering.
+static NSString *OCRunResultWord(int result) {
+    switch (result) {
+        case -1: return @"INVALID_ARGUMENT";
+        case -2: return @"OUT_OF_MEMORY";
+        case -3: return @"UNSUPPORTED";
+        case -4: return @"RUNTIME_ERROR";
+        case KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED: return @"MEMORY_REFUSED";
+        case KERNARIUM_RUNTIME_RESULT_RESTART_LOOP: return @"RESTART_LOOP";
+        default: return @"?";
+    }
+}
+
 static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     switch (suspension) {
         case KERNARIUM_RUNTIME_GUEST_SUSPENSION_NOT_ASKED: return @"not-asked";
@@ -160,9 +175,24 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // drain a newer boot's waiters.
     NSUInteger _runGeneration;
     NSUInteger _pendingBootGeneration;
-    // YES once the current run reached the login prompt: the
-    // automatic boot retry applies only to runs that never did.
+    // YES once the current run reached the login prompt.
     BOOL _reachedLoginThisRun;
+    // How the last run() ended, set on the run thread before
+    // it signals exit: 0 none yet, 1 clean guest power-off,
+    // 2 host stop, 3 memory refused (nothing started), 4
+    // failure. Only a clean power-off releases the runtime
+    // for another in-process run; a host stop or failure
+    // spends the process (run() then returns
+    // -UML_EMULATOR_UNSUPPORTED forever), so _processSpent
+    // gates every later boot with a named relaunch reason
+    // instead of a -3 retry loop.
+    _Atomic(NSInteger) _lastRunEndKind;
+    _Atomic(BOOL) _processSpent;
+    // Guest memory for the next boot: kGuestMemoryMiB, lowered
+    // once after a memory refusal (the runtime's guidance:
+    // lower the size and try again).
+    uint32_t _bootMemoryMiB;
+    BOOL _memoryRetryUsed;
     // YES from stopGuest until the stop completes on the lifecycle
     // queue: a boot requested meanwhile queues behind it.
     BOOL _stopping;
@@ -223,6 +253,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         // for a quiesce in flight, and a boot must wait for a stop.
         _lifecycleQueue = dispatch_queue_create("dev.spyboy.opencode.lifecycle", DISPATCH_QUEUE_SERIAL);
         _quiesced = NO;
+        _bootMemoryMiB = kGuestMemoryMiB;
         // The runtime framework is deliberately NOT loaded here.
         // dlopen runs the framework's static initializers, and one
         // that dies under LiveContainer would kill the launch before
@@ -564,6 +595,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // stop or quiesce in flight.
     _booting = YES;
     _bootAttempt = 0;
+    _memoryRetryUsed = NO;
     __weak typeof(self) weakSelf = self;
     dispatch_async(_lifecycleQueue, ^{
         typeof(self) strongSelf = weakSelf;
@@ -572,6 +604,16 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
 }
 
 - (void)bootOnLifecycleQueue {
+    // A spent process cannot run another guest: only a clean
+    // guest power-off releases the runtime, and every run()
+    // after a host stop or failure returns
+    // -UML_EMULATOR_UNSUPPORTED. Refuse by name instead of
+    // looping on -3.
+    if (_processSpent) {
+        [[OCEngine shared] appendEngineLogSync:@"Boot refused: the previous run did not end in a clean power-off, so this process cannot run the guest again — relaunch required"];
+        [self finishBootWithSuccess:NO error:GlueError(11, @"The engine needs the app relaunched to start again")];
+        return;
+    }
     // No run() while a previous run thread is alive: the runtime
     // still holds the previous session until run() returns, and a
     // second run() against it fails instantly (-4 — the
@@ -663,13 +705,13 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     budget.struct_size = (uint32_t)sizeof(budget);
     uint32_t guestCPUs = OCGuestCPUCount();
     if (_api->plan_gpu_budget) {
-        _api->plan_gpu_budget(kGuestMemoryMiB, guestCPUs, 0, 0, 0, &budget);
+        _api->plan_gpu_budget(_bootMemoryMiB, guestCPUs, 0, 0, 0, &budget);
         if (budget.short_of_floor) {
             [[OCEngine shared] appendEngineLogSync:@"Warning: low memory headroom for the guest — booting anyway"];
         }
     }
     [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest resources: memoryMiB=%u vCPUs=%u budgetAvailable=%llu engineBytes=%llu shortOfFloor=%d",
-        kGuestMemoryMiB, guestCPUs,
+        _bootMemoryMiB, guestCPUs,
         (unsigned long long)budget.available_bytes,
         (unsigned long long)budget.engine_bytes,
         budget.short_of_floor ? 1 : 0]];
@@ -702,7 +744,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     _boot.width = (uint32_t)(view.bounds.size.width * scale);
     _boot.height = (uint32_t)(view.bounds.size.height * scale);
     _boot.dots_per_inch = 160;
-    _boot.guest_memory_mib = kGuestMemoryMiB;
+    _boot.guest_memory_mib = _bootMemoryMiB;
     _boot.guest_processor_count = guestCPUs;
     _boot.rootfs_path = _rootfsPath.UTF8String;
     _boot.overlay_path = _overlayPath.UTF8String;
@@ -716,6 +758,19 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         [self stopBridges];
         [self finishBootWithSuccess:NO error:GlueError(9, preflightReason ?: @"Boot refused: a guest path failed the pre-flight check")];
         return;
+    }
+    // Name the exact boot configuration run() is about to
+    // receive, so a refusal is self-diagnosing from the log:
+    // sizes and the fingerprint hash, never a re-hash here.
+    {
+        struct stat rootfsStat, overlayStat;
+        long long rootfsBytes = stat(_boot.rootfs_path, &rootfsStat) == 0 ? (long long)rootfsStat.st_size : -1;
+        long long overlayBytes = stat(_boot.overlay_path, &overlayStat) == 0 ? (long long)overlayStat.st_size : -1;
+        NSString *rootfsHash = [OCGuestInstall installedImageVerifiedHashAt:_rootfsPath] ?: @"unrecorded";
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Boot config: memoryMiB=%u vCPUs=%u display=%ux%u@%u useJIT=%u rootfsBytes=%lld rootfsSHA256=%@ overlayBytes=%lld",
+            _boot.guest_memory_mib, _boot.guest_processor_count,
+            _boot.width, _boot.height, _boot.dots_per_inch, _boot.use_jit,
+            rootfsBytes, rootfsHash, overlayBytes]];
     }
     // The boot struct's C strings must stay valid until run()
     // returns, on the run's own thread: copy them into buffers this
@@ -766,6 +821,22 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) { dispatch_semaphore_signal(runDone); return; }
         int result = strongSelf->_api->run(view, &strongSelf->_boot);
+        // Record how the run ended before anything waits on
+        // it: only a clean power-off (result 0) releases the
+        // runtime for another in-process run. A memory
+        // refusal started nothing, so it spends nothing.
+        if (result == 0) {
+            strongSelf->_lastRunEndKind = 1;
+        } else if (result == KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED) {
+            strongSelf->_lastRunEndKind = 3;
+        } else if (strongSelf->_hostRequestedStop || strongSelf->_stopping) {
+            strongSelf->_lastRunEndKind = 2;
+        } else {
+            strongSelf->_lastRunEndKind = 4;
+        }
+        if (strongSelf->_lastRunEndKind == 2 || strongSelf->_lastRunEndKind == 4) {
+            strongSelf->_processSpent = YES;
+        }
         free((void *)strongSelf->_boot.rootfs_path);
         free((void *)strongSelf->_boot.overlay_path);
         free((void *)strongSelf->_boot.session_record_path);
@@ -788,8 +859,9 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
 
 // Runs on _lifecycleQueue after run() returns and the run thread
 // has exited: names the end, finishes the pending boot when this
-// run is still the pending one, and runs the one bounded boot
-// retry for a runtime-error failure before the login prompt.
+// run is still the pending one, and runs the one bounded retry
+// a memory refusal allows (lowered guest size). A run failure
+// spends the process, so it never retries.
 - (void)classifyRunEnd:(int)result generation:(NSUInteger)generation reachedLogin:(BOOL)reachedLogin {
     BOOL isPendingBoot = (_booting && generation == _pendingBootGeneration);
     if (result == 0) {
@@ -808,18 +880,20 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(6, @"Guest stopped")];
         return;
     }
-    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest run failed (%d) — see Boot paths above for the paths passed", result]];
-    // One automatic retry after full teardown (bridges stopped,
-    // run thread exited — both done before this runs): a runtime
-    // still holding the previous session refuses run() instantly
-    // with -4, and the retry is the boot that session's teardown
-    // now allows. Only for a run that never reached the login
-    // prompt; a guest that died mid-run is the health restart's
-    // job. Never loops: _bootAttempt caps it at one.
-    BOOL retryable = (result >= -4 && result <= -1) && !reachedLogin && _bootAttempt == 0 && isPendingBoot;
-    if (retryable) {
-        _bootAttempt = 1;
-        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Boot attempt 1 failed (%d); retrying after teardown", result]];
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest run failed (%d %@) — see Boot config above for the configuration passed", result, OCRunResultWord(result)]];
+    // No retry after a run failure: the run spent this
+    // process (only a clean power-off releases the runtime),
+    // so another run() would return -3 forever. The one
+    // retryable end is a memory refusal, where nothing
+    // started: lower the guest size once and try again, per
+    // the runtime's guidance. Pre-run failures (install,
+    // pre-flight) never reach run() and keep their own
+    // recovery in OCEngine.
+    if (result == KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED && isPendingBoot && !_memoryRetryUsed) {
+        _memoryRetryUsed = YES;
+        uint32_t lowered = _bootMemoryMiB > 768 ? 768 : _bootMemoryMiB / 2;
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Boot refused for memory at %u MiB; retrying once at %u MiB", _bootMemoryMiB, lowered]];
+        _bootMemoryMiB = lowered;
         [self logPreviousSessionEndState];
         _lifecycleBusy = YES;
         __weak typeof(self) weakSelf = self;
@@ -830,7 +904,12 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         _lifecycleBusy = NO;
         return;
     }
-    if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(7, [NSString stringWithFormat:@"Guest run failed (%d)", result])];
+    if (isPendingBoot) {
+        NSString *message = _processSpent
+            ? @"The engine needs the app relaunched to start again"
+            : [NSString stringWithFormat:@"Guest run failed (%d)", result];
+        [self finishBootWithSuccess:NO error:GlueError(7, message)];
+    }
 }
 
 // Read session.json (the runtime records how the guest's session
@@ -1008,16 +1087,43 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
                 settle.struct_size = (uint32_t)sizeof(settle);
                 (void)strongSelf->_api->sync(&settle);
             }
-            if (strongSelf->_api->request_stop) strongSelf->_api->request_stop();
-            [[OCEngine shared] appendEngineLogSync:@"Stop: request_stop issued — waiting for the run thread to exit"];
-            // Only a clean power-off releases the runtime for
-            // another in-process run at once; a host stop must
-            // wait for run() to return before the guest counts as
-            // bootable again.
-            BOOL exited = [strongSelf waitForRunThreadExitWithTimeout:10 label:@"Stop"];
-            [[OCEngine shared] appendEngineLogSync:exited
-                ? @"Stop: run thread exited — guest is bootable again"
-                : @"Stop: run thread did not exit in 10 s — a boot now would race the previous session"];
+            // Clean power-off first: only a guest power-off
+            // releases the runtime for another in-process
+            // run. A host stop (request_stop) spends the
+            // process — every later run() returns
+            // -UML_EMULATOR_UNSUPPORTED — so it is the
+            // fallback, not the stop. The console shell is
+            // idle at its prompt once booted; mid-boot there
+            // is no shell to ask, so request_stop goes first.
+            BOOL exited = NO;
+            if (strongSelf->_booted) {
+                // A quiesced guest cannot run the poweroff
+                // command until it resumes; wake it first so
+                // the clean path stays available.
+                if (strongSelf->_quiesced && strongSelf->_api->resume) {
+                    [[OCEngine shared] appendEngineLogSync:@"Stop: resuming the quiesced guest so it can power off cleanly"];
+                    strongSelf->_api->resume();
+                    strongSelf->_quiesced = NO;
+                }
+                [strongSelf sendConsoleText:@"sudo poweroff\n"];
+                [[OCEngine shared] appendEngineLogSync:@"Stop: asked the guest to power off — waiting for run() to return"];
+                exited = [strongSelf waitForRunThreadExitWithTimeout:15 label:@"Stop"];
+                if (!exited) {
+                    [[OCEngine shared] appendEngineLogSync:@"Stop: guest did not power off in 15 s — falling back to request_stop"];
+                }
+            }
+            if (!exited && strongSelf->_running) {
+                if (strongSelf->_api->request_stop) strongSelf->_api->request_stop();
+                [[OCEngine shared] appendEngineLogSync:@"Stop: request_stop issued — waiting for the run thread to exit"];
+                exited = [strongSelf waitForRunThreadExitWithTimeout:10 label:@"Stop"];
+            }
+            if (exited && strongSelf->_lastRunEndKind == 1) {
+                [[OCEngine shared] appendEngineLogSync:@"Stop: guest powered off cleanly — bootable again"];
+            } else if (exited) {
+                [[OCEngine shared] appendEngineLogSync:@"Stop: run ended without a clean power-off — the engine needs the app relaunched to start again"];
+            } else {
+                [[OCEngine shared] appendEngineLogSync:@"Stop: run thread did not exit — a boot now would race the previous session"];
+            }
         }
         [strongSelf stopBridges];
         strongSelf->_quiesced = NO;
