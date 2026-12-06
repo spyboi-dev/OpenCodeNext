@@ -4,18 +4,18 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 
-// Release t2 carries boot.sh and tools.tar.xz. t1 stays
+// Release t3 carries boot.sh and tools.tar.xz. t1/t2 stay
 // published untouched: build 96e29b7 pins the t1 boot
 // script's hash, and replacing that asset would break its
 // script-update path. The bundle bytes are identical in
 // both releases (same SHA-256); only the boot script
 // changed (host-push receive + network wait).
-NSString *const kOCBootScriptSHA256 = @"bf911688b4f0fd6801166a43cb1f2fcd9a578cd2fa48c162820236a5ef6c58b1";
-const long long kOCBootScriptSize = 18463;
+NSString *const kOCBootScriptSHA256 = @"e84b426d1b2028541829283a8cc80ba4147830e855c2bb1ec82ab78390d99550";
+const long long kOCBootScriptSize = 19780;
 NSString *const kOCToolBundleSHA256 = @"06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece";
 const long long kOCToolBundleSize = 121046012;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t2";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t3";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {

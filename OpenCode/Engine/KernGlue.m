@@ -1218,47 +1218,125 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
 }
 
 // One push attempt: connect vsock 5999, send the 2-byte
-// guest TCP port, and probe for the bridge's refusal.
-// tx-vsock-bridge closes the vsock stream at once when
-// the guest TCP connect fails, and the file receiver
-// never sends bytes back, so an immediate EOF means
-// "receiver not listening yet" and silence means the
-// guest accepted. Returns a connected fd ready for the
-// file bytes, or -1 with *refused set when the guest
-// side refused (retryable) vs a hard failure.
-- (int)connectGuestTCPPort:(uint16_t)port refused:(BOOL *)refused {
-    *refused = NO;
+// guest TCP port, stream the file, half-close, and read
+// the receiver's verdict. The receiver (phase 1's perl
+// loop for boot.sh, the boot script's for the bundle)
+// accepts in a loop, hash-checks each received file, and
+// replies "OK" only when the hash matches; anything else
+// ("BAD", EOF, silence) fails the attempt and the caller
+// retries. Success therefore means the guest verified
+// the bytes — never merely that the host wrote them.
+// The 1c345aa probe (300 ms of silence = accepted) could
+// write a whole file into a bridge stream whose guest
+// connect was refused a moment later, report success,
+// and leave the guest's one-connection receiver waiting
+// forever. Returns YES only on an OK verdict.
+- (BOOL)pushAttemptAtPath:(NSString *)path
+          toGuestTCPPort:(uint16_t)port
+                   total:(long long)total
+                 attempt:(long)attempt
+                progress:(void (^)(long long, long long, long))progress
+                   error:(NSString **)errorOut {
     int fd = _api->connect_vsock(5999, 2000);
     if (fd < 0) {
-        *refused = YES;
-        return -1;
+        *errorOut = @"the guest bridge refused the connection";
+        return NO;
     }
     uint8_t header[2] = { (uint8_t)(port >> 8), (uint8_t)(port & 0xff) };
-    ssize_t sent = write(fd, header, 2);
-    if (sent != 2) {
+    if (write(fd, header, 2) != 2) {
         close(fd);
-        *refused = YES;
-        return -1;
+        *errorOut = @"the guest bridge closed during connect";
+        return NO;
     }
-    struct pollfd pfd = { .fd = fd, .events = POLLIN };
-    int ready = poll(&pfd, 1, 300);
-    if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
-        char probe;
-        ssize_t n = read(fd, &probe, 1);
-        if (n <= 0) {
-            close(fd);
-            *refused = YES;
-            return -1;
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!file) {
+        close(fd);
+        *errorOut = @"the file to send is missing";
+        return NO;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    long long sentTotal = 0;
+    NSDate *lastByteAt = [NSDate date];
+    BOOL failed = NO;
+    NSString *failure = nil;
+    while (!failed) {
+        @autoreleasepool {
+            NSData *chunk = [file readDataOfLength:65536];
+            if (chunk.length == 0) break;
+            const uint8_t *bytes = chunk.bytes;
+            NSUInteger offset = 0;
+            while (offset < chunk.length) {
+                if ([[NSDate date] timeIntervalSinceDate:lastByteAt] > 15) {
+                    failed = YES;
+                    failure = @"the transfer stalled";
+                    break;
+                }
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+                int ready = poll(&pfd, 1, 5000);
+                if (ready < 0 && errno == EINTR) continue;
+                if (ready <= 0) continue;
+                ssize_t n = write(fd, bytes + offset, chunk.length - offset);
+                if (n > 0) {
+                    offset += (NSUInteger)n;
+                    sentTotal += n;
+                    lastByteAt = [NSDate date];
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    continue;
+                } else {
+                    failed = YES;
+                    failure = @"the transfer to the guest failed";
+                    break;
+                }
+            }
+            if (progress && !failed) progress(sentTotal, total, attempt);
         }
-        // The receiver never sends; a byte here is a
-        // protocol surprise, but the stream is live.
     }
-    return fd;
+    [file closeFile];
+    if (failed) {
+        close(fd);
+        *errorOut = failure ?: @"the transfer to the guest failed";
+        return NO;
+    }
+    // Half-close: the receiver sees EOF, hash-checks the
+    // file, and replies on the same stream.
+    shutdown(fd, SHUT_WR);
+    NSMutableData *reply = [NSMutableData data];
+    NSDate *replyDeadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    while ([[NSDate date] compare:replyDeadline] == NSOrderedAscending) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int ready = poll(&pfd, 1, 1000);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) continue;
+        char buf[256];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            [reply appendBytes:buf length:(NSUInteger)n];
+            NSString *text = [[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding];
+            if ([text hasPrefix:@"OK"]) {
+                close(fd);
+                return YES;
+            }
+            if ([text hasPrefix:@"BAD"]) {
+                close(fd);
+                *errorOut = @"the guest received a damaged copy";
+                return NO;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+    close(fd);
+    *errorOut = @"the guest didn't confirm the tools";
+    return NO;
 }
 
 - (void)pushFileAtPath:(NSString *)path
      toGuestTCPPort:(uint16_t)port
-           progress:(void (^)(long long, long long))progress
+           progress:(void (^)(long long, long long, long))progress
          completion:(void (^)(BOOL, NSString * _Nullable))completion {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1270,9 +1348,8 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
             finish(NO, @"the guest bridge is not available");
             return;
         }
-        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
         NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-        if (!file || !attrs) {
+        if (!attrs) {
             finish(NO, @"the file to send is missing");
             return;
         }
@@ -1280,79 +1357,33 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         NSString *name = path.lastPathComponent;
         [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ %lld bytes to guest port %u", name, total, port]];
         NSDate *started = [NSDate date];
-
-        int fd = -1;
-        NSDate *connectDeadline = [NSDate dateWithTimeIntervalSinceNow:60];
-        while ([[NSDate date] compare:connectDeadline] == NSOrderedAscending) {
-            BOOL refused = NO;
-            fd = [strongSelf connectGuestTCPPort:port refused:&refused];
-            if (fd >= 0) break;
-            if (!refused) break;
-            [NSThread sleepForTimeInterval:1.0];
-        }
-        if (fd < 0) {
-            [file closeFile];
-            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ — guest receiver on port %u never accepted", name, port]];
-            finish(NO, @"the guest didn't accept the tools");
-            return;
-        }
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-        long long sentTotal = 0;
-        BOOL failed = NO;
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:300];
-        while (!failed) {
-            @autoreleasepool {
-                NSData *chunk = [file readDataOfLength:65536];
-                if (chunk.length == 0) break;
-                const uint8_t *bytes = chunk.bytes;
-                NSUInteger offset = 0;
-                while (offset < chunk.length) {
-                    if ([[NSDate date] compare:deadline] != NSOrderedAscending) { failed = YES; break; }
-                    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-                    int ready = poll(&pfd, 1, 10000);
-                    if (ready <= 0) { failed = YES; break; }
-                    ssize_t n = write(fd, bytes + offset, chunk.length - offset);
-                    if (n > 0) {
-                        offset += (NSUInteger)n;
-                        sentTotal += n;
-                    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                        continue;
-                    } else {
-                        failed = YES;
-                        break;
-                    }
-                }
-                if (progress && !failed) progress(sentTotal, total);
+        // Bounded retries: the receiver may still be
+        // starting, a bridge connect may be refused, a
+        // copy may land damaged. Each attempt is verified
+        // by the receiver's OK, so retrying is always safe.
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:150];
+        NSString *lastError = @"the guest didn't accept the tools";
+        for (long attempt = 1; attempt <= 10; attempt++) {
+            if ([[NSDate date] compare:deadline] != NSOrderedAscending) break;
+            NSString *error = nil;
+            BOOL ok = [strongSelf pushAttemptAtPath:path
+                                   toGuestTCPPort:port
+                                            total:total
+                                          attempt:attempt
+                                         progress:progress
+                                            error:&error];
+            if (ok) {
+                NSTimeInterval ms = [[NSDate date] timeIntervalSinceDate:started] * 1000;
+                [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ verified by the guest in %.0f ms (attempt %ld)", name, ms, attempt]];
+                finish(YES, nil);
+                return;
             }
+            lastError = error ?: lastError;
+            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ attempt %ld failed — %@", name, attempt, lastError]];
+            if (attempt < 10) [NSThread sleepForTimeInterval:1.0];
         }
-        [file closeFile];
-        if (failed) {
-            close(fd);
-            [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ failed at %lld of %lld bytes", name, sentTotal, total]];
-            finish(NO, @"the tools transfer to the guest failed");
-            return;
-        }
-        // Half-close: the receiver sees EOF, finishes the
-        // file, and closes; drain until the bridge reports
-        // the guest's close so a truncated stream cannot
-        // read as delivered.
-        shutdown(fd, SHUT_WR);
-        NSDate *drainDeadline = [NSDate dateWithTimeIntervalSinceNow:30];
-        while ([[NSDate date] compare:drainDeadline] == NSOrderedAscending) {
-            struct pollfd pfd = { .fd = fd, .events = POLLIN };
-            int ready = poll(&pfd, 1, 1000);
-            if (ready > 0) {
-                char buf[4096];
-                ssize_t n = read(fd, buf, sizeof(buf));
-                if (n <= 0) break;
-            }
-        }
-        close(fd);
-        NSTimeInterval ms = [[NSDate date] timeIntervalSinceDate:started] * 1000;
-        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ delivered in %.0f ms", name, ms]];
-        finish(YES, nil);
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ gave up — %@", name, lastError]];
+        finish(NO, lastError);
     });
 }
 

@@ -143,12 +143,18 @@ NS_ASSUME_NONNULL_BEGIN
 // disk. The guest cannot pull from the host instead:
 // SLiRP host isolation refuses host addresses, and the
 // runtime API has no guest-initiated vsock listen.
-// Connect retries for up to 60 s (the receiver may still
-// be starting); progress (sent, total) runs on a
-// background queue, completion on the main queue.
+// Delivery is verified end to end: the receiver accepts
+// in a loop, hash-checks each received file, and replies
+// OK (verified) or BAD (retry) on the same stream; the
+// host retries until OK, bounded by attempts and a total
+// deadline. A stream that merely closes proves nothing —
+// the 1c345aa push could write into a refused bridge
+// stream, report success, and leave the guest waiting.
+// progress (sent, total, attempt) runs on a background
+// queue, completion on the main queue.
 - (void)pushFileAtPath:(NSString *)path
      toGuestTCPPort:(uint16_t)port
-           progress:(void (^ _Nullable)(long long sent, long long total))progress
+           progress:(void (^ _Nullable)(long long sent, long long total, long attempt))progress
          completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
 
 // Restart the localhost proxy with the current configured ports

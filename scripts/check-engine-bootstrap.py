@@ -91,13 +91,17 @@ def main() -> None:
 
     total = len(phase1_payload.encode())
     print(f"phase1 typed payload: {total} bytes, {len(phase1)} lines")
-    # 1024 total: the host-receive lines (perl receiver,
-    # OC-RECV, hash wait) replaced the one-line curl fetch.
-    # The load-bearing guards are per-line <256 and
-    # prompt-awaited groups <=512 below; the total cap
-    # keeps boot logic from creeping back into phase 1.
-    if total >= 1024:
-        print(f"FAIL: phase1 payload is {total} bytes, at or over the 1024 byte budget (boot logic belongs in the boot script)")
+    # 1536 total: the verified-receive lines (accept-loop
+    # receiver written by printf lines, OC-RECV, ready
+    # wait with PROGRESS heartbeat) replaced the
+    # one-connection receiver whose single accept a
+    # refused bridge stream could burn (2026-12-07 stuck
+    # at 10%). The load-bearing guards are per-line <256
+    # and prompt-awaited groups <=512 below; the total
+    # cap keeps boot logic from creeping back into
+    # phase 1.
+    if total >= 1536:
+        print(f"FAIL: phase1 payload is {total} bytes, at or over the 1536 byte budget (boot logic belongs in the boot script)")
         sys.exit(1)
     for line in phase1:
         if len(fill(line).encode()) >= 256:
@@ -112,14 +116,14 @@ def main() -> None:
     # received copy is hash-verified before it replaces the
     # live script. The guest never fetches over its own
     # network: no URL may appear in phase 1.
-    for needle in ("sha256sum opencode-boot.sh", "LocalPort=>4097", "OC-RECV boot.sh 4097", "sha256sum /tmp/boot.sh.new", "/tmp/boot.sh.new"):
+    for needle in ("sha256sum opencode-boot.sh", "LocalPort=>$ARGV[0]", "OC-RECV boot.sh 4097", "sha256sum $ARGV[1]", "/tmp/boot.sh.new", "/tmp/boot.ready", "PROGRESS 12 Waiting for tools"):
         if needle not in phase1_payload:
             print(f"FAIL: phase1 missing {needle!r} (overlay-first host receive with hash verify)")
             sys.exit(1)
     if "github.com" in phase1_payload or "curl" in phase1_payload:
         print("FAIL: phase1 fetches over the guest network (the host delivers the script; guest DNS at boot is the 2026-12-07 failure)")
         sys.exit(1)
-    if phase1_payload.index("sha256sum opencode-boot.sh") > phase1_payload.index("LocalPort=>4097"):
+    if phase1_payload.index("sha256sum opencode-boot.sh") > phase1_payload.index("setsid perl /tmp/recv.pl"):
         print("FAIL: phase1 starts the receiver before checking the overlay copy (offline boot would break)")
         sys.exit(1)
     print("OK phase1 prefers the overlay boot script, receives hash-verified from the host when stale")

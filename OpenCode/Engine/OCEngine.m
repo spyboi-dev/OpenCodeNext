@@ -153,18 +153,28 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // (OCToolsInstall progress); zero outside that stage.
 @property (nonatomic, assign) long long toolsDownloadBytesReceived;
 @property (nonatomic, assign) long long toolsDownloadBytesTotal;
-// Boot watchdog: the last sign of boot life (a console
-// line, a PROGRESS line, a tools-push chunk). Starting
-// with 180 s of silence is a named failure, never a
-// frozen percent (2026-12-07: the startup window sat at
-// 5% with no error while the guest waited on a fetch
-// that had already failed).
-@property (nonatomic, strong, nullable) NSDate *bootActivityAt;
+// Boot watchdog: the last sign of boot PROGRESS — a
+// PROGRESS line, an OC-RECV line, tools-push bytes, a
+// stage advance, the server listening. Raw console
+// noise (typed echoes, prompts, recovery output) never
+// counts: the 1c345aa watchdog reset on any console
+// line, so its own recovery echoes stood it down and a
+// wedged boot looked alive forever (2026-12-07: stuck
+// at 10%). Progress silence is a named failure, never a
+// frozen percent.
+@property (nonatomic, strong, nullable) NSDate *bootProgressAt;
 @property (nonatomic, strong, nullable) NSTimer *bootWatchdogTimer;
 @property (nonatomic, strong, nullable) NSDate *bootWatchdogFailAt;
+// The tools push in flight, for the stall bound: bytes
+// must keep moving or the boot fails by name (20 s of
+// no bytes shows Retrying, 60 s fails).
+@property (nonatomic, copy, nullable) NSString *pushActiveName;
+@property (nonatomic, strong, nullable) NSDate *pushLastByteAt;
+@property (nonatomic, assign) long long pushSentBytes;
+@property (nonatomic, assign) BOOL pushStallNoted;
 // Tools pushes already started for this serve generation,
-// by file name, so a repeated OC-RECV line cannot push
-// twice into a one-connection receiver.
+// by file name, so a repeated OC-RECV line cannot start
+// a second push into the same receiver.
 @property (nonatomic, strong, nullable) NSMutableSet<NSString *> *toolsPushStarted;
 @property (nonatomic, assign) BOOL launchUpdateCheckInFlight;
 @property (nonatomic, assign) BOOL launchUpdateCheckStarted;
@@ -227,9 +237,10 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // Push one tools file to the guest receiver that asked
 // for it (an OC-RECV console line).
 - (void)pushToolsFileNamed:(NSString *)name toGuestPort:(uint16_t)port;
-// Boot watchdog tick (15 s while Starting): 180 s without
-// boot activity types the recovery lines, then fails the
-// boot by name 15 s later.
+// Boot watchdog tick (15 s while Starting): a tools push
+// with 60 s of no bytes fails by name; 120 s without boot
+// progress types the recovery lines, then fails the boot
+// by name 15 s later.
 - (void)startBootWatchdogIfNeeded;
 - (void)bootWatchdogTick;
 @end
@@ -501,40 +512,64 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     BOOL isBundle = [name isEqualToString:@"tools.tar.xz"];
     [self setServeProgress:isBundle ? 0.15 : 0.10
                     status:isBundle ? @"Receiving tools" : @"Installing tools"];
-    self.bootActivityAt = [NSDate date];
+    self.bootProgressAt = [NSDate date];
+    self.pushActiveName = name;
+    self.pushLastByteAt = [NSDate date];
+    self.pushSentBytes = 0;
+    self.pushStallNoted = NO;
     __weak typeof(self) weakSelf = self;
-    [[OCKernGlue shared] pushFileAtPath:path toGuestTCPPort:port progress:^(long long sent, long long total) {
+    [[OCKernGlue shared] pushFileAtPath:path toGuestTCPPort:port progress:^(long long sent, long long total, long attempt) {
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) strongSelf = weakSelf;
             if (!strongSelf || strongSelf.state != OCEngineStateStarting) return;
-            strongSelf.bootActivityAt = [NSDate date];
+            if (sent > strongSelf.pushSentBytes) {
+                strongSelf.pushSentBytes = sent;
+                strongSelf.pushLastByteAt = [NSDate date];
+                strongSelf.bootProgressAt = [NSDate date];
+                strongSelf.pushStallNoted = NO;
+            }
+            NSString *attemptSuffix = attempt > 1
+                ? [NSString stringWithFormat:@" · attempt %ld", attempt] : @"";
             if (isBundle && total > 0) {
                 double fraction = (double)sent / (double)total;
                 [strongSelf setServeProgress:0.15 + 0.20 * fraction
-                                      status:[NSString stringWithFormat:@"Receiving tools · %lld MB of %lld MB",
-                                              sent / 1000000, total / 1000000]];
+                                      status:[NSString stringWithFormat:@"Receiving tools · %lld MB of %lld MB%@",
+                                              sent / 1000000, total / 1000000, attemptSuffix]];
+            } else if (total > 0) {
+                [strongSelf setServeProgress:strongSelf.serveProgressValue
+                                      status:[NSString stringWithFormat:@"Installing tools · %lld KB of %lld KB%@",
+                                              sent / 1000, total / 1000, attemptSuffix]];
             }
         });
     } completion:^(BOOL ok, NSString *error) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
+        if ([strongSelf.pushActiveName isEqualToString:name]) {
+            strongSelf.pushActiveName = nil;
+        }
         if (ok) {
-            strongSelf.bootActivityAt = [NSDate date];
+            // The guest hash-verified the file (receiver
+            // OK verdict): real progress.
+            strongSelf.bootProgressAt = [NSDate date];
             return;
         }
-        // The guest receiver names this failure itself when
-        // its wait expires; the push error is logged here
-        // so the two halves of the story sit together.
+        // The push exhausted its verified attempts: fail
+        // by name now instead of waiting for the guest's
+        // own timeout (1c345aa set only status text here
+        // and the window sat at 10%).
         [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"Tools push failed for %@: %@", name, error ?: @"unknown"]];
         if (strongSelf.state == OCEngineStateStarting) {
-            [strongSelf setServeProgress:strongSelf.serveProgressValue status:@"Couldn't download the tools"];
+            NSString *reason = error.length
+                ? [[[error substringToIndex:1] uppercaseString] stringByAppendingString:[error substringFromIndex:1]]
+                : @"The guest didn't receive the tools";
+            [strongSelf failBootWithReason:reason wasTools:YES];
         }
     }];
 }
 
 - (void)startBootWatchdogIfNeeded {
     if (self.bootWatchdogTimer) return;
-    self.bootActivityAt = [NSDate date];
+    self.bootProgressAt = [NSDate date];
     self.bootWatchdogFailAt = nil;
     __weak typeof(self) weakSelf = self;
     self.bootWatchdogTimer = [NSTimer scheduledTimerWithTimeInterval:15.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
@@ -544,6 +579,15 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     }];
 }
 
+// The watchdog measures progress, not console noise:
+// bootProgressAt moves only on PROGRESS lines, OC-RECV,
+// push bytes, stage advances, and the server listening.
+// A tools push that stops moving bytes fails on its own
+// bound (20 s shows Retrying, 60 s fails by name) long
+// before the general progress bound (120 s, then the
+// recovery lines and a named failure 15 s later). The
+// recovery echoes cannot stand the watchdog down: only
+// real progress after the recovery lines does.
 - (void)bootWatchdogTick {
     if (self.state != OCEngineStateStarting || self.serverListening) {
         [self.bootWatchdogTimer invalidate];
@@ -551,11 +595,24 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         return;
     }
     NSDate *now = [NSDate date];
+    if (self.pushActiveName && self.pushLastByteAt) {
+        NSTimeInterval stall = [now timeIntervalSinceDate:self.pushLastByteAt];
+        if (stall > 60) {
+            [self appendEngineLogSync:[NSString stringWithFormat:@"Boot watchdog: tools push %@ moved no bytes for 60 s", self.pushActiveName]];
+            [self failBootWithReason:@"The guest didn't finish receiving the tools" wasTools:YES];
+            return;
+        }
+        if (stall > 20 && !self.pushStallNoted) {
+            self.pushStallNoted = YES;
+            [self appendEngineLogSync:[NSString stringWithFormat:@"Boot watchdog: tools push %@ stalled — retrying", self.pushActiveName]];
+            [self setServeProgress:self.serveProgressValue status:@"Retrying…"];
+        }
+    }
     if (self.bootWatchdogFailAt) {
-        // Activity after the recovery lines means the boot
-        // came back to life: stand down and re-arm.
+        // Real progress after the recovery lines means
+        // the boot came back to life: stand down.
         NSDate *typedAt = [self.bootWatchdogFailAt dateByAddingTimeInterval:-15];
-        if (self.bootActivityAt && [self.bootActivityAt compare:typedAt] == NSOrderedDescending) {
+        if (self.bootProgressAt && [self.bootProgressAt compare:typedAt] == NSOrderedDescending) {
             self.bootWatchdogFailAt = nil;
             return;
         }
@@ -567,9 +624,9 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         }
         return;
     }
-    NSDate *activity = self.bootActivityAt ?: now;
-    if ([now timeIntervalSinceDate:activity] > 180) {
-        [self appendEngineLogSync:@"Boot watchdog: no boot activity for 180 s — typing recovery lines"];
+    NSDate *progress = self.bootProgressAt ?: now;
+    if ([now timeIntervalSinceDate:progress] > 120) {
+        [self appendEngineLogSync:@"Boot watchdog: no boot progress for 120 s — typing recovery lines"];
         [self scheduleServeRecoveryCheck:self.serveGeneration];
         self.bootWatchdogFailAt = [NSDate dateWithTimeIntervalSinceNow:15];
     }
@@ -898,6 +955,9 @@ static void OCEngineWriteLogLineToFile(NSString *path, NSString *line) {
 - (nullable NSString *)serveStatus { return self.serveStatusValue; }
 
 - (void)setServeProgress:(double)progress status:(nullable NSString *)status {
+    if (progress > self.serveProgressValue && self.state == OCEngineStateStarting) {
+        self.bootProgressAt = [NSDate date];
+    }
     self.serveProgressValue = progress;
     self.serveStatusValue = status;
     void (^cb)(double, NSString * _Nullable) = self.serveProgressDidChange;
@@ -951,8 +1011,11 @@ static NSString *OCEngineStripANSI(NSString *line) {
 
 - (void)handleGuestConsoleLine:(NSString *)line {
     if (!line.length) return;
-    // Any console line is boot activity for the watchdog.
-    if (self.state == OCEngineStateStarting) self.bootActivityAt = [NSDate date];
+    // Console noise never counts as boot progress: typed
+    // echoes, prompts, and recovery output reset the
+    // 1c345aa watchdog and hid a wedged boot. Only the
+    // progress events below (PROGRESS, OC-RECV, server
+    // listening) move bootProgressAt.
     // Clean the line first: strip ANSI escapes, then trim. The
     // bare marker lines arrive with a bracketed-paste prefix
     // (ESC[?2004l), so the prefix checks below must run on the
@@ -992,6 +1055,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // health probe through the vsock bridge.)
         if (!self.serverListening) {
             self.serverListening = YES;
+            self.bootProgressAt = [NSDate date];
             [self appendEngineLogSync:@"Server listening (from guest console)"];
             // The guest's curl probe already proved /api/info
             // answers, so start the health timer now and probe
@@ -1038,6 +1102,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // bundle): push the health grace out so a long install
         // is never read as a failed boot.
         self.lastProgressAt = [NSDate date];
+        self.bootProgressAt = [NSDate date];
         NSDate *extended = [NSDate dateWithTimeIntervalSinceNow:180];
         if (!self.healthGraceUntil || [extended compare:self.healthGraceUntil] == NSOrderedDescending) {
             self.healthGraceUntil = extended;
@@ -1068,6 +1133,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // A guest receiver is listening for a tools file:
         // phase 1's perl one-liner (boot.sh) or the boot
         // script's bundle receiver. Push the host copy.
+        self.bootProgressAt = [NSDate date];
         NSArray<NSString *> *parts = [clean componentsSeparatedByString:@" "];
         if (parts.count >= 3) {
             [self pushToolsFileNamed:parts[1] toGuestPort:(uint16_t)[parts[2] intValue]];
@@ -1462,6 +1528,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.serveRecoverySent = NO;
     self.postServeBootstrapSent = NO;
     self.toolsPushStarted = [NSMutableSet set];
+    self.pushActiveName = nil;
+    self.pushLastByteAt = nil;
+    self.pushSentBytes = 0;
+    self.pushStallNoted = NO;
     self.lastFailureWasTools = NO;
     [self setState:OCEngineStateStarting];
     [self startBootWatchdogIfNeeded];
@@ -1610,6 +1680,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.phase1GroupIndex++;
     self.phase1PromptSerialAtSend = self.phase1PromptSerial;
     self.phase1AwaitingPrompt = self.phase1GroupIndex < self.phase1Groups.count;
+    self.bootProgressAt = [NSDate date];
     [[OCKernGlue shared] sendConsoleText:group];
     if (!self.phase1AwaitingPrompt) {
         self.phase1Complete = YES;
@@ -1731,9 +1802,11 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // /usr/local/bin/opencode-boot.sh. The app downloads it
     // host-side (OCToolsInstall, pinned hash below) and pushes
     // it to the guest over the vsock bridge when the overlay
-    // copy is missing or stale: phase 1 starts a one-connection
-    // perl receiver on guest port 4097, echoes OC-RECV, and
-    // the host pushes the bytes (see pushToolsFileNamed). The
+    // copy is missing or stale: phase 1 starts an
+    // accept-loop perl receiver on guest port 4097, echoes
+    // OC-RECV, and the host pushes the bytes until the
+    // receiver's hash check replies OK (see
+    // pushToolsFileNamed). The
     // guest never fetches the script over its own network —
     // 2026-12-07 the guest-side GitHub fetch ran ~1 s after
     // the login prompt, before DNS settled, and the boot died
@@ -1749,10 +1822,29 @@ static NSString *OCEngineStripANSI(NSString *line) {
         @"stty echo\n",
         [NSString stringWithFormat:@"cd /usr/local/bin;H=%@;R=0\n", kOCBootScriptSHA256],
         @"[ \"$(sha256sum opencode-boot.sh 2>/dev/null|cut -d' ' -f1)\" = $H ]||R=1\n",
-        @"[ $R = 1 ]&&perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>4097,Listen=>1,ReuseAddr=>1)or die;$c=$s->accept;open(F,\">\",\"/tmp/boot.sh.new\")or die;binmode F;while(sysread($c,$b,65536)){syswrite(F,$b)}close F' &\n",
+        // The receiver is an accept-loop perl program written
+        // to /tmp/recv.pl by three short printf lines (each
+        // typed while the shell is idle at its prompt). It
+        // hash-checks every received copy, replies OK only
+        // on a match (BAD otherwise, then accepts again),
+        // and on OK installs the script itself (mv + chmod
+        // + /tmp/boot.ready), so no shell line after the
+        // long wait carries the install. The 1c345aa
+        // one-connection receiver could be burned by a
+        // refused bridge stream and never accept again.
+        @"[ $R = 1 ]&&printf '%s' 'use IO::Socket::INET;$SIG{PIPE}='IGNORE';$SIG{ALRM}=sub{exit 2};alarm 240;$s=IO::Socket::INET->new(LocalPort=>$ARGV[0],Listen=>5,ReuseAddr=>1)or die;' >/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&printf '%s' 'while($c=$s->accept){open(F,\">\",$ARGV[1]);syswrite(F,$b)while sysread($c,$b,65536);close F;' >>/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&printf '%s' '$h=`sha256sum $ARGV[1]`;if($h=~/^$ARGV[2]/&&system(\"sudo install -m 0755 $ARGV[1] /usr/local/bin/opencode-boot.sh\")==0){print $c \"OK\\n\";' >>/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&printf '%s' 'open(R,\">\",\"/tmp/boot.ready\");close R;exit 0}print $c \"BAD\\n\"}' >>/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&pkill -f /tmp/recv.pl 2>/dev/null;rm -f /tmp/boot.ready /tmp/boot.sh.new;setsid perl /tmp/recv.pl 4097 /tmp/boot.sh.new $H >/tmp/recv.log 2>&1 </dev/null &\n",
         @"[ $R = 1 ]&&echo OC-RECV boot.sh 4097\n",
-        @"[ $R = 1 ]&&for i in $(seq 90);do [ \"$(sha256sum /tmp/boot.sh.new 2>/dev/null|cut -d' ' -f1)\" = $H ]&&break;sleep 2;done\n",
-        @"[ $R = 1 ]&&{ [ \"$(sha256sum /tmp/boot.sh.new 2>/dev/null|cut -d' ' -f1)\" = $H ]&&sudo mv /tmp/boot.sh.new opencode-boot.sh&&R=0||echo \"ERROR Couldn't download the tools — the guest didn't receive the boot script\"; }\n",
+        // The wait prints PROGRESS so the startup window
+        // and the progress watchdog see real life; the
+        // ERROR echo rides in the line right after the
+        // wait, and the host push fails the boot by name
+        // on its own bound long before this expires.
+        @"[ $R = 1 ]&&for i in $(seq 60);do [ -f /tmp/boot.ready ]&&break;echo \"PROGRESS 12 Waiting for tools\";sleep 2;done\n",
+        @"[ $R = 1 ]&&{ [ -f /tmp/boot.ready ]&&R=0||echo \"ERROR Couldn't download the tools — the guest didn't receive the boot script\"; }\n",
         @"sudo chmod +x opencode-boot.sh 2>/dev/null;:\n",
         @"[ $R = 0 ]&&./opencode-boot.sh||echo \"ERROR boot script missing\"\n",
     ];

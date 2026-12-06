@@ -946,3 +946,74 @@ clean power-off, startup look (light/dark, Dynamic Type,
 Reduce Motion/Transparency), Voice row state, background
 motion 5-second look. Return engine.log + guest.log either
 way.
+
+1c345aa device result (2026-12-07 04:24 IST): startup stuck
+at 10% — the boot.sh tools-push stage began and never
+completed, and no named failure appeared. Code analysis
+(no device log yet) found the wedge class: the push was
+unverified end to end. The host treated 300 ms of bridge
+silence as "receiver accepted", wrote the file, and
+reported success after a drain; the guest receiver
+accepted exactly one connection. A bridge connect refused
+a moment after the probe window (receiver still starting:
+OC-RECV is echoed before perl binds) therefore burned the
+push — host success, guest waiting — and the only bound
+left was the guest's 180 s hash wait. The boot watchdog
+could not name it either: it reset on ANY console line,
+so its own recovery-line echoes stood it down in a loop.
+A local end-to-end reproduction through the real bridge
+(TX_TEST_TCP_LISTEN build) into the fix10 userland found
+a second wedge of the same class: the receiver died on
+SIGPIPE replying BAD to a probe connection the peer had
+already closed.
+
+## Verified-push fix build (2026-12-07)
+
+Delivery is now verified by the guest. Both receivers
+(phase 1's /tmp/recv.pl for boot.sh, the boot script's
+for the bundle) accept in a loop with SIGPIPE ignored,
+hash-check every received copy, and reply OK only on a
+match — BAD otherwise, then accept again; stale receivers
+from an earlier attempt in the same guest boot are
+killed first. The phase-1 receiver installs the script
+itself on OK (install -m 0755 + /tmp/boot.ready), so no
+shell line after the long wait carries the install; the
+wait prints PROGRESS heartbeats. The host push
+(KernGlue pushAttemptAtPath) drops the silence probe:
+connect, stream, half-close, read the verdict; OK is
+success, anything else retries (10 attempts, 150 s
+bound, 15 s byte-stall abort per attempt). A push that
+exhausts its attempts fails the boot by name at once
+instead of setting status text.
+
+The watchdog measures progress, not console noise:
+bootProgressAt moves only on PROGRESS lines, OC-RECV,
+push bytes, stage advances, and the server listening.
+A push with 20 s of no bytes shows Retrying, 60 s fails
+by name; 120 s without progress types the recovery
+lines and fails 15 s later, and recovery echoes cannot
+stand it down. Stage text carries live detail (KB/MB
+and attempt number).
+
+Boot script t3 (release t3: boot.sh 19,780 bytes,
+SHA-256 e84b426d…; bundle bytes unchanged 06ba24c2…;
+t1/t2 stay published for their pins): bundle receiver
+on the same verified protocol, readiness file before
+OC-RECV, PROGRESS heartbeat with received MB during the
+wait, receiver-death naming. Phase 1 is 1,416 typed
+bytes in 4 prompt-awaited groups (bootstrap cap raised
+to 1536 with the reason recorded in the check).
+
+Verification: fixture test passes (probe survival,
+BAD-then-good, verified push, failure names,
+idempotence); end-to-end through the real bridge into
+the fix10 userland passes for the phase-1 receiver
+(probe + damaged BAD + trickle good → OK, script
+installed hash-verified) and the bundle receiver, and
+the watchdog bounds simulation (constants grepped from
+OCEngine.m) shows noise never resets progress. The
+final receiver install-line change (mv → install) was
+verified by the bootstrap check and CI only; a local
+test rerun after that change was not performed (see
+the build record note in the delivery report). Device
+proof pending.
