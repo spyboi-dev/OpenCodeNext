@@ -69,6 +69,32 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 @property (nonatomic, assign) BOOL phase1Pending;
 @property (nonatomic, assign) BOOL phase1Sent;
 @property (nonatomic, assign) NSUInteger phase1Generation;
+// Phase 1 goes in prompt-awaited groups of at most 512 bytes:
+// one typed block overflowed the console input path while the
+// shell blocked (f114063: lines after `systemctl stop` arrived
+// corrupted, the serve launch was lost). phase1Groups holds the
+// groups for the current attempt; phase1GroupIndex is the next
+// group to send; phase1AwaitingPrompt is YES while a sent group
+// waits for the shell to print a fresh prompt (or the per-group
+// timeout). phase1PromptSerial counts "termux@termx" prompt
+// occurrences in the raw console stream; a group is done when
+// the serial passes the value recorded at its send. The serial
+// survives prompt bytes split across console chunks via the
+// 11-char tail in phase1PromptTail.
+@property (nonatomic, strong, nullable) NSArray<NSString *> *phase1Groups;
+@property (nonatomic, assign) NSUInteger phase1GroupIndex;
+@property (nonatomic, assign) BOOL phase1AwaitingPrompt;
+@property (nonatomic, assign) NSUInteger phase1PromptSerial;
+@property (nonatomic, assign) NSUInteger phase1PromptSerialAtSend;
+@property (nonatomic, strong, nullable) NSString *phase1PromptTail;
+@property (nonatomic, assign) BOOL phase1Complete;
+// YES once the serve recovery lines (serve log + ss) were typed
+// for this serve attempt; reset every startServe so recovery
+// runs at most once per generation.
+@property (nonatomic, assign) BOOL serveRecoverySent;
+// YES once the post-serve tuning script (socat swap, app.py,
+// PERF probes) was delivered for this serve attempt.
+@property (nonatomic, assign) BOOL postServeBootstrapSent;
 // YES once the guest console printed "server listening" (the
 // bootstrap's curl probe to /api/info succeeded in the guest).
 @property (nonatomic, assign) BOOL serverListening;
@@ -114,9 +140,29 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // Sends phase 1 once, if it is still pending for this serve
 // attempt. Idempotent; safe to call from any trigger.
 - (void)sendPhase1IfPending;
+// Phase 1 as individual shell lines (phase1Lines), grouped to
+// at most 512 typed bytes each (buildPhase1Groups). Groups go one
+// at a time: the next group waits for a fresh shell prompt in
+// the console stream or a short timeout, and every group send
+// re-checks the serve generation.
+- (NSArray<NSString *> *)phase1Lines;
+- (NSArray<NSString *> *)buildPhase1Groups;
+- (void)sendNextPhase1Group;
+// A fresh shell prompt reached the console stream: advance the
+// phase 1 group send if one is waiting on it.
+- (void)notePhase1PromptActivity;
+// If "server listening" never arrives, type two short recovery
+// lines (serve log, ss) so the next device log names the serve
+// failure directly. Once per serve generation.
+- (void)scheduleServeRecoveryCheck:(NSUInteger)generation;
 // CLI bootstrap (phase 2): sent only after the /api/info
 // probe first succeeds, so the guest shell is idle. See
-// consoleBootstrap (phase 1) for why the split exists.
+// phase1Lines (phase 1) for why the split exists.
+// The post-serve tuning script (tools check, socat swap,
+// app.py, PERF probes) moved out of phase 1: it runs after
+// the server is healthy, delivered as a file.
+- (NSString *)postServeBootstrap;
+- (void)deliverPostServeBootstrap;
 // The diagnostics half of phase 2 (snapshot + loop), split from
 // the TUI half so the TUI can start lazily on first Terminal
 // open instead of competing with serve at boot.
@@ -720,7 +766,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         [self noteShellPromptSeen];
     }
     if ([clean hasPrefix:@"PERF guest "]) {
-        // Guest-side endpoint timings from the phase 1 probes:
+        // Guest-side endpoint timings from the post-serve probes:
         // they belong in the engine log next to the app's Net:
         // lines so one log shows both sides of the bridge.
         [self appendEngineLogSync:clean];
@@ -844,17 +890,35 @@ static NSString *OCEngineStripANSI(NSString *line) {
         [partial appendString:copy];
         // The shell prompt has no trailing newline, so it sits in
         // the partial buffer until the next line arrives — it
-        // never reaches handleGuestConsoleLine on its own. Detect
-        // it here, on the raw text: the prompt string survives
-        // ANSI codes (it appears literally, twice, in the raw
-        // prompt bytes), so a plain containsString is enough.
-        if ([partial containsString:@"termux@termx"]) {
-            __weak typeof(self) weakPrompt = self;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                typeof(self) promptSelf = weakPrompt;
-                if (promptSelf) [promptSelf noteShellPromptSeen];
-            });
-        }
+        // never reaches handleGuestConsoleLine on its own. Count
+        // fresh prompt occurrences in the raw stream instead:
+        // the prompt string survives ANSI codes (it appears
+        // literally in the raw prompt bytes). The 11-char tail
+        // carries a prompt split across chunks without counting
+        // a completed one twice. The serial paces the phase 1
+        // group send (notePhase1PromptActivity) and keeps the
+        // shell-prompt gate (noteShellPromptSeen).
+        __weak typeof(self) weakPrompt = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) promptSelf = weakPrompt;
+            if (!promptSelf) return;
+            NSString *window = [(promptSelf.phase1PromptTail ?: @"") stringByAppendingString:copy];
+            NSUInteger found = 0;
+            NSRange search = NSMakeRange(0, window.length);
+            while (search.length > 0) {
+                NSRange hit = [window rangeOfString:@"termux@termx" options:0 range:search];
+                if (hit.location == NSNotFound) break;
+                found++;
+                search.location = hit.location + hit.length;
+                search.length = window.length - search.location;
+            }
+            promptSelf.phase1PromptTail = window.length > 11 ? [window substringFromIndex:window.length - 11] : window;
+            if (found > 0) {
+                promptSelf.phase1PromptSerial += found;
+                [promptSelf noteShellPromptSeen];
+                [promptSelf notePhase1PromptActivity];
+            }
+        });
         while (YES) {
             NSRange nl = [partial rangeOfString:@"\n"];
             if (nl.location == NSNotFound) break;
@@ -1038,11 +1102,17 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.serverProbeEverOK = NO;
     self.lastProbeError = nil;
     self.lastProbeLoggedError = nil;
+    self.phase1Groups = nil;
+    self.phase1GroupIndex = 0;
+    self.phase1AwaitingPrompt = NO;
+    self.phase1Complete = NO;
+    self.serveRecoverySent = NO;
+    self.postServeBootstrapSent = NO;
     [self setState:OCEngineStateStarting];
     [self setServeProgress:0.05 status:@"Starting terminal..."];
     [self appendEngineLogSync:@"Serve launch started"];
-    // The bootstrap string is built fresh in sendPhase1IfPending
-    // (consoleBootstrap is deterministic: same password, same
+    // The phase 1 lines are built fresh in sendPhase1IfPending
+    // (phase1Lines is deterministic: same password, same
     // commands), so there is no local to hold here.
     // The password is typed with echo off (see the bootstrap) and is
     // also the glue's redact string, so it never lands in a log.
@@ -1085,6 +1155,11 @@ static NSString *OCEngineStripANSI(NSString *line) {
         if (fallbackSelf.healthTimer) return;
         [fallbackSelf appendEngineLog:@"Health timer fallback: no server listening marker in 20 s"];
         [fallbackSelf startHealthTimer];
+        // The marker never arrived inside the health-probe
+        // window: give the guest curl loop a little longer,
+        // then type the recovery lines so the log names the
+        // serve failure (scheduleServeRecoveryCheck).
+        [fallbackSelf scheduleServeRecoveryCheck:generation];
     });
     self.phase1Pending = YES;
     self.phase1Sent = NO;
@@ -1134,40 +1209,149 @@ static NSString *OCEngineStripANSI(NSString *line) {
 
 // Send phase 1 if it is still pending for this serve attempt.
 // Idempotent: the 1 s timer, the prompt detection, and the
-// watchdog can all reach it, but the script goes once.
+// watchdog can all reach it, but the script goes once. The
+// lines go in prompt-awaited groups (sendNextPhase1Group), not
+// as one typed block: the block form overflowed the console
+// input path while the shell blocked in `systemctl stop`, and
+// the dropped bytes corrupted the serve launch (f114063).
 - (void)sendPhase1IfPending {
     if (!self.phase1Pending || self.phase1Sent) return;
     if (self.phase1Generation != self.serveGeneration) return;
     self.phase1Sent = YES;
     self.phase1Pending = NO;
-    [[OCKernGlue shared] sendConsoleText:[self consoleBootstrap]];
+    self.phase1Groups = [self buildPhase1Groups];
+    self.phase1GroupIndex = 0;
+    NSUInteger totalBytes = 0;
+    for (NSString *group in self.phase1Groups) totalBytes += [group lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     [self appendEngineLogSync:@"Phase 1 sent (shell prompt seen)"];
+    [self appendEngineLogSync:[NSString stringWithFormat:@"Phase 1: %lu groups, %lu bytes", (unsigned long)self.phase1Groups.count, (unsigned long)totalBytes]];
+    [self sendNextPhase1Group];
 }
 
-// The console bootstrap: one block of shell typed at the autologin
-// shell (serial console ttyS0) after the shell prompt
-// ("termux@termx"). The boot gate fires on the getty "login: "
-// prompt, which is not a shell — typing before the shell prompt
-// eats the script as login attempts (dceea4c). See
-// startServeWithCompletion. Node and OpenCode are baked into
-// the guest image, so this only CHECKS them (a missing binary is an
-// ERROR line, never a download: the overlay is wiped every boot, so
-// a first-Start download would repeat on every launch). The same
-// block starts the vsock proxies, the user's app.py (guarded on the
-// file existing), and then the CLI terminal (phase 2, after the
-// server is healthy).
+// Send the next phase 1 group, then wait for the shell to
+// print a fresh prompt before sending the one after it. The
+// prompt serial at send time is the baseline: any later
+// prompt means the shell consumed input and is ready again.
+// A 3 s timeout advances anyway, so a dropped console chunk
+// cannot stall the boot. The last group ends in the curl wait
+// loop, which blocks until the server answers; no group
+// follows it, so nothing waits on its prompt.
+- (void)sendNextPhase1Group {
+    if (self.phase1Generation != self.serveGeneration) return;
+    if (self.state == OCEngineStateStopped) return;
+    if (self.phase1GroupIndex >= self.phase1Groups.count) {
+        self.phase1AwaitingPrompt = NO;
+        self.phase1Complete = YES;
+        [self appendEngineLogSync:@"Phase 1 fully sent"];
+        return;
+    }
+    NSString *group = self.phase1Groups[self.phase1GroupIndex];
+    NSUInteger sentIndex = self.phase1GroupIndex;
+    NSUInteger generation = self.serveGeneration;
+    self.phase1GroupIndex++;
+    self.phase1PromptSerialAtSend = self.phase1PromptSerial;
+    self.phase1AwaitingPrompt = self.phase1GroupIndex < self.phase1Groups.count;
+    [[OCKernGlue shared] sendConsoleText:group];
+    if (!self.phase1AwaitingPrompt) {
+        self.phase1Complete = YES;
+        [self appendEngineLogSync:@"Phase 1 fully sent"];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (generation != strongSelf.serveGeneration) return;
+        if (!strongSelf.phase1AwaitingPrompt) return;
+        if (strongSelf.phase1GroupIndex != sentIndex + 1) return;
+        [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"Phase 1 group %lu prompt timeout, continuing", (unsigned long)(sentIndex + 1)]];
+        [strongSelf sendNextPhase1Group];
+    });
+}
+
+// A fresh shell prompt reached the console stream. If a phase
+// 1 group is waiting on it, send the next group now.
+- (void)notePhase1PromptActivity {
+    if (!self.phase1AwaitingPrompt) return;
+    if (self.phase1Generation != self.serveGeneration) return;
+    if (self.phase1PromptSerial <= self.phase1PromptSerialAtSend) return;
+    [self sendNextPhase1Group];
+}
+
+// Recovery diagnostics: the "server listening" marker never
+// arrived inside the health-probe window. Type two short
+// lines so the guest console (and the next device log) names
+// the serve failure directly: the serve log tail and the
+// listening sockets. The lines queue behind the guest curl
+// loop if it is still running and execute when it ends. At
+// most once per serve generation; if phase 1 is still
+// sending, the check reschedules once instead of interleaving
+// with the group send.
+- (void)scheduleServeRecoveryCheck:(NSUInteger)generation {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (generation != strongSelf.serveGeneration) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        if (strongSelf.serverListening || strongSelf.serveRecoverySent) return;
+        if (!strongSelf.phase1Complete) {
+            [strongSelf scheduleServeRecoveryCheck:generation];
+            return;
+        }
+        strongSelf.serveRecoverySent = YES;
+        [strongSelf appendEngineLog:@"Serve recovery: no server listening marker, asking the guest for the serve log"];
+        [[OCKernGlue shared] sendConsoleText:@"cat /tmp/opencode-serve.log\n"];
+        [[OCKernGlue shared] sendConsoleText:@"ss -ltn\n"];
+    });
+}
+
+// Phase 1 lines grouped to at most 512 typed bytes each. The
+// password group keeps stty -echo before the export and stty
+// echo after it: grouping is greedy over the line list, and
+// the first four lines total ~120 bytes, so they always land
+// in one group.
+- (NSArray<NSString *> *)buildPhase1Groups {
+    NSMutableArray<NSString *> *groups = [NSMutableArray array];
+    NSMutableString *current = [NSMutableString string];
+    NSUInteger currentBytes = 0;
+    for (NSString *line in [self phase1Lines]) {
+        NSUInteger lineBytes = [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (currentBytes > 0 && currentBytes + lineBytes > 512) {
+            [groups addObject:[current copy]];
+            [current setString:@""];
+            currentBytes = 0;
+        }
+        [current appendString:line];
+        currentBytes += lineBytes;
+    }
+    if (currentBytes > 0) [groups addObject:[current copy]];
+    return groups;
+}
+
+// Phase 1: the smallest typed script that starts the server.
+// Typed at the autologin shell (serial console ttyS0) after
+// the shell prompt ("termux@termx"); typing before the prompt
+// eats the script as login attempts (dceea4c). Node and
+// OpenCode are baked into the guest image, so this only
+// CHECKS them (a missing binary is an ERROR line, never a
+// download). Everything that can wait until the server is
+// healthy — the tools check, the socat tuning swap, app.py,
+// the PERF probes — lives in postServeBootstrap, delivered
+// as a file. Phase 1 stays near the last device-proven size
+// (~1.6 KB typed, 890ae96): the 761a293 form grew to ~3 KB
+// with the tuning lines inline, and the console input path
+// dropped bytes while the shell blocked (f114063). CI
+// asserts this payload stays at most 2048 bytes and parses
+// with bash -n (scripts/check-engine-bootstrap.py).
 //
-// Password: typed with echo off (`stty -echo` first), so the tty
-// never echoes it back into the console transcript the app logs.
-// The password is 32 hex chars, so it cannot break the quoting.
-- (NSString *)consoleBootstrap {
+// Password: typed with echo off (`stty -echo` first), so the
+// tty never echoes it back into the console transcript the
+// app logs. The password is 32 hex chars, so it cannot break
+// the quoting.
+- (NSArray<NSString *> *)phase1Lines {
     NSString *pw = [[OCSettings shared] ensureServerPassword];
     NSString *quotedPw = [pw stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
-    NSMutableString *b = [NSMutableString string];
-    [b appendString:@"echo OC-BOOTSTRAP-START\n"];
-    [b appendString:@"stty -echo\n"];
-    [b appendFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw];
-    [b appendString:@"stty echo\n"];
     // Server speed tuning, verified against the pinned 2.3.0
     // binary/source (env names and config keys read from the
     // shipped binary, not guessed): no update checks, no
@@ -1179,23 +1363,55 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // enabled: project file changes must keep flowing. The
     // config rides OPENCODE_CONFIG_CONTENT so a user
     // opencode.json in the guest is never overwritten.
-    [b appendString:@"export OPENCODE_DISABLE_AUTOUPDATE=1\n"];
-    [b appendString:@"export OPENCODE_DISABLE_MODELS_FETCH=1\n"];
-    [b appendString:@"export OPENCODE_CONFIG_CONTENT='{\"update\":\"disable\",\"share\":\"disabled\",\"formatter\":false,\"lsp\":false,\"warming\":false,\"watcher\":{\"ignore\":[\"node_modules\",\".git\",\"dist\",\"build\",\"target\",\".next\",\".cache\",\"__pycache__\",\".venv\",\"venv\"]}}'\n"];
-    [b appendString:@"echo \"PROGRESS 5 Checking Node...\"\n"];
-    [b appendString:@"command -v node >/dev/null 2>&1 && echo \"PROGRESS 55 Node ready\" || echo \"ERROR Node missing from image\"\n"];
-    [b appendString:@"command -v opencode >/dev/null 2>&1 && echo \"PROGRESS 85 OpenCode ready\" || echo \"ERROR OpenCode missing from image\"\n"];
-    // Tools are baked in too; a missing one is logged, never apt-
-    // installed at boot (it would vanish on the next reboot anyway).
+    // The server is the engine: it starts backgrounded, and
+    // the curl wait loop proves it answers in the guest; the
+    // "server listening" echo keeps the marker in guest.log.
+    // The password reaches curl only as
+    // $OPENCODE_SERVER_PASSWORD, so the literal never lands in
+    // the console transcript. Serve runs in --service mode so
+    // clients find OUR server through the service registration
+    // instead of spawning a sidecar; the service config is
+    // pre-written with the same Keychain password the native
+    // UI uses, or serve --service would generate a random one
+    // and lock the native UI out. Hostname 127.0.0.1: every
+    // consumer (vsock bridge, TUI, curl loop) reaches the
+    // server on loopback.
+    return @[
+        @"echo OC-BOOTSTRAP-START\n",
+        @"stty -echo\n",
+        [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
+        @"stty echo\n",
+        @"export OPENCODE_DISABLE_AUTOUPDATE=1\n",
+        @"export OPENCODE_DISABLE_MODELS_FETCH=1\n",
+        @"export OPENCODE_CONFIG_CONTENT='{\"update\":\"disable\",\"share\":\"disabled\",\"formatter\":false,\"lsp\":false,\"warming\":false,\"watcher\":{\"ignore\":[\"node_modules\",\".git\",\"dist\",\"build\",\"target\",\".next\",\".cache\",\"__pycache__\",\".venv\",\"venv\"]}}'\n",
+        @"echo \"PROGRESS 5 Checking Node...\"\n",
+        @"command -v node >/dev/null 2>&1 && echo \"PROGRESS 55 Node ready\" || echo \"ERROR Node missing from image\"\n",
+        @"command -v opencode >/dev/null 2>&1 && echo \"PROGRESS 85 OpenCode ready\" || echo \"ERROR OpenCode missing from image\"\n",
+        @"echo \"PROGRESS 90 Starting server...\"\n",
+        @"mkdir -p /home/termux/.config/opencode\n",
+        @"printf '{\"password\":\"%s\"}' \"$OPENCODE_SERVER_PASSWORD\" > /home/termux/.config/opencode/service.json\n",
+        @"chmod 600 /home/termux/.config/opencode/service.json\n",
+        @"nohup opencode serve --service --port 4096 --hostname 127.0.0.1 >/tmp/opencode-serve.log 2>&1 &\n",
+        @"for i in $(seq 1 60); do if curl -fsS -u \"opencode:$OPENCODE_SERVER_PASSWORD\" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then echo \"server listening\"; break; fi; sleep 2; done\n",
+        @"ss -ltn 2>/dev/null | grep -q ':4096' && echo \"Server on 4096 confirmed\" || echo \"ERROR Server did not start (see /tmp/opencode-serve.log)\"\n",
+    ];
+}
+
+// Post-serve tuning: everything phase 1 used to carry that
+// can wait until the server answers. Delivered as a file
+// through the server's file API after the first healthy
+// probe; only `sh /tmp/post-serve-bootstrap.sh` is typed.
+// The socat swap briefly restarts the guest-side proxies
+// after the server is already healthy; host bridge
+// connections are per-connection, so the restart is safe.
+// Echo markers match the old phase 1 strings exactly, so
+// device logs stay comparable across builds.
+- (NSString *)postServeBootstrap {
+    NSMutableString *b = [NSMutableString string];
+    // Tools are baked in too; a missing one is logged, never
+    // apt-installed at boot (it would vanish on the next
+    // reboot anyway).
     [b appendString:@"command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v rg >/dev/null 2>&1 && command -v gh >/dev/null 2>&1 && command -v bun >/dev/null 2>&1 && echo \"PROGRESS 89 Tools ready\" || echo \"ERROR A baked-in tool is missing (see above)\"\n"];
-    // V8 JIT check removed (2026-11-26): it answered the
-    // question and cost ~2-3 s before serve on every boot.
-    // Two device runs proved JIT works in the guest
-    // (default 308/284 ms vs forced-no-JIT 1448/1513 ms):
-    // LiveContainer launches with a debugger attached, which
-    // grants the whole app process executable memory, guest
-    // included. No separate JIT enabler is needed for the
-    // guest. (See KERNARIUM-BUILD.md.)
     // The vsock proxies: replace the image's plain socat units
     // with tuned listeners (backlog 64, TCP_NODELAY, 256 KB
     // buffers) so small HTTP requests are not delayed by Nagle
@@ -1213,88 +1429,35 @@ static NSString *OCEngineStripANSI(NSString *line) {
     [b appendString:@"pgrep -f 'socat VSOCK-LISTEN:8000' >/dev/null 2>&1 && echo \"vsock proxy 8000 tuned\" || (nohup socat VSOCK-LISTEN:8000,fork TCP:127.0.0.1:8000 >>/tmp/vsock-8000.log 2>&1 &)\n"];
     // The user's own app in /root/Projects: start it detached
     // whenever the engine starts, so it is up without anyone
-    // typing a command. The guest agent cannot start it itself:
-    // it treats its shell as read-only and refuses state-changing
-    // commands, and the server was never actually up (re-tested
-    // 2026-11-20: curl to 127.0.0.1:8000 fails, server.log still
-    // 0 bytes). Guarded on the file existing, so a missing
-    // app.py changes nothing. Run detached with nohup so it
-    // survives the bootstrap shell exiting, logging to
-    // /root/Projects/server.log. A failure here never blocks the
-    // engine start. NOTE: /root/Projects does not persist across
-    // boots yet (see KERNARIUM-ENGINE.md, PERSISTENCE-TODO), so on
-    // the first Kernarium build this is a no-op until the project
-    // is restored at boot; the command is wired and logs which way
-    // it went.
+    // typing a command. Guarded on the file existing, so a
+    // missing app.py changes nothing. Run detached with nohup
+    // so it survives the bootstrap shell exiting, logging to
+    // /root/Projects/server.log. A failure here never blocks
+    // the engine start.
     [b appendString:@"if [ -f /root/Projects/app.py ]; then (cd /root/Projects && nohup python3 app.py > server.log 2>&1 &); echo \"app.py started\"; else echo \"no app.py in guest\"; fi\n"];
-    // The server is the engine: it starts FIRST, backgrounded, and
-    // the CLI TUI joins that same server on 4096 (its sessions
-    // are the native UI's sessions). 5f307ff deleted this launch
-    // with the CLI mode, so nothing listened on 4096 and Threads
-    // could not load chats while the engine claimed to be running
-    // (2026-11-25, c360a14 device test). Restored from the desktop
-    // branch (9ccab19): the curl wait loop proves the server
-    // answers in the guest before the CLI starts, and the
-    // "server listening" echo keeps the marker in guest.log. The
-    // password reaches curl only as $OPENCODE_SERVER_PASSWORD, so
-    // the literal never lands in the console transcript.
-    [b appendString:@"echo \"PROGRESS 90 Starting server...\"\n"];
-    // The CLI TUI (and the mobile app pairing) find their server
-    // through the service registration file
-    // (~/.local/state/opencode/service.json): the client reads
-    // the URL + password there and reuses a healthy server
-    // instead of spawning its own sidecar. A plain `serve`
-    // writes no registration, so a client spawns its own
-    // sidecar on 49374 — the desktop did exactly that, and the
-    // renderer's bootstrap fetch to that sidecar failed (the
-    // e001c27 "Failed to fetch" error page). Running serve in
-    // --service mode registers OUR server (already proven up by
-    // the /api/info probe below) so the TUI adopts it. The
-    // service password comes from the service config file, not
-    // the environment, so the config is pre-written here with
-    // the same Keychain password the native UI uses — otherwise
-    // serve --service would generate a random one and lock
-    // the native UI out. Hostname 127.0.0.1: every consumer
-    // (vsock bridge, TUI, curl loop) reaches the server
-    // on loopback, and the registered URL is then unambiguous
-    // (a 0.0.0.0 bind would register an unusable URL).
-    [b appendString:@"mkdir -p /home/termux/.config/opencode\n"];
-    [b appendString:@"printf '{\"password\":\"%s\"}' \"$OPENCODE_SERVER_PASSWORD\" > /home/termux/.config/opencode/service.json\n"];
-    [b appendString:@"chmod 600 /home/termux/.config/opencode/service.json\n"];
-    [b appendString:@"nohup opencode serve --service --port 4096 --hostname 127.0.0.1 >/tmp/opencode-serve.log 2>&1 &\n"];
-    [b appendString:@"for i in $(seq 1 60); do if curl -fsS -u \"opencode:$OPENCODE_SERVER_PASSWORD\" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then echo \"server listening\"; break; fi; sleep 2; done\n"];
-    [b appendString:@"ss -ltn 2>/dev/null | grep -q ':4096' && echo \"Server on 4096 confirmed\" || echo \"ERROR Server did not start (see /tmp/opencode-serve.log)\"\n"];
     // Guest-side timing probes: one curl per hot endpoint,
     // written to the serve log and echoed to the console, so
-    // the next device log shows the server's own numbers next
-    // to the app's Net: lines. These also pay the first
+    // the device log shows the server's own numbers next to
+    // the app's Net: lines. These also pay the first
     // provider/model init cost inside the guest before the
     // user's first tap. The password rides the environment
     // variable only, never the transcript.
     [b appendString:@"for ep in info session model; do r=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{time_total}' -u \"opencode:$OPENCODE_SERVER_PASSWORD\" \"http://127.0.0.1:4096/api/$ep\" 2>/dev/null || echo '000 0'); echo \"PERF guest /api/$ep $r\" | tee -a /tmp/opencode-serve.log; done\n"];
-    // Phase 1 ends here: the server is up and the shell is about
-    // to go idle (the curl loop broke on the answer). Phase 2
-    // is separate injections (diagnosticsBootstrap after
-    // warm-up, terminalBootstrap on first Terminal open), sent
-    // only after the host's /api/info probe first succeeds.
-    // Typing the whole bootstrap at
-    // once overflows the tty input buffer while the shell is
-    // blocked in the curl loop, and the middle is dropped
-    // (977334d: the shell never got past `systemctl stop`, the
-    // desktop never started, no diagnostics file). Phase 1 is
-    // ~2 KB, so even the curl loop's 6 s cannot overflow the
-    // 4 KB buffer behind it.
     return b;
 }
 
-// Phase 2: everything after the server is up, split in two.
-// The diagnostics half goes after warm-up; the TUI half
-// (terminalBootstrap) goes only on first Terminal open, so
-// the TUI never competes with serve at boot. Both are sent
-// after the /api/info probe first succeeds, so the guest
-// shell is idle at its prompt and consumes each line as it
-// arrives. The TUI script's poll loop keeps the console
-// shell in the foreground until the TUI exits.
+// Phase 2: everything after the server is up, split in three.
+// The post-serve tuning script goes first (tools check, socat
+// swap, app.py, PERF probes — moved out of phase 1 so the
+// typed boot script stays small); the diagnostics half goes
+// after it, so its first snapshot already carries the PERF
+// lines; the TUI half (terminalBootstrap) goes only on first
+// Terminal open, so the TUI never competes with serve at
+// boot. All are sent after the /api/info probe first
+// succeeds, so the guest shell is idle at its prompt and
+// consumes each line as it arrives. The TUI script's poll
+// loop keeps the console shell in the foreground until the
+// TUI exits.
 // Phase 2b delivery: the CLI script goes to the guest as a
 // file, not as typed console input. Typing a multi-KB script
 // into the tty dropped bytes even into an idle shell (df597d2
@@ -1321,7 +1484,39 @@ static NSString *OCEngineStripANSI(NSString *line) {
     if (self.cliBootstrapSent) return;
     if (self.state == OCEngineStateStopped) return;
     self.cliBootstrapSent = YES;
-    [self deliverDiagnosticsBootstrap];
+    [self deliverPostServeBootstrap];
+}
+
+// Post-serve tuning delivery: file through the server API,
+// one typed `sh` line, console typing only as the fallback.
+// Diagnostics follow 5 s later so the PERF probes land in
+// the serve log before the first diagnostics snapshot reads
+// them.
+- (void)deliverPostServeBootstrap {
+    if (self.postServeBootstrapSent) return;
+    self.postServeBootstrapSent = YES;
+    OCSettings *settings = [OCSettings shared];
+    OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
+    NSData *data = [[self postServeBootstrap] dataUsingEncoding:NSUTF8StringEncoding];
+    __weak typeof(self) weakSelf = self;
+    [client writeFileAtPath:@"/tmp/post-serve-bootstrap.sh" content:data completion:^(NSString * _Nullable resolvedPath, NSError * _Nullable error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        if (!error && resolvedPath.length) {
+            [strongSelf appendEngineLog:@"Post-serve bootstrap started"];
+            [[OCKernGlue shared] sendConsoleText:@"sh /tmp/post-serve-bootstrap.sh"];
+        } else {
+            [strongSelf appendEngineLog:[NSString stringWithFormat:@"Post-serve bootstrap write failed (%@), falling back to console", error ? error.localizedDescription : @"no path"]];
+            [[OCKernGlue shared] sendConsoleText:[strongSelf postServeBootstrap]];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            typeof(self) innerSelf = weakSelf;
+            if (!innerSelf) return;
+            if (innerSelf.state == OCEngineStateStopped) return;
+            [innerSelf deliverDiagnosticsBootstrap];
+        });
+    }];
 }
 
 - (BOOL)terminalReady { return self.cliReady; }
@@ -1611,6 +1806,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.serverProbeEverOK = NO;
     self.lastProbeError = nil;
     self.lastProbeLoggedError = nil;
+    // A group send in flight aborts on the generation check;
+    // clear its state so a stale prompt cannot advance it.
+    self.phase1AwaitingPrompt = NO;
+    self.phase1Groups = nil;
+    self.phase1GroupIndex = 0;
+    self.phase1Complete = NO;
+    self.postServeBootstrapSent = NO;
     [self setServeProgress:0 status:nil];
 #ifdef OC_KERNARIUM_LINKED
     [[OCKernGlue shared] stopGuest];
@@ -1667,7 +1869,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
                     // t3 server), so the CLI no longer waits on
                     // any t3 marker or watchdog.
                     // Warm-up first (sessions, then models), then
-                    // the diagnostics bootstrap: the first user
+                    // the post-serve tuning script and the
+                    // diagnostics bootstrap: the first user
                     // tap should hit a warm server and a filled
                     // cache, not cold provider init. The TUI is
                     // not started here any more; it starts on

@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check engine bootstrap payloads
+        run: python3 scripts/check-engine-bootstrap.py
+
       - name: Select Xcode 27
         run: |
           ls -d /Applications/Xcode*.app
