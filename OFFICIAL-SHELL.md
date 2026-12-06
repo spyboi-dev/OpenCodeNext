@@ -612,6 +612,138 @@ the binary, the removed grain shader absent. CI proves
 compilation and linkage only; boot, power-off stop, and the
 setup-screen look are device checks below.
 
+## Light base build (96e29b7)
+
+f87cc4e booted on device and reached Settings, which proved the
+r2 image and its in-image boot script. The same test produced
+four complaints, all fixed in this build: the 475 MB image
+download, a startup background that read as static, a server
+header stuck on Reconnecting while the server answered, and a
+chat status line ("Connection to the model dropped · retry…")
+running off the right edge of the screen. The session subtitle
+also showed "root" as the project.
+
+The 475 MB was never the base. The r2 tree measured: TermX slim
+base 148 MB gz, plus /usr/local/bin 352 MB and /usr/local/lib
+119 MB of baked-in additions (Node tarball install, the
+OpenCode 2.3.0 binary, bun via npm -g) and apt packages (git,
+gh, jq, ripgrep, socat). The additions were the bloat, so the
+image split the TermX way:
+
+- Base image: plain TermX slim fix10, mirrored byte-identical
+  as release rootfs-termx-fix10 (gz 148,018,654 bytes, SHA-256
+  58a52f4d…; ext4 1,073,741,824 bytes, SHA-256 1d90a9d5…; two
+  parts, reassembly hash verified). App constants carry the
+  TermX pin.
+- Tool bundle: release t1 carries tools.tar.xz (121,046,012
+  bytes, SHA-256 06ba24c2…: OpenCode 2.3.0, Node 22.23.5, the
+  two vsock proxy units) and boot.sh (SHA-256 3b268245…). Phase
+  1 fetches boot.sh into the overlay when the pinned hash
+  differs (hash-verified before it replaces the live script;
+  a current script needs no network). First boot downloads and
+  verifies the bundle, extracts it to /opt/opencode-tools,
+  links the tools, apt-installs git/jq/ripgrep/socat/python3,
+  enables the vsock units, and writes the bundle marker last.
+  PROGRESS lines drive the startup window and extend the
+  health grace, so a minutes-long install never reads as a
+  failed boot. Tool links are re-made every boot: Node ships
+  npm/npx/corepack as relative symlinks, and linking the
+  symlink instead of its target broke npm (found in the
+  chroot proof, fixed, fixture-tested). bun and gh are not in
+  the bundle; the agent installs them on demand.
+- First download total: 148 MB base + 121 MB bundle. Updates
+  after this: base 148 MB (rare), tools = bundle only, script
+  fixes = kilobytes. The update row names the download size.
+- Migration: r1/r2 phones see a fingerprint mismatch, download
+  the 148 MB base, and install the bundle on first boot; the
+  overlay (config, data, projects) is kept. r2 stays
+  published.
+
+Guest RAM is device-decided now, mirroring TermX
+(TXComputeGuestMemoryMiB): physical RAM minus a 1 GiB reserve,
+rounded to the runtime's 64 MiB steps, capped by the
+address-space measurement (widest free run above 48 GiB) and
+the runtime ceiling min(9152 MiB, physical), floored at
+1024 MiB. A memory refusal steps down 512 MiB, at most three
+times, never below 768. The log line is auditable:
+"Guest resources: memoryMiB=… budgetAvailable=… reserve=…
+ceiling=…". Expected on the iPhone 15 Plus: well above 2048
+(TermX measures ~4608 MiB in LiveContainer). Boot config now
+records the verified image hash instead of "unrecorded"
+(fingerprint paths are compared canonicalized).
+
+Reconnect loop root cause, from code and the device log: the
+header state settles only on snapshot success, and the
+stream-drop handler cancelled the in-flight snapshot, so each
+drop restarted the REST read from zero — a stream dropping
+faster than the snapshot lands pins the header at Reconnecting
+while requests succeed. The watchdog's 4.5 s connect / 45 s
+idle deadlines, tuned for LAN servers, are also tight for a
+busy emulated guest (server heartbeats every 15 s, measured).
+Fixes: the snapshot is no longer cancelled on stream drop;
+loopback streams get 20 s / 90 s deadlines; the vsock bridge
+half-closes (shutdown SHUT_WR) on every pump exit and logs
+connection lifetimes; reconnect attempts are counted in the
+stream log. Chroot measurements: /api/event first byte 0.38 s,
+heartbeat every 15 s.
+
+Model drop: "Connection to the model dropped" is the server's
+provider.transport session error, not a client stream artifact.
+The serve config now sets provider timeouts (2.3.0
+Provider.Settings: chunkTimeout 300 s, headerTimeout 120 s,
+timeout 600 s for the built-in provider route) and the boot
+script sets guest TCP keepalives (60/15/4) so NAT idle cannot
+kill a long provider stream between chunks. A run error or
+retry landing in the transcript now triggers a diagnostics
+fetch, and the snapshot carries the last 100 serve-log lines,
+so the next failure names itself in engine.log. The
+diagnostics fetch itself was broken (FileNotFoundError): the
+read resolves relative to the server's default location,
+which is /root, while copies went to /home/termx and
+/root/Projects. The snapshot now copies to all three. The
+status line wraps inside the message column (3 lines, then
+tail-truncate); the Working line no longer sizes itself in an
+overlay.
+
+New sessions open in /home/termx: the guest server reports
+/root as its default location (HOME=/root; verified in the
+chroot: /api/location returns /root, and a session created
+with location /home/termx lands in the termx project). The
+app maps the loopback server's /root default to /home/termx;
+serve keeps running as root.
+
+Browser on demand: the boot script installs a global
+instructions file (/root/.config/opencode/AGENTS.md, marker
+v2, never clobbering a user file without our marker) with the
+exact recipe: apt-install chromium if missing, npm install -g
+playwright-core, launch with executablePath /usr/bin/chromium
+and --no-sandbox/--disable-gpu/--disable-dev-shm-usage, run
+scripts with NODE_PATH=$(npm root -g), screenshot into the
+project, close the browser. Chroot proof: chromium
+156.0.8078.129 installs and runs (--version), npm 10.9.9 runs,
+playwright-core installs. The screenshot itself is
+device-pending: Chromium's renderer traps under qemu-user
+(SIGTRAP), which is an emulator limit, not a guest defect.
+
+Startup background: 4×4 MeshGradient, 10 s cycle, interior
+points drift ±0.12–0.15 (edges anchored), each bloom's mix
+breathes ±0.08 on its own phase (0.0 / 2.1 / 4.2). 30 fps cap,
+paused off-scene, Reduce Motion static-textured, Reduce
+Transparency plain — unchanged.
+
+Build: commit 96e29b7, CI run 47690821917 green. Release
+official-shell-96e29b7: OpenCode-Official-96e29b7.ipa,
+60,076,390 bytes, SHA-256
+76ef76fb0e2c9371e2350e4a6d2cadf4fb7d47e813bc2c5096064457b2abb439.
+Verified locally after download: hash matches the release
+digest, five frameworks present, bundle dev.spyboy.opencode,
+MinimumOSVersion 26.0, boot-script pin and rootfs-termx-fix10
+strings in the binary. Tooling on kernarium-engine:
+build-tools-bundle.sh, opencode-boot-v2.sh,
+test-opencode-boot-v2.sh (commits 7d5dfb9-era bundle commit
+and 3bc2b0e). CI-and-local verification only; device proof
+pending.
+
 ## Device test
 
 Install over c8fa75d and tap Update. The boot must reach
@@ -686,3 +818,23 @@ session drawer, delete a chat, model picker, one tool call;
 localhost check (`python3 -m http.server 5000`, then
 127.0.0.1:5000 in Safari); startup window look judgment;
 screenshots/recording + OpenCode engine.log.
+
+96e29b7 device test: install over f87cc4e; the update row
+names 148 MB. First boot: startup shows Installing tools with
+progress, then the server starts; engine.log shows the
+Guest resources line with a device-decided memoryMiB (expected
+well above 2048) and rootfsSHA256 recorded. Second boot works
+with Wi-Fi off. Sessions, provider keys and projects survive
+the update. Settings header shows Connected within seconds of
+boot and stays; background 1 minute, foreground, Connected
+again without touching anything; engine.log shows at most one
+resubscribe per foreground return and long-lived bridge
+connections. "hi" on Big Pickle streams a reply to completion;
+kill the network mid-reply: a named error with Retry, text
+inside the screen. New session subtitle shows termx. Terminal:
+git/node/opencode versions answer, npm --version answers.
+Ask the agent to open example.com in a browser and screenshot
+it: first run installs (minutes), the screenshot appears in
+the project; second run reuses the install. Startup
+background visibly moves in a 5-second look, light and dark.
+Return engine.log + guest.log either way.
