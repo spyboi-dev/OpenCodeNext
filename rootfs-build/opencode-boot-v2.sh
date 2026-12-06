@@ -84,32 +84,74 @@ link_tools() {
   sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack"
 }
 
-# Receive the tool bundle from the app. A one-connection
-# perl listener (perl ships in the base image; python3 and
-# socat do not) writes whatever the app pushes to the
-# bundle path, then exits. The OC-RECV line is the signal
-# the app watches for: it connects through tx-vsock-bridge
-# and streams the bundle it already downloaded and
-# verified host-side. Arrival is proven by size + SHA-256,
-# never by the stream closing: a push that dies mid-file
-# leaves a short file whose size stops moving, which the
-# wait below names instead of hanging on.
+# Receive the tool bundle from the app. An accept-loop
+# perl listener (perl ships in the base image; python3
+# and socat do not) hash-checks every received copy and
+# replies OK only on a match — BAD otherwise, then it
+# accepts again — so a refused bridge stream, a probe
+# connection, or a damaged copy can never burn the one
+# accept and wedge the boot (2026-12-07: stuck at 10%).
+# The app retries until OK, so arrival is proven by the
+# receiver's own hash check; the wait below verifies
+# size + SHA-256 again before anything is extracted.
+# The receiver signals readiness with a file before the
+# OC-RECV line goes out, so the app never pushes at a
+# port that is not listening yet.
 recv_bundle() {
   local bundle="$OC_TMP_DIR/tools.tar.xz"
-  rm -f "$bundle"
+  local ready="$OC_TMP_DIR/tools-recv.ready"
+  local done_file="$OC_TMP_DIR/tools-recv.done"
+  rm -f "$bundle" "$ready" "$done_file"
+  cat >"$OC_TMP_DIR/recv.pl" <<'PERL'
+use IO::Socket::INET;
+my ($port, $file, $hash, $ready, $done) = @ARGV;
+$SIG{PIPE} = "IGNORE";
+$SIG{ALRM} = sub { exit 2 };
+alarm 600;
+my $s = IO::Socket::INET->new(LocalPort => $port, Listen => 5, ReuseAddr => 1) or die "listen: $!";
+open(R, ">", $ready) or die "ready: $!";
+close R;
+while (my $c = $s->accept) {
+  open(F, ">", $file) or die "open: $!";
+  binmode F;
+  my $b;
+  while (sysread($c, $b, 65536)) { syswrite(F, $b) }
+  close F;
+  my $h = `sha256sum $file`;
+  if ($h =~ /^$hash/) {
+    print $c "OK\n";
+    open(D, ">", $done) or die "done: $!";
+    close D;
+    exit 0;
+  }
+  print $c "BAD\n";
+}
+PERL
   # The receiver's stdout/stderr go to a file, never the
   # boot log pipe: a receiver still blocked in accept()
   # would otherwise hold the tee pipe open after a failed
   # receive, the boot script would never exit, and the
   # shell prompt Try Again waits for would never return.
-  perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>$ARGV[1],Listen=>1,ReuseAddr=>1)or die;$c=$s->accept;open(F,">",$ARGV[0])or die;binmode F;while(sysread($c,$b,65536)){syswrite(F,$b)}close F' "$bundle" "$OC_RECV_PORT" >"$OC_TMP_DIR/tools-recv.log" 2>&1 &
+  pkill -f "$OC_TMP_DIR/recv.pl" 2>/dev/null
+  sleep 0.2
+  setsid perl "$OC_TMP_DIR/recv.pl" "$OC_RECV_PORT" "$bundle" "$OC_BUNDLE_SHA256" "$ready" "$done_file" >"$OC_TMP_DIR/tools-recv.log" 2>&1 </dev/null &
   local recv_pid=$!
+  local i
+  for i in $(seq 25); do
+    [ -f "$ready" ] && break
+    sleep 0.2
+  done
+  if [ ! -f "$ready" ]; then
+    kill "$recv_pid" 2>/dev/null
+    echo "ERROR Couldn't download the tools — the guest receiver didn't start. Tap Try Again"
+    return 1
+  fi
   echo "OC-RECV tools.tar.xz $OC_RECV_PORT"
   echo "PROGRESS 25 Receiving tools"
-  local prev=-1 stable=0 i size
+  local prev=-1 stable=0 size
   for i in $(seq "${OC_RECV_WAIT_TRIES:-120}"); do
     size=$(stat -c %s "$bundle" 2>/dev/null || echo 0)
-    if [ "$size" = "$OC_BUNDLE_SIZE" ]; then
+    if [ -f "$done_file" ] && [ "$size" = "$OC_BUNDLE_SIZE" ]; then
       echo "PROGRESS 35 Verifying tools"
       if echo "$OC_BUNDLE_SHA256  $bundle" | sha256sum -c - >/dev/null 2>&1; then
         kill "$recv_pid" 2>/dev/null
@@ -129,12 +171,14 @@ recv_bundle() {
     prev=$size
     # Size stopped moving short of the full bundle: the
     # push died. Name it now instead of waiting out the
-    # whole window.
-    if [ "$stable" -ge 5 ]; then
+    # whole window. A receiver that exited without the
+    # done file (alarm, bind failure) is named too.
+    if [ "$stable" -ge 5 ] || ! kill -0 "$recv_pid" 2>/dev/null; then
       kill "$recv_pid" 2>/dev/null
       echo "ERROR Couldn't download the tools — the guest didn't receive them. Tap Try Again"
       return 1
     fi
+    echo "PROGRESS 28 Receiving tools · $((size / 1000000)) MB"
     sleep 2
   done
   kill "$recv_pid" 2>/dev/null

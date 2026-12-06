@@ -114,27 +114,55 @@ exit 0
 EOF
 chmod +x "$FIX/bin/"*
 
-# The host pusher: waits (OC_PUSH_DELAY seconds, the retry
-# case: the receiver is already listening when the push
-# starts late), then connects to the receiver port with
-# retries and streams the file, then half-closes.
+# The host pusher: implements the app's verified push
+# protocol — connect, stream, half-close, read the
+# receiver's verdict, retry until OK (bounded). Options:
+# OC_PUSH_DELAY (start late), OC_PUSH_PROBE=1 (burn one
+# empty connection first: the receiver must survive it),
+# OC_PUSH_FIRST (a different file for attempt 1: the
+# BAD-then-good case), OC_PUSH_ATTEMPTS (give up after N).
 cat > "$FIX/pusher.py" <<'EOF'
 import os, socket, sys, time
 path, port = sys.argv[1], int(sys.argv[2])
 time.sleep(float(os.environ.get("OC_PUSH_DELAY", "0")))
-data = open(path, "rb").read()
-deadline = time.time() + 30
-while True:
+attempts = int(os.environ.get("OC_PUSH_ATTEMPTS", "10"))
+first = os.environ.get("OC_PUSH_FIRST", "")
+deadline = time.time() + 60
+if os.environ.get("OC_PUSH_PROBE") == "1":
+    while True:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.close()
+            break
+        except OSError:
+            if time.time() > deadline:
+                sys.exit("pusher: probe never connected")
+            time.sleep(0.5)
+for attempt in range(1, attempts + 1):
+    send_path = first if (attempt == 1 and first) else path
+    data = open(send_path, "rb").read()
     try:
         s = socket.create_connection(("127.0.0.1", port), timeout=5)
-        break
     except OSError:
-        if time.time() > deadline:
-            sys.exit("pusher: receiver never accepted")
         time.sleep(0.5)
-s.sendall(data)
-s.shutdown(socket.SHUT_WR)
-s.close()
+        continue
+    s.sendall(data)
+    s.shutdown(socket.SHUT_WR)
+    s.settimeout(10)
+    reply = b""
+    try:
+        while b"OK" not in reply and b"BAD" not in reply:
+            chunk = s.recv(256)
+            if not chunk:
+                break
+            reply += chunk
+    except OSError:
+        pass
+    s.close()
+    if reply.startswith(b"OK"):
+        sys.exit(0)
+    time.sleep(0.5)
+sys.exit(3)
 EOF
 
 run_boot() {
@@ -159,9 +187,10 @@ run_boot() {
 
 fail() { echo "FAIL: $1" >&2; cat "$FIX/out.txt" >&2; exit 1; }
 
-# Case 1: happy path, pusher 5 s late (the receiver waits;
-# the push still lands and verifies).
-OC_PUSH_DELAY=5 python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
+# Case 1: happy path, pusher 5 s late and one empty probe
+# connection first (the receiver's accept loop must
+# survive the probe; the push still lands and verifies).
+OC_PUSH_DELAY=5 OC_PUSH_PROBE=1 python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
 PUSHER=$!
 run_boot
 wait $PUSHER
@@ -217,43 +246,66 @@ run_boot
 grep -q "leaving it untouched" "$OUT" || fail "unmarked user AGENTS.md not respected"
 grep -q "^mine$" "$FIX/root/.config/opencode/AGENTS.md" || fail "unmarked user AGENTS.md overwritten"
 
-# Case 3: damaged bundle (right size, wrong bytes) names
-# itself and fails the boot; no marker is written.
+# Case 3: damaged bundle only: the receiver replies BAD
+# to every attempt, the pusher gives up, and the boot
+# names the missing delivery; no marker is written.
 rm -rf "$FIX/tools" && mkdir -p "$FIX/tools"
-python3 "$FIX/pusher.py" "$FIX/tools-damaged.tar.xz" 14098 &
+OC_PUSH_ATTEMPTS=3 python3 "$FIX/pusher.py" "$FIX/tools-damaged.tar.xz" 14098 &
 PUSHER=$!
 if run_boot; then fail "damaged bundle boot unexpectedly succeeded"; fi
-wait $PUSHER
-grep -q "ERROR The tools download is damaged" "$OUT" || fail "damaged bundle not named"
+wait $PUSHER || true
+grep -q "ERROR Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "damaged bundle delivery not named"
 [ ! -f "$FIX/tools/.installed-v1" ] || fail "marker written for damaged bundle"
+
+# Case 3b: damaged first, good second: the receiver's
+# BAD loop accepts the retry and the boot succeeds.
+OC_PUSH_FIRST="$FIX/tools-damaged.tar.xz" python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
+PUSHER=$!
+run_boot
+wait $PUSHER
+grep -q "Tools bundle received" "$OUT" || fail "BAD-then-good bundle not received"
+[ -f "$FIX/tools/.installed-v1" ] || fail "BAD-then-good marker missing"
+grep -q "^server listening$" "$OUT" || fail "BAD-then-good boot did not reach listening"
 
 # Case 4: no push at all: the wait names the missing
 # delivery instead of hanging (short wait via the test
-# override).
+# override). Fresh tools dir: case 3b left the marker.
+rm -rf "$FIX/tools" && mkdir -p "$FIX/tools"
 if OC_RECV_WAIT_TRIES=6 run_boot; then fail "no-push boot unexpectedly succeeded"; fi
 grep -q "ERROR Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "missing delivery not named"
 
 # Case 5: bundle arrives but the guest has no DNS: the
 # network wait names it before apt runs.
+rm -rf "$FIX/tools" && mkdir -p "$FIX/tools"
 python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
 PUSHER=$!
 if OC_STUB_NO_DNS=1 OC_NET_WAIT_SECONDS=4 run_boot; then fail "no-network boot unexpectedly succeeded"; fi
 wait $PUSHER
 grep -q "ERROR Couldn't download packages — the guest has no network connection" "$OUT" || fail "no-network failure not named"
 
-# Case 6: phase 1 receiver shape: the perl one-liner the
-# app types accepts one push, and the hash wait the typed
-# lines run accepts only the pinned bytes.
+# Case 6: phase 1 receiver shape: the recv.pl the app
+# writes accepts in a loop, survives an empty probe
+# connection, replies BAD to a damaged copy and OK to
+# the pinned bytes, and installs the script itself
+# (mv + chmod + boot.ready) on OK.
 cp opencode-boot-v2.sh "$FIX/boot.sh.src"
 H="$(sha256sum "$FIX/boot.sh.src" | cut -d' ' -f1)"
-rm -f /tmp/boot.sh.new
-perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>14097,Listen=>1,ReuseAddr=>1)or die;$c=$s->accept;open(F,">","/tmp/boot.sh.new")or die;binmode F;while(sysread($c,$b,65536)){syswrite(F,$b)}close F' &
-python3 "$FIX/pusher.py" "$FIX/boot.sh.src" 14097
+mkdir -p "$FIX/p1bin"
+rm -f /tmp/boot.sh.new /tmp/boot.ready
+printf '%s' 'use IO::Socket::INET;$SIG{PIPE}='IGNORE';$SIG{ALRM}=sub{exit 2};alarm 240;$s=IO::Socket::INET->new(LocalPort=>$ARGV[0],Listen=>5,ReuseAddr=>1)or die;' >/tmp/recv.pl
+printf '%s' 'while($c=$s->accept){open(F,">",$ARGV[1]);syswrite(F,$b)while sysread($c,$b,65536);close F;' >>/tmp/recv.pl
+printf '%s' '$h=`sha256sum $ARGV[1]`;if($h=~/^$ARGV[2]/&&system("sudo install -m 0755 $ARGV[1] /usr/local/bin/opencode-boot.sh")==0){print $c "OK\n";' >>/tmp/recv.pl
+printf '%s' 'open(R,">","/tmp/boot.ready");close R;exit 0}print $c "BAD\n"}' >>/tmp/recv.pl
+perl -c /tmp/recv.pl >/dev/null || fail "phase1 recv.pl does not compile"
+PATH="$FIX/bin:$PATH" setsid perl /tmp/recv.pl 14097 /tmp/boot.sh.new "$H" >/tmp/recv.log 2>&1 </dev/null &
+OC_PUSH_PROBE=1 OC_PUSH_FIRST="$FIX/tools-damaged.tar.xz" python3 "$FIX/pusher.py" "$FIX/boot.sh.src" 14097 || fail "phase1 push never got OK"
 for i in $(seq 30); do
-  [ "$(sha256sum /tmp/boot.sh.new 2>/dev/null | cut -d' ' -f1)" = "$H" ] && break
+  [ -f /tmp/boot.ready ] && break
   sleep 1
 done
-[ "$(sha256sum /tmp/boot.sh.new | cut -d' ' -f1)" = "$H" ] || fail "phase1 receiver hash wait failed"
-rm -f /tmp/boot.sh.new
+[ -f /tmp/boot.ready ] || fail "phase1 receiver did not install the script"
+[ "$(sha256sum /usr/local/bin/opencode-boot.sh | cut -d' ' -f1)" = "$H" ] || fail "phase1 installed script hash mismatch"
+[ -x /usr/local/bin/opencode-boot.sh ] || fail "phase1 installed script not executable"
+rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.pl
 
-echo "OK opencode-boot-v2.sh fixture test (push receive, hash verify, network wait, failure names, idempotent)"
+echo "OK opencode-boot-v2.sh fixture test (verified push, probe/BAD survival, hash verify, network wait, failure names, idempotent)"
