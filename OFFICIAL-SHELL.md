@@ -478,6 +478,19 @@ phone, the swap rollback under a real kill, resume after
 background expiration, or how the motion reads on device —
 those are the device checks below.
 
+Build record: fix commit 43e9394, ShipSwift/Metal commit
+6181da8, compile fixes a5e7d60 + c8fa75d. CI run 47658720598
+green (bootstrap payloads, Settings restores, lifecycle/
+identity/Files, System Files/import-export, build, linkage,
+release). IPA OpenCode-Official-c8fa75d.ipa, 60,066,029
+bytes, SHA-256
+8aca91c093a5ff60270af87caecd7048bba2597ff17f4dd164dde11363711fb1,
+release official-shell-c8fa75d. Verified locally: bundle
+dev.spyboy.opencode, MinimumOSVersion 26.0, four engine/GPU
+framework hashes match the verified assets, no appex, and
+default.metallib contains the compiled startupGrainGradient
+shader.
+
 ## Device test
 
 Install over d27a4d9 and tap Update, keeping the app
