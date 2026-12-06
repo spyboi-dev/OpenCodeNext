@@ -51,8 +51,10 @@ struct SystemFilesView: View {
     } message: {
       Text(store.actionError ?? "")
     }
-    .sheet(item: shareBinding) { url in
-      ShareSheet(url: url) { store.send(.shareDismissed) }
+    .sheet(isPresented: sharePresented) {
+      if let url = store.shareURL {
+        ShareSheet(url: url) { store.send(.shareDismissed) }
+      }
     }
     .overlay {
       if let importing = store.importState {
@@ -151,10 +153,10 @@ struct SystemFilesView: View {
     )
   }
 
-  private var shareBinding: Binding<URL?> {
+  private var sharePresented: Binding<Bool> {
     Binding(
-      get: { store.shareURL },
-      set: { if $0 == nil { store.send(.shareDismissed) } }
+      get: { store.shareURL != nil },
+      set: { if !$0 { store.send(.shareDismissed) } }
     )
   }
 }
@@ -424,7 +426,7 @@ private struct SystemFolderView: View {
   }
 
   private var visibleEntries: [FileEntry] {
-    let entries = store.entries(in: path)
+    let entries = store.state.entries(in: path)
     guard !filter.isEmpty else { return entries }
     return entries.filter { $0.name.localizedStandardContains(filter) }
   }

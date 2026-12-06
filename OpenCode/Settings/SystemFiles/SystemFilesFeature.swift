@@ -187,7 +187,7 @@ struct SystemFilesFeature {
   @Dependency(\.haptics) var haptics
   @Dependency(\.pasteboard) var pasteboard
 
-  nonisolated private enum CancelID { case load(GuestPath), file, mutation, importFiles, share }
+  nonisolated private enum CancelID: Hashable { case load(GuestPath), file, mutation, importFiles, share }
 
   /// The route stack that lands on `path`: every ancestor
   /// below `/`, so back walks parents one by one.
