@@ -1,0 +1,301 @@
+#!/bin/bash
+# OpenCode guest boot: everything that must happen before the
+# server answers. The guest image is the plain TermX slim base
+# (148 MB); the OpenCode tools live in a bundle this script
+# installs into the persistent overlay on first boot:
+#
+#   1. Tools: download the bundle (OpenCode + Node + vsock
+#      units), verify its SHA-256, extract to /opt/opencode-tools,
+#      link the binaries into /usr/local/bin, apt-install the
+#      small package set (git, jq, ripgrep, socat, python3),
+#      start the vsock proxies, and write the bundle marker.
+#      Later boots see the marker and skip straight to serve,
+#      so they work offline.
+#   2. The browser recipe: a global AGENTS.md teaching the
+#      agent to install Chromium + playwright-core on demand.
+#   3. Home and config migration, the service config, and
+#      the serve launch with its listening check.
+#
+# The app fetches this script once (hash-checked in the typed
+# line), keeps it at /usr/local/bin/opencode-boot.sh in the
+# overlay, and invokes it with short typed lines, because
+# typed multi-line scripts lose whole groups on the serial
+# console while the shell is busy (device logs 2026-12-06).
+#
+# The server password arrives in OPENCODE_SERVER_PASSWORD,
+# exported by the app with echo off; it is never typed here.
+# Output goes to the console (the app watches for the
+# "server listening" and PROGRESS markers) and to
+# /tmp/opencode-boot.log, so a failed boot names its step.
+#
+# The OC_* roots default to the real guest paths; the fixture
+# test overrides them to run this exact script against a
+# scratch tree.
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+OC_OLD_HOME="${OC_OLD_HOME:-/home/termux}"
+OC_HOME="${OC_HOME:-/home/termx}"
+OC_ROOT_HOME="${OC_ROOT_HOME:-/root}"
+OC_BOOT_LOG="${OC_BOOT_LOG:-/tmp/opencode-boot.log}"
+OC_SERVE_LOG="${OC_SERVE_LOG:-/tmp/opencode-serve.log}"
+OC_TOOLS_DIR="${OC_TOOLS_DIR:-/opt/opencode-tools}"
+OC_BIN_DIR="${OC_BIN_DIR:-/usr/local/bin}"
+OC_SYSTEMD_DIR="${OC_SYSTEMD_DIR:-/etc/systemd/system}"
+OC_TMP_DIR="${OC_TMP_DIR:-/tmp}"
+OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-1}"
+OC_BUNDLE_URL="${OC_BUNDLE_URL:-https://github.com/spyboi-dev/opencode-ios/releases/download/t1/tools.tar.xz}"
+OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece}"
+OC_APT_PACKAGES="${OC_APT_PACKAGES:-git jq ripgrep socat python3}"
+OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-1}"
+
+# First-boot tool install. Everything lands in the overlay
+# (the base image is read-only), so it persists across boots
+# and base updates. The marker is written last: a boot that
+# dies mid-install retries the whole install next time, and
+# every step here is idempotent. A failure names itself and
+# stops the boot — serve without its tools would only fail
+# later and quieter.
+install_tools() {
+  local marker="$OC_TOOLS_DIR/.installed-v$OC_BUNDLE_VERSION"
+  if [ -f "$marker" ]; then
+    echo "Tools already installed (bundle v$OC_BUNDLE_VERSION)"
+    return 0
+  fi
+  echo "PROGRESS 15 Installing tools"
+  local bundle="$OC_TMP_DIR/tools.tar.xz"
+  local attempt
+  for attempt in 1 2 3; do
+    if curl -fsSL "$OC_BUNDLE_URL" -o "$bundle"; then
+      break
+    fi
+    echo "Tools download attempt $attempt failed"
+    sleep 5
+  done
+  if [ ! -s "$bundle" ]; then
+    echo "ERROR Couldn't download the tools — check your connection and tap Try Again"
+    return 1
+  fi
+  echo "PROGRESS 35 Verifying tools"
+  if ! echo "$OC_BUNDLE_SHA256  $bundle" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$bundle"
+    echo "ERROR The tools download is damaged — tap Try Again"
+    return 1
+  fi
+  echo "PROGRESS 50 Extracting tools"
+  sudo mkdir -p "$OC_TOOLS_DIR" || { echo "ERROR Couldn't create $OC_TOOLS_DIR"; return 1; }
+  if ! sudo tar -xJf "$bundle" -C "$OC_TOOLS_DIR" --strip-components=1; then
+    echo "ERROR Couldn't extract the tools"
+    return 1
+  fi
+  rm -f "$bundle"
+  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode"
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node"
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/npm" "$OC_BIN_DIR/npm"
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/npx" "$OC_BIN_DIR/npx"
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/corepack" "$OC_BIN_DIR/corepack"
+  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service"
+  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service"
+  echo "PROGRESS 65 Installing packages"
+  export DEBIAN_FRONTEND=noninteractive
+  if ! sudo apt-get update -o Acquire::Queue-Mode=access; then
+    sudo apt-get update -o Acquire::Queue-Mode=access || {
+      echo "ERROR Couldn't download packages — check your connection and tap Try Again"
+      return 1
+    }
+  fi
+  local apt_ok=0
+  for attempt in 1 2 3; do
+    if sudo apt-get install -o Acquire::Queue-Mode=access -y --no-install-recommends $OC_APT_PACKAGES; then
+      apt_ok=1
+      break
+    fi
+    echo "Package install attempt $attempt failed"
+    sleep 5
+  done
+  if [ "$apt_ok" != 1 ]; then
+    echo "ERROR Couldn't install packages — check your connection and tap Try Again"
+    return 1
+  fi
+  # The whole vsock bridge depends on socat's VSOCK-LISTEN.
+  # Via a file, not a pipe: grep -q closes the pipe on its
+  # first match, socat dies on SIGPIPE, and pipefail then
+  # fails the check for a socat that has the support.
+  socat -hh > "$OC_TMP_DIR/socat-hh.txt" 2>&1 || true
+  if ! grep -q "VSOCK-LISTEN" "$OC_TMP_DIR/socat-hh.txt"; then
+    echo "ERROR socat has no VSOCK-LISTEN support"
+    return 1
+  fi
+  sudo systemctl daemon-reload
+  if ! sudo systemctl enable --now opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service; then
+    echo "ERROR Couldn't start the vsock proxies"
+    return 1
+  fi
+  echo "PROGRESS 80 Checking tools"
+  if ! "$OC_BIN_DIR/opencode" --version >/dev/null 2>&1 || ! "$OC_BIN_DIR/node" --version >/dev/null 2>&1; then
+    echo "ERROR Tools installed but do not run"
+    return 1
+  fi
+  echo "Tools: $("$OC_BIN_DIR/opencode" --version 2>/dev/null) · node $("$OC_BIN_DIR/node" --version 2>/dev/null)"
+  echo "$OC_BUNDLE_VERSION" | sudo tee "$marker" >/dev/null
+  echo "Tools installed (bundle v$OC_BUNDLE_VERSION)"
+  return 0
+}
+
+# The browser recipe as a global instruction: OpenCode loads
+# $HOME/.config/opencode/AGENTS.md as global instructions for
+# every session (serve runs as root, so the root config is
+# the global one). Written only when absent or when our
+# marker version is older, so user edits survive; a user who
+# deletes the marker line keeps their file untouched.
+install_browser_recipe() {
+  local agents="$OC_ROOT_HOME/.config/opencode/AGENTS.md"
+  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode"
+  if [ -f "$agents" ]; then
+    local have
+    have=$(grep -o 'opencode-browser-recipe v[0-9]*' "$agents" 2>/dev/null | head -n1 | grep -o '[0-9]*$')
+    if [ -n "$have" ] && [ "$have" -ge "$OC_AGENTS_VERSION" ]; then
+      echo "Browser recipe already installed (v$have)"
+      return 0
+    fi
+    if [ -z "$have" ]; then
+      echo "Browser recipe: user AGENTS.md present without our marker — leaving it untouched"
+      return 0
+    fi
+  fi
+  sudo tee "$agents" >/dev/null <<EOF
+<!-- opencode-browser-recipe v$OC_AGENTS_VERSION -->
+
+# Browser on demand
+
+When a task needs a real browser (JS-heavy pages, clicking, forms, screenshots), install one in this guest. Check first, install only if missing:
+
+\`\`\`sh
+command -v chromium >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends chromium; }
+command -v playwright-core >/dev/null 2>&1 || npm ls -g playwright-core >/dev/null 2>&1 || npm install -g playwright-core
+\`\`\`
+
+The install persists in the guest overlay, so later tasks reuse it. Drive the browser with playwright-core and the system Chromium:
+
+\`\`\`js
+const { chromium } = require('playwright-core');
+const browser = await chromium.launch({
+  executablePath: '/usr/bin/chromium',
+  args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+});
+const page = await browser.newPage();
+await page.goto('https://example.com', { waitUntil: 'networkidle' });
+await page.screenshot({ path: 'screenshot.png' });
+await browser.close();
+\`\`\`
+
+Save screenshots inside the project directory so the app can show them. Always close the browser when done: guest RAM is shared with the OpenCode server. For plain reading of static pages, prefer curl or fetch over launching a browser.
+EOF
+  echo "Browser recipe installed (v$OC_AGENTS_VERSION)"
+}
+
+main() {
+  echo "OC-BOOTSTRAP-START"
+  if [ -z "$OPENCODE_SERVER_PASSWORD" ]; then
+    echo "ERROR OPENCODE_SERVER_PASSWORD is not set"
+    return 1
+  fi
+
+  install_tools || return 1
+  install_browser_recipe
+
+  # Home migration (compat): overlays from the pre-rename
+  # image carry the old home directory with the server's
+  # state and the user's files. Move its contents into the
+  # current home once, then leave a symlink at the old path
+  # so old sessions' stored paths keep resolving. Runs
+  # before serve starts; a failure logs by name and serve
+  # still starts. Idempotent: the symlink (or no old home)
+  # makes later boots log "nothing to move".
+  if [ -d "$OC_OLD_HOME" ] && [ ! -L "$OC_OLD_HOME" ]; then
+    sudo cp -a "$OC_OLD_HOME/." "$OC_HOME/" && sudo rm -rf "$OC_OLD_HOME" && sudo ln -s "$OC_HOME" "$OC_OLD_HOME" && echo "Home migration: moved $OC_OLD_HOME contents to $OC_HOME" || echo "Home migration failed"
+  else
+    echo "Home migration: nothing to move"
+  fi
+
+  # Config migration: serve runs as root with HOME=/root,
+  # so OpenCode's config, data, and state live under /root.
+  # Move the termx copies there once (provider auth and
+  # sessions move with them), then symlink the termx paths
+  # back so a termx-shell `opencode` sees the same config.
+  # /root becomes traversable (711) so the symlinks resolve
+  # for termx. Idempotent: a symlink or an absent source
+  # skips. Failure logs and serve still starts.
+  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" "$OC_ROOT_HOME/.local/share/opencode" "$OC_ROOT_HOME/.local/state/opencode"
+  sudo chmod 711 "$OC_ROOT_HOME"
+  for d in .config/opencode .local/share/opencode .local/state/opencode; do
+    s="$OC_HOME/$d"
+    r="$OC_ROOT_HOME/$d"
+    if [ -d "$s" ] && [ ! -L "$s" ]; then
+      if [ -e "$r" ] && [ -n "$(ls -A "$r")" ]; then
+        sudo cp -a "$s/." "$r/" && sudo rm -rf "$s"
+      else
+        sudo rm -rf "$r" && sudo mv "$s" "$r"
+      fi && sudo ln -s "$r" "$s" && echo "Config migration: $d" || echo "Config migration failed $d"
+    elif [ ! -e "$s" ]; then
+      mkdir -p "$(dirname "$s")" && ln -s "$r" "$s"
+    fi
+  done
+
+  # Server speed tuning, verified against the pinned 2.3.0
+  # binary/source (env names and config keys read from the
+  # shipped binary, not guessed): no update checks, no
+  # periodic models-catalog refresh (the bundled snapshot
+  # and KV cache still supply the model list), no sharing,
+  # no formatters, no LSP config work, no warming, watcher
+  # ignores for heavy dirs. Snapshots stay enabled: the
+  # chat's Changes/Revert depends on them. Filewatcher
+  # stays enabled: project file changes must keep flowing.
+  # The config rides OPENCODE_CONFIG_CONTENT so a user
+  # opencode.json in the guest is never overwritten.
+  export OPENCODE_DISABLE_AUTOUPDATE=1
+  export OPENCODE_DISABLE_MODELS_FETCH=1
+  # Provider stream timeouts (2.3.0 Provider.Settings): the
+  # guest reaches providers through NAT, and a model that
+  # thinks quietly between streamed chunks must not be read
+  # as a dropped connection. Generous chunk/header windows
+  # for the built-in provider route; TCP keepalives below
+  # keep the NAT mapping warm meanwhile.
+  export OPENCODE_CONFIG_CONTENT='{"update":"disable","share":"disabled","formatter":false,"lsp":false,"warming":false,"providers":{"opencode":{"settings":{"chunkTimeout":300000,"headerTimeout":120000,"timeout":600000}}},"watcher":{"ignore":["node_modules",".git","dist","build","target",".next",".cache","__pycache__",".venv","venv"]}}'
+  sudo sysctl -w net.ipv4.tcp_keepalive_time=60 net.ipv4.tcp_keepalive_intvl=15 net.ipv4.tcp_keepalive_probes=4 >/dev/null 2>&1 || true
+  echo "PROGRESS 90 Starting server"
+
+  # The service config lives with the root config; sudo tee
+  # writes it without the password ever being typed
+  # literally (it rides the environment variable). Serve
+  # runs in --service mode so clients find our server
+  # through the service registration instead of spawning a
+  # sidecar; the service config carries the same Keychain
+  # password the native UI uses, or serve --service would
+  # generate a random one and lock the native UI out.
+  printf '{"password":"%s"}' "$OPENCODE_SERVER_PASSWORD" | sudo tee "$OC_ROOT_HOME/.config/opencode/service.json" >/dev/null
+  sudo chmod 600 "$OC_ROOT_HOME/.config/opencode/service.json"
+
+  # Serve runs as root from the termx home directory: full
+  # file access for the agent, projects still under
+  # /home/termx. sudo strips the environment, so every
+  # tuning variable is passed explicitly. Hostname
+  # 127.0.0.1: every consumer (vsock bridge, TUI, the curl
+  # loop below) reaches the server on loopback.
+  cd "$OC_HOME" || { echo "ERROR cannot enter $OC_HOME"; return 1; }
+  nohup sudo env HOME="$OC_ROOT_HOME" OPENCODE_SERVER_PASSWORD="$OPENCODE_SERVER_PASSWORD" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_CONFIG_CONTENT="$OPENCODE_CONFIG_CONTENT" opencode serve --service --port 4096 --hostname 127.0.0.1 >"$OC_SERVE_LOG" 2>&1 &
+
+  # The curl wait loop proves the server answers in the
+  # guest; the "server listening" echo is the marker the
+  # app's health probe waits for.
+  for i in $(seq 60); do
+    if curl -fs -u "opencode:$OPENCODE_SERVER_PASSWORD" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then
+      echo "server listening"
+      break
+    fi
+    sleep 2
+  done
+  ss -ltn 2>/dev/null | grep -q ':4096' && echo "Server on 4096 confirmed" || echo "ERROR Server did not start"
+}
+
+set -o pipefail
+main 2>&1 | tee -a "$OC_BOOT_LOG"
