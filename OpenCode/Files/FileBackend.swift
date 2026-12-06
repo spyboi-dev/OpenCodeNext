@@ -70,7 +70,7 @@ extension FileBackend {
   /// are built only from `GuestPath` values, single-quoted.
   nonisolated static func live(client: OpenCodeClient) -> FileBackend {
     FileBackend(
-      list: { server, directory in
+      list: { (server: OpenCodeServer, directory: GuestPath) async throws(FileBackendError) -> [FileEntry] in
         do {
           let entries = try await client.systemFilesList(server, directory.rawValue)
           return entries.compactMap { entry in
@@ -107,14 +107,14 @@ extension FileBackend {
         }
         return stats
       },
-      read: { server, path, maxBytes in
+      read: { (server: OpenCodeServer, path: GuestPath, maxBytes: Int64) async throws(FileBackendError) -> Data in
         do {
           return try await client.systemFileRead(server, path.rawValue, maxBytes)
         } catch {
           throw FileBackend.mapError(error)
         }
       },
-      write: { server, path, data in
+      write: { (server: OpenCodeServer, path: GuestPath, data: Data) async throws(FileBackendError) -> Void in
         do {
           try await client.systemFileWrite(server, path.rawValue, data)
         } catch {
@@ -124,23 +124,23 @@ extension FileBackend {
       upload: { server, path, file in
         client.systemFileUpload(server, path.rawValue, file)
       },
-      mkdir: { server, path in
-        try await runChecked(client: client, server: server, command: "mkdir -p -- \(shellQuoted(path.rawValue))")
+      mkdir: { (server: OpenCodeServer, path: GuestPath) async throws(FileBackendError) -> Void in
+        _ = try await runChecked(client: client, server: server, command: "mkdir -p -- \(shellQuoted(path.rawValue))")
       },
-      rename: { server, from, to in
+      rename: { (server: OpenCodeServer, from: GuestPath, to: GuestPath) async throws(FileBackendError) -> Void in
         guard !from.isProtectedTopLevel else {
           throw FileBackendError.permission("That folder can’t be renamed.")
         }
-        try await runChecked(client: client, server: server, command: "mv -- \(shellQuoted(from.rawValue)) \(shellQuoted(to.rawValue))")
+        _ = try await runChecked(client: client, server: server, command: "mv -- \(shellQuoted(from.rawValue)) \(shellQuoted(to.rawValue))")
       },
-      delete: { server, path in
+      delete: { (server: OpenCodeServer, path: GuestPath) async throws(FileBackendError) -> Void in
         guard !path.isProtectedTopLevel else {
           throw FileBackendError.permission("That folder can’t be deleted.")
         }
-        try await runChecked(client: client, server: server, command: "rm -rf -- \(shellQuoted(path.rawValue))")
+        _ = try await runChecked(client: client, server: server, command: "rm -rf -- \(shellQuoted(path.rawValue))")
       },
-      copy: { server, from, to in
-        try await runChecked(client: client, server: server, command: "cp -a -- \(shellQuoted(from.rawValue)) \(shellQuoted(to.rawValue))")
+      copy: { (server: OpenCodeServer, from: GuestPath, to: GuestPath) async throws(FileBackendError) -> Void in
+        _ = try await runChecked(client: client, server: server, command: "cp -a -- \(shellQuoted(from.rawValue)) \(shellQuoted(to.rawValue))")
       },
       symlinks: { server, root in
         let command = "find \(shellQuoted(root.rawValue)) -type l -printf '%p\\t%l\\n'"
@@ -154,7 +154,7 @@ extension FileBackend {
         }
         return targets
       },
-      fileCount: { server, root in
+      fileCount: { (server: OpenCodeServer, root: GuestPath) async throws(FileBackendError) -> Int in
         let result = try await runChecked(client: client, server: server, command: "find \(shellQuoted(root.rawValue)) -type f | wc -l")
         return Int(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
       }
@@ -197,13 +197,13 @@ nonisolated extension FileBackend: DependencyKey {
     FileBackend(
       list: { _, _ in [] },
       stat: { _, _ in [:] },
-      read: { _, _, _ in throw FileBackendError.server(status: nil, message: "Unimplemented") },
-      write: { _, _, _ in throw FileBackendError.server(status: nil, message: "Unimplemented") },
+      read: { (_: OpenCodeServer, _: GuestPath, _: Int64) async throws(FileBackendError) -> Data in throw FileBackendError.server(status: nil, message: "Unimplemented") },
+      write: { (_: OpenCodeServer, _: GuestPath, _: Data) async throws(FileBackendError) -> Void in throw FileBackendError.server(status: nil, message: "Unimplemented") },
       upload: { _, _, _ in AsyncThrowingStream { $0.finish(throwing: FileBackendError.server(status: nil, message: "Unimplemented")) } },
-      mkdir: { _, _ in throw FileBackendError.server(status: nil, message: "Unimplemented") },
-      rename: { _, _, _ in throw FileBackendError.server(status: nil, message: "Unimplemented") },
-      delete: { _, _ in throw FileBackendError.server(status: nil, message: "Unimplemented") },
-      copy: { _, _, _ in throw FileBackendError.server(status: nil, message: "Unimplemented") },
+      mkdir: { (_: OpenCodeServer, _: GuestPath) async throws(FileBackendError) -> Void in throw FileBackendError.server(status: nil, message: "Unimplemented") },
+      rename: { (_: OpenCodeServer, _: GuestPath, _: GuestPath) async throws(FileBackendError) -> Void in throw FileBackendError.server(status: nil, message: "Unimplemented") },
+      delete: { (_: OpenCodeServer, _: GuestPath) async throws(FileBackendError) -> Void in throw FileBackendError.server(status: nil, message: "Unimplemented") },
+      copy: { (_: OpenCodeServer, _: GuestPath, _: GuestPath) async throws(FileBackendError) -> Void in throw FileBackendError.server(status: nil, message: "Unimplemented") },
       symlinks: { _, _ in [:] },
       fileCount: { _, _ in 0 }
     )

@@ -47,7 +47,7 @@ struct SystemFilesTests {
     let store = TestStore(initialState: SystemFilesFeature.State(server: server)) {
       SystemFilesFeature()
     } withDependencies: {
-      $0.fileBackend = backend(list: { _, _ in throw FileBackendError.server(status: 500, message: "The server returned HTTP 500.") })
+      $0.fileBackend = backend(list: { (_: OpenCodeServer, _: GuestPath) async throws(FileBackendError) -> [FileEntry] in throw FileBackendError.server(status: 500, message: "The server returned HTTP 500.") })
     }
     let skills = SystemFilesFeature.Shortcut.skills.path
     await store.send(.folderAppeared(skills)) {
@@ -62,7 +62,7 @@ struct SystemFilesTests {
     let store = TestStore(initialState: SystemFilesFeature.State(server: server)) {
       SystemFilesFeature()
     } withDependencies: {
-      $0.fileBackend = backend(list: { _, _ in throw FileBackendError.server(status: 500, message: "The server returned HTTP 500.") })
+      $0.fileBackend = backend(list: { (_: OpenCodeServer, _: GuestPath) async throws(FileBackendError) -> [FileEntry] in throw FileBackendError.server(status: 500, message: "The server returned HTTP 500.") })
     }
     let path = GuestPath("/etc/gone")!
     await store.send(.folderAppeared(path)) {
