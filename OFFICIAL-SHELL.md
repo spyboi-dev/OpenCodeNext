@@ -146,6 +146,56 @@ WebRTC; the four engine/GPU binary hashes match the assets
 above; no app extensions. Boot and chat remain device-test
 territory.
 
+Second device test (2026-12-06, f114063): the runtime loaded
+and the guest booted to the login prompt — the GPU framework
+fix is proven on device — but the server never started (PERF
+guest all 000). The guest console shows the phase 1 bootstrap
+corrupting mid-block: lines after the blocking `systemctl
+stop` arrive without prompts, then a continuation prompt and
+"-bash: syntax error near unexpected token (". Phase 1 had
+grown from the last device-proven ~1.7 KB typed block (890ae96)
+to 3,020 bytes in 761a293 (socat tuning swap, config JSON, PERF
+probes added; 761a293 itself was never device-tested), and the
+console input path dropped bytes while the shell blocked, so
+the serve launch was lost. Fix (6fedd50): phase 1 is 1,326
+bytes (env tuning, Node/OpenCode checks, service.json, serve
+launch, wait loop), typed in prompt-awaited groups of at most
+512 bytes with per-group timeout and generation guards; the
+tools check, socat swap, app.py start and PERF probes moved to
+a post-serve script delivered as a file after the first
+healthy probe, echo markers unchanged; if the server-listening
+marker never arrives, two recovery lines (serve log, ss) are
+typed once per serve generation. CI now extracts every
+bootstrap payload, runs bash -n on each, and fails if phase 1
+exceeds 2048 bytes (scripts/check-engine-bootstrap.py; local
+and CI runs: phase1 1,326 bytes in 3 groups 457/452/417,
+postServe 1,694, diagnostics 1,227, terminal 1,325, all
+bash -n clean).
+
+Startup window redesign (ec06304, user direction 2026-12-06):
+the Continue button and the elapsed clock are removed; the
+gate leaves only when the server runs, or stays with Try Again
+on failure. The window is rebuilt on the app's ThemePalette
+tokens and Motion roles: app mark and wordmark, one status
+line, a thin progress bar from real progress (indeterminate
+until a fraction exists), the three stages (System image,
+Engine, Server) with done/working/waiting/failed states, and
+actions only when actionable (Update + Start, Try Again, Log
+always). Reduce Motion and Reduce Transparency collapse the
+entrance; the gate crossfades out on the frame the app enters.
+
+Fixed build: commits 6fedd50 + ec06304, run 47616145027 green
+(bootstrap payload check, linkage, @rpath closure and framework
+hashes all pass). Release official-shell-ec06304:
+OpenCode-Official-ec06304.ipa, 59,721,203 bytes, SHA-256
+964bf72209a218d41db28794d864f30dfa0789f3a205e500da777c92081200cf.
+Verified locally after download: Payload/OpenCode.app present;
+Frameworks contains KRuntime_6_18_4K, MesaEGL, MesaGallium,
+KosmicKrisp and WebRTC with the four engine/GPU binary hashes
+matching the assets above; no app extensions. CI proves shell
+syntax and linkage, not boot: server start, chat and the new
+startup look remain device-test territory.
+
 Build fixes on the way (each its own commit): -skipMacroValidation
 for SPM macro trust; runner-limit survival (disk, incremental,
 concurrency cap, error capture); explicit DeferredRetries init
@@ -158,12 +208,15 @@ cleanup; OC_KERNARIUM_LINKED defined for the engine glue.
 
 ## Device test
 
-Install over 79509d3; the guest image is already on the
+Install over f114063; the guest image is already on the
 device, so no re-download is expected. Do not delete the old
 fallback app yet. Confirm the startup gate reaches the
-official UI connected.
+official UI connected, and judge the new startup window (no
+Continue button, no clock).
 Send "hey" on DeepSeek and on Big Pickle. Check the session
 drawer, delete a chat, open the model picker, run a tool call.
 Localhost: in a session run `python3 -m http.server 5000`, then
 open 127.0.0.1:5000 in Safari. Send back screenshots or a
-recording plus the OpenCode engine.log.
+recording plus the OpenCode engine.log — it should show
+"server listening", PERF lines with real status codes, and
+Net:/Chat: lines.
