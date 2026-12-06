@@ -49,7 +49,7 @@ struct EngineStartupView: View {
       }
       .scrollBounceBehavior(.basedOnSize)
     }
-    .background(ThemePalette.groupedCanvas.ignoresSafeArea())
+    .background(StartupBackground().ignoresSafeArea())
     .safeAreaInset(edge: .bottom, spacing: 0) { actions }
     .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: engine.phase)
     .onChange(of: isFailed) { _, failed in
@@ -68,6 +68,11 @@ struct EngineStartupView: View {
 
   // MARK: - Brand and status
 
+  private struct MarkGlow {
+    var scale: CGFloat = 0.8
+    var opacity: Double = 0
+  }
+
   private var poseReduced: Bool { reduceMotion || reduceTransparency }
 
   private var brand: some View {
@@ -76,6 +81,40 @@ struct EngineStartupView: View {
         .resizable()
         .scaledToFit()
         .frame(width: 56, height: 56)
+        .background {
+          // One soft accent glow sweep behind the mark on
+          // appear, then rest: a breath, not a light show.
+          // Reduce Motion keeps the mark plain.
+          if !reduceMotion {
+            Circle()
+              .fill(
+                RadialGradient(
+                  colors: [ThemePalette.accent.opacity(0.28), .clear],
+                  center: .center,
+                  startRadius: 4,
+                  endRadius: 64
+                )
+              )
+              .frame(width: 128, height: 128)
+              .keyframeAnimator(initialValue: MarkGlow(), trigger: appeared) { content, glow in
+                content
+                  .scaleEffect(glow.scale)
+                  .opacity(glow.opacity)
+              } keyframes: { _ in
+                KeyframeTrack(\.scale) {
+                  CubicKeyframe(0.8, duration: 0.01)
+                  CubicKeyframe(1.15, duration: 1.1)
+                }
+                KeyframeTrack(\.opacity) {
+                  CubicKeyframe(0, duration: 0.01)
+                  CubicKeyframe(1, duration: 0.35)
+                  CubicKeyframe(0, duration: 0.75)
+                }
+              }
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
+          }
+        }
         .accessibilityHidden(true)
       Text("OpenCode")
         .font(.largeTitle.weight(.semibold))
@@ -214,7 +253,7 @@ struct EngineStartupView: View {
               .frame(width: proxy.size.width * CGFloat(clampedProgress))
               .overlay {
                 if isDownloading && !reduceMotion {
-                  ProgressShimmer()
+                  SWShimmerBand(duration: 1.6, delay: 0.4)
                 }
               }
               .clipShape(Capsule())
@@ -292,23 +331,10 @@ struct EngineStartupView: View {
       RoundedRectangle(cornerRadius: 16).strokeBorder(ThemePalette.border, lineWidth: 0.5)
     }
     .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.08), radius: 16, y: 6)
-    // One decaying shake per failure (ShipSwift Change Effects
-    // technique, implemented from its documented parameters):
-    // amplitude ~6pt settling to rest in under half a second.
-    // Reduce Motion never bumps the trigger, so the card rests.
-    .keyframeAnimator(initialValue: 0.0, trigger: failureTrigger) { content, offset in
-      content.offset(x: offset)
-    } keyframes: { _ in
-      KeyframeTrack {
-        CubicKeyframe(6, duration: 0.07)
-        CubicKeyframe(-5, duration: 0.07)
-        CubicKeyframe(4, duration: 0.07)
-        CubicKeyframe(-3, duration: 0.07)
-        CubicKeyframe(2, duration: 0.07)
-        CubicKeyframe(-1, duration: 0.07)
-        CubicKeyframe(0, duration: 0.06)
-      }
-    }
+    // One decaying shake per failure (ShipSwift swShake, adapted
+    // in StartupChangeEffects.swift): amplitude 6pt. Reduce
+    // Motion never bumps the trigger, so the card rests.
+    .swShake(trigger: failureTrigger, amplitude: 6)
     .opacity(appeared ? 1 : 0)
     .allowsHitTesting(appeared)
     .accessibilityHidden(!appeared)
@@ -350,9 +376,9 @@ struct EngineStartupView: View {
   /// system symbol-replace transition morphs Waiting into Done
   /// or Failed instead of cutting; the working stage keeps its
   /// spinner. Landing on Done fires one accent ping ring
-  /// (ShipSwift Change Effects technique, implemented from its
-  /// documented parameters). Under Reduce Motion the flip is a
-  /// plain fade and no ring plays.
+  /// (ShipSwift swPing, adapted in StartupChangeEffects.swift).
+  /// Under Reduce Motion the flip is a plain fade and no ring
+  /// plays.
   private struct StageSymbolView: View {
     let state: RowState
     let reduceMotion: Bool
@@ -372,36 +398,11 @@ struct EngineStartupView: View {
             .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace.downUp))
             .transition(.opacity)
         }
-        if pingTrigger > 0 && !reduceMotion {
-          Circle()
-            .strokeBorder(ThemePalette.accent, lineWidth: 1.5)
-            .frame(width: 22, height: 22)
-            .keyframeAnimator(initialValue: PingValues(), trigger: pingTrigger) { content, values in
-              content
-                .scaleEffect(values.scale)
-                .opacity(values.opacity)
-            } keyframes: { _ in
-              KeyframeTrack(\.scale) {
-                CubicKeyframe(0.6, duration: 0.01)
-                CubicKeyframe(1.9, duration: 0.55)
-              }
-              KeyframeTrack(\.opacity) {
-                CubicKeyframe(0.75, duration: 0.01)
-                CubicKeyframe(0, duration: 0.55)
-              }
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
       }
+      .swPing(trigger: pingTrigger, color: ThemePalette.accent, rings: 1)
       .onChange(of: state) { _, newState in
         if newState == .done && !reduceMotion { pingTrigger += 1 }
       }
-    }
-
-    private struct PingValues {
-      var scale: CGFloat = 0.6
-      var opacity: Double = 0
     }
 
     private var symbolName: String {
@@ -497,33 +498,6 @@ struct EngineStartupView: View {
   }
 
   // MARK: - Log
-
-  /// A slow, low-contrast shine sweeping the progress fill while
-  /// bytes move (ShipSwift SWShimmer technique, implemented from
-  /// its documented parameters). Present only while downloading;
-  /// Reduce Motion removes it at the call site.
-  private struct ProgressShimmer: View {
-    @State private var phase: CGFloat = -1
-
-    var body: some View {
-      GeometryReader { proxy in
-        LinearGradient(
-          colors: [.clear, .white.opacity(0.22), .clear],
-          startPoint: .leading,
-          endPoint: .trailing
-        )
-        .frame(width: proxy.size.width * 0.45)
-        .offset(x: phase * proxy.size.width)
-        .onAppear {
-          withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
-            phase = 1.6
-          }
-        }
-      }
-      .allowsHitTesting(false)
-      .accessibilityHidden(true)
-    }
-  }
 
   // MARK: - Press feedback
 

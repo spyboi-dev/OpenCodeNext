@@ -453,14 +453,24 @@ with a spring press (scale 0.97, spring back; adapted from
 SwiftMotion by ajagatobby, MIT), progress percent/MB digits
 roll via numericText with a spring bar fill, stage symbols
 morph via symbol-replace with a spring, status line crossfades
-via the existing swap transition. Outcome effects (ShipSwift
-Change Effects techniques, implemented from documented
-parameters): one accent ping ring + success haptic when a
-stage lands on Done, one decaying ~6pt shake + error haptic
-per failure, and a slow low-contrast shimmer on the progress
-fill only while bytes move. All trigger-driven; Reduce Motion
-collapses every effect (haptics follow system settings). No
-shaders, no particles; the approved top style is unchanged.
+via the existing swap transition. Outcome effects from
+ShipSwift source (signerlabs/ShipSwift, MIT; adapted in
+StartupChangeEffects.swift): swPing one accent ring + success
+haptic when a stage lands on Done, swShake one decaying 6pt
+shake + error haptic per failure, SWShimmer band on the
+progress fill only while bytes move. Background: SWGrainGradient
+Metal stitchable shader (StartupGrainGradient.metal +
+StartupBackground.swift) — a slow tri-color grain field in
+canvas-derived colors with a subtle accent drift behind the
+approved layout, 30 fps cap, paused off-scene; light mode
+derives a light field from the same tokens. One soft accent
+glow sweep behind the mark on appear. Progress keeps the
+shimmer only (no second shader sheen). Reduce Motion freezes
+the shader and collapses every effect (haptics follow system
+settings); Reduce Transparency removes the shader. The stage
+card keeps its solid surface and the top style is unchanged.
+Project.swift needs no change: the OpenCode folder glob
+already compiles .metal sources (six existing shader files).
 
 CI proves compilation, linkage, and grep-level invariants
 only. It cannot prove the install finalizes on the user's
