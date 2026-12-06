@@ -307,7 +307,7 @@ nonisolated extension OpenCodeClient {
     return systemFileEntries(payload, path: path)
   }
 
-  nonisolated static func systemFileEntries(_ payload: DirectoryListingPayload, path: String) -> [SystemFileEntry] {
+  private nonisolated static func systemFileEntries(_ payload: DirectoryListingPayload, path: String) -> [SystemFileEntry] {
     let location = payload.location.directory
     let directory = ServerPath.resolve(path, against: location)
     return payload.data.compactMap { entry in

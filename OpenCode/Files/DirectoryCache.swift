@@ -5,7 +5,12 @@ import Foundation
 /// invalidate the affected directories; stat facts fill lazily
 /// for rows that lack them, with in-flight dedupe so one
 /// folder never stats twice at once.
-actor DirectoryCache {
+actor DirectoryCache: Equatable {
+  /// Identity only: the cache lives in ignored reducer state,
+  /// so equality never compares contents.
+  nonisolated static func == (lhs: DirectoryCache, rhs: DirectoryCache) -> Bool {
+    lhs === rhs
+  }
   nonisolated struct Listing: Equatable, Sendable {
     var entries: [FileEntry]
     var generation: Int
