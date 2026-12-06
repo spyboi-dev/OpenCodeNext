@@ -141,9 +141,12 @@ jobs:
           grep -q "FileOperations.copyLocalToGuest" OpenCode/Session/ImportProjectFeature.swift
           grep -q "FileOperations.copyGuestToLocal" OpenCode/Session/ExportProjectFeature.swift
           grep -q "FileOperations.copyLocalFilesToGuest" OpenCode/Settings/SystemFiles/SystemFilesFeature.swift
-          # Serve runs as root with HOME=/root; config migrated.
-          grep -q "sudo env HOME=/root" OpenCode/Engine/OCEngine.m
-          grep -q "Config migration:" OpenCode/Engine/OCEngine.m
+          # Serve runs as root with HOME=/root; the config
+          # migration and serve launch live in the guest
+          # image's opencode-boot.sh (fixture-tested at image
+          # build), invoked from phase 1. The post-serve
+          # script still proves the serve user on device.
+          grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
           grep -q "Serve user:" OpenCode/Engine/OCEngine.m
           # Browser uses the existing file routes plus the shell
           # route for mkdir/rename/delete; no invented endpoints.
