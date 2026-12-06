@@ -62,10 +62,6 @@ struct EngineStartupView: View {
     .sheet(isPresented: $showingLog) { logSheet }
   }
 
-  private func startupPressEffect() -> some View {
-    modifier(StartupPressEffect())
-  }
-
   // MARK: - Brand and status
 
   private struct MarkGlow {
@@ -471,7 +467,7 @@ struct EngineStartupView: View {
     .openCodePrimaryButton()
     .tint(ThemePalette.sendButtonBackground)
     .foregroundStyle(ThemePalette.sendButtonForeground)
-    .startupPressEffect()
+    .modifier(StartupPressEffect())
     .accessibilityIdentifier(identifier)
   }
 
@@ -489,7 +485,7 @@ struct EngineStartupView: View {
         .frame(minHeight: 44)
     }
     .openCodeSecondaryButton()
-    .startupPressEffect()
+    .modifier(StartupPressEffect())
     .accessibilityIdentifier(identifier)
   }
 
