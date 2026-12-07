@@ -52,9 +52,12 @@ extern const long long kOCToolBundleSize;
 // or stale, verify each against its pin, and keep it in
 // toolsDirectory. Progress (0..1 overall, step, bytes
 // received, bytes total) is called on the main queue;
-// completion exactly once, on the main queue. Three
-// attempts per file; a hash mismatch re-downloads once,
-// then fails as damaged.
+// completion exactly once, on the main queue. A network
+// failure waits for the connection to return and retries
+// (step: Waiting for connection…), so a required download
+// never surfaces an error for a recoverable failure; only
+// fatal failures and repeated hash mismatches fail, the
+// latter as damaged.
 + (void)ensureToolsWithProgress:(void (^ _Nullable)(double fraction, NSString *step, long long bytesReceived, long long bytesTotal))progress
                      completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
 

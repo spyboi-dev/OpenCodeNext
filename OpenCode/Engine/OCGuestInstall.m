@@ -3,8 +3,11 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
+#import <netinet/in.h>
+#import <string.h>
 #import <zlib.h>
 
 // Guest image: the plain TermX slim fix10 base, mirrored
@@ -242,6 +245,112 @@ static BOOL OCErrorIsOutOfSpace(NSError *error) {
         if ([e.domain isEqualToString:NSCocoaErrorDomain] && e.code == NSFileWriteOutOfSpaceError) return YES;
     }
     return NO;
+}
+
+// Network failure, anywhere in the error chain: the
+// recoverable kind. No connection, a lost connection, DNS
+// and timeout failures all heal when connectivity returns,
+// so callers wait and retry instead of surfacing an error.
+// Certificate and cancellation failures are excluded on
+// purpose: retrying them forever would spin on a problem
+// only a person (or a fixed server) can change.
+static BOOL OCErrorIsNetworkFailure(NSError *error) {
+    for (NSError *e = error; e; e = e.userInfo[NSUnderlyingErrorKey]) {
+        if (![e isKindOfClass:[NSError class]]) break;
+        if ([e.domain isEqualToString:NSURLErrorDomain]) {
+            switch (e.code) {
+                case NSURLErrorTimedOut:
+                case NSURLErrorCannotFindHost:
+                case NSURLErrorCannotConnectToHost:
+                case NSURLErrorNetworkConnectionLost:
+                case NSURLErrorDNSLookupFailed:
+                case NSURLErrorNotConnectedToInternet:
+                case NSURLErrorInternationalRoamingOff:
+                case NSURLErrorCallIsActive:
+                case NSURLErrorDataNotAllowed:
+                case NSURLErrorCannotLoadFromNetwork:
+                    return YES;
+                default:
+                    break;
+            }
+        }
+        if ([e.domain isEqualToString:NSPOSIXErrorDomain]) {
+            switch (e.code) {
+                case ENETDOWN:
+                case ENETUNREACH:
+                case EHOSTUNREACH:
+                case ECONNRESET:
+                case ETIMEDOUT:
+                    return YES;
+                default:
+                    break;
+            }
+        }
+    }
+    return NO;
+}
+
+// The error-string form of a network failure. The prefix
+// is the contract downloadErrorIsNetworkFailure: reads;
+// the rest stays human-readable for the log.
+static NSString *OCNetworkErrorString(NSError *error) {
+    return [NSString stringWithFormat:@"network:%@", error.localizedDescription ?: @"network unavailable"];
+}
+
+static BOOL OCReachabilityIsUsable(SCNetworkReachabilityRef reachability) {
+    SCNetworkReachabilityFlags flags = 0;
+    if (!SCNetworkReachabilityGetFlags(reachability, &flags)) return NO;
+    BOOL reachable = (flags & kSCNetworkReachabilityFlagsReachable) != 0;
+    BOOL connectionRequired = (flags & kSCNetworkReachabilityFlagsConnectionRequired) != 0;
+    return reachable && !connectionRequired;
+}
+
+static void OCReachabilityCallback(SCNetworkReachabilityRef target,
+                                   SCNetworkReachabilityFlags flags,
+                                   void *info) {
+    (void)target; (void)flags;
+    dispatch_semaphore_t sem = (__bridge dispatch_semaphore_t)info;
+    if (sem) dispatch_semaphore_signal(sem);
+}
+
+// Block until reachability reports a usable path. The
+// callback wakes the wait the moment the path changes
+// (airplane mode off, Wi-Fi rejoined); the 30 s re-check
+// covers a missed callback. A path that already reads
+// usable costs one short pause, so a transient failure
+// (a dropped connection on a live path) still backs off
+// instead of hot-looping.
+static void OCWaitForNetworkReturn(void) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = AF_INET;
+    SCNetworkReachabilityRef reachability =
+        SCNetworkReachabilityCreateWithAddress(NULL, (const struct sockaddr *)&addr);
+    if (!reachability) {
+        [NSThread sleepForTimeInterval:5];
+        return;
+    }
+    if (OCReachabilityIsUsable(reachability)) {
+        CFRelease(reachability);
+        [NSThread sleepForTimeInterval:3];
+        return;
+    }
+    OCInstallLog(@"Download: waiting for the phone's network connection to return");
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_queue_t queue = dispatch_queue_create("com.spyboy.opencode.reachability", DISPATCH_QUEUE_SERIAL);
+    SCNetworkReachabilityContext context = { 0, CFBridgingRetain(sem), NULL, NULL, NULL };
+    SCNetworkReachabilitySetCallback(reachability, OCReachabilityCallback, &context);
+    SCNetworkReachabilitySetDispatchQueue(reachability, queue);
+    while (!OCReachabilityIsUsable(reachability)) {
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)));
+    }
+    SCNetworkReachabilitySetCallback(reachability, NULL, NULL);
+    SCNetworkReachabilitySetDispatchQueue(reachability, NULL);
+    dispatch_sync(queue, ^{});
+    CFBridgingRelease(context.info);
+    CFRelease(reachability);
+    OCInstallLog(@"Download: network connection returned — resuming");
 }
 
 // Free bytes on the volume holding path, or 0 when it cannot be
@@ -591,6 +700,12 @@ didCompleteWithError:(NSError *)error {
                   OCFormatBytes((unsigned long long)MAX(0, self.received)),
                   OCFormatBytes((unsigned long long)MAX(0, self.expected)),
                   error.localizedDescription ?: @"?"]);
+    if (OCErrorIsNetworkFailure(error)) {
+        // Recoverable: the caller waits for the connection
+        // and retries; no error reaches the screen.
+        [self completeCurrentWaiter:NO error:OCNetworkErrorString(error)];
+        return;
+    }
     [self completeCurrentWaiter:NO error:@"download failed — check Wi-Fi and try again"];
 }
 
@@ -614,19 +729,21 @@ didCompleteWithError:(NSError *)error {
 // transfer itself runs in the background session's daemon (see
 // OCChunkedDownload); this call only parks the calling thread until
 // the delegate reports the part done or failed.
-static BOOL DownloadChunk(NSString *urlString, NSString *dstPath, void (^progressBlock)(double)) {
+static BOOL DownloadChunk(NSString *urlString, NSString *dstPath, void (^progressBlock)(double), NSString **errorOut) {
     if (!urlString.length || !dstPath.length) return NO;
     __block BOOL ok = NO;
+    __block NSString *downloadError = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [[OCChunkedDownload sharedDownload] downloadPartAtURL:urlString
                                                    toPath:dstPath
                                                  progress:progressBlock
                                                completion:^(BOOL success, NSString * _Nullable error) {
-        (void)error;
         ok = success;
+        downloadError = error;
         dispatch_semaphore_signal(done);
     }];
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (errorOut) *errorOut = downloadError;
     return ok;
 }
 
@@ -921,6 +1038,14 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
                                                completion:completion];
 }
 
++ (BOOL)downloadErrorIsNetworkFailure:(NSString *)error {
+    return [error hasPrefix:@"network:"];
+}
+
++ (void)waitForNetworkReturn {
+    OCWaitForNetworkReturn();
+}
+
 + (void)installGuestTo:(NSString *)rootfsPath
               progress:(void (^)(double, NSString *, long long, long long, NSInteger, NSInteger))progress
             completion:(void (^)(BOOL, NSString *))completion {
@@ -1128,8 +1253,18 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
         }
         [fm removeItemAtPath:chunkPath error:nil];
         NSString *chunkURL = [kOCGuestImageChunkBaseURL stringByAppendingString:chunkPath.lastPathComponent];
+        // Network failures retry without limit: the part
+        // waits for the connection to return and resumes
+        // (resume data keeps the bytes already received),
+        // so airplane mode mid-install shows Waiting for
+        // connection… and finishes by itself. Only fatal
+        // failures (out of space, a save error) and
+        // repeated verification failures surface, bounded.
         BOOL chunkOK = NO;
-        for (int attempt = 1; attempt <= 3 && !chunkOK; attempt++) {
+        int verificationFailures = 0;
+        int fatalFailures = 0;
+        NSString *lastFatalError = nil;
+        for (int attempt = 1; !chunkOK; attempt++) {
             NSInteger chunkIndex = i;
             NSString *step = [NSString stringWithFormat:@"Downloading part %ld of %ld…", (long)(chunkIndex + 1), (long)kOCGuestImageChunkCount];
             OCInstallLog([NSString stringWithFormat:@"Downloading part %ld of %ld… (attempt %d)",
@@ -1138,26 +1273,44 @@ static NSString *const kOCVerifiedRootfsKey = @"oc.verified-rootfs";
             for (NSInteger k = 0; k < chunkIndex; k++) priorBytes += kOCGuestImageChunkSizes[k];
             ReportProgress(progress, (double)chunkIndex / (double)kOCGuestImageChunkCount * 0.6, step,
                            priorBytes, (long long)gzSize, chunkIndex + 1, kOCGuestImageChunkCount);
-            chunkOK = DownloadChunk(chunkURL, chunkPath, ^(double chunkFraction) {
+            NSString *downloadError = nil;
+            BOOL downloaded = DownloadChunk(chunkURL, chunkPath, ^(double chunkFraction) {
                 double overall = (double)chunkIndex + chunkFraction;
                 long long received = priorBytes + (long long)(chunkFraction * (double)kOCGuestImageChunkSizes[chunkIndex]);
                 ReportProgress(progress, overall / (double)kOCGuestImageChunkCount * 0.6, step,
                                received, (long long)gzSize, chunkIndex + 1, kOCGuestImageChunkCount);
-            });
-            if (chunkOK) {
-                chunkOK = FileHasSize(chunkPath, kOCGuestImageChunkSizes[i]) && FileHasHash(chunkPath, kOCGuestImageChunkSHA256[i]);
-                if (!chunkOK) {
-                    OCInstallLog([NSString stringWithFormat:@"Part %ld of %ld failed verification — re-downloading it",
-                                  (long)(i + 1), (long)kOCGuestImageChunkCount]);
-                    [fm removeItemAtPath:chunkPath error:nil];
-                } else {
-                    OCInstallLog([NSString stringWithFormat:@"Part %ld of %ld downloaded and verified",
-                                  (long)(i + 1), (long)kOCGuestImageChunkCount]);
+            }, &downloadError);
+            if (!downloaded) {
+                if ([OCGuestInstall downloadErrorIsNetworkFailure:downloadError]) {
+                    ReportProgress(progress, (double)chunkIndex / (double)kOCGuestImageChunkCount * 0.6,
+                                   @"Waiting for connection…",
+                                   priorBytes, (long long)gzSize, chunkIndex + 1, kOCGuestImageChunkCount);
+                    [OCGuestInstall waitForNetworkReturn];
+                    continue;
                 }
+                lastFatalError = downloadError;
+                fatalFailures++;
+                OCInstallLog([NSString stringWithFormat:@"Part %ld of %ld download failed (%d): %@",
+                              (long)(i + 1), (long)kOCGuestImageChunkCount, fatalFailures,
+                              downloadError ?: @"unknown"]);
+                if (fatalFailures >= 3) break;
+                [NSThread sleepForTimeInterval:3];
+                continue;
+            }
+            chunkOK = FileHasSize(chunkPath, kOCGuestImageChunkSizes[i]) && FileHasHash(chunkPath, kOCGuestImageChunkSHA256[i]);
+            if (!chunkOK) {
+                verificationFailures++;
+                OCInstallLog([NSString stringWithFormat:@"Part %ld of %ld failed verification (%d) — re-downloading it",
+                              (long)(i + 1), (long)kOCGuestImageChunkCount, verificationFailures]);
+                [fm removeItemAtPath:chunkPath error:nil];
+                if (verificationFailures >= 3) break;
+            } else {
+                OCInstallLog([NSString stringWithFormat:@"Part %ld of %ld downloaded and verified",
+                              (long)(i + 1), (long)kOCGuestImageChunkCount]);
             }
         }
         if (!chunkOK) {
-            finish(NO, [NSString stringWithFormat:@"Part %ld of %ld couldn’t download. Check Wi-Fi and try again", (long)(i + 1), (long)kOCGuestImageChunkCount]);
+            finish(NO, lastFatalError ?: [NSString stringWithFormat:@"Part %ld of %ld couldn’t download. Check Wi-Fi and try again", (long)(i + 1), (long)kOCGuestImageChunkCount]);
             return;
         }
     }

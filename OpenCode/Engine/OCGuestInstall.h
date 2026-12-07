@@ -106,6 +106,24 @@ extern const long long kOCGuestImageSize;     // bytes of the extracted image
                  progress:(void (^ _Nullable)(double fraction))progress
                completion:(void (^ _Nullable)(BOOL ok, NSString * _Nullable error))completion;
 
+// True when a download error string names a network
+// failure (no connection, connection lost, DNS, timeout)
+// rather than a fatal one (out of space, bad URL, a save
+// failure). Network failures are the caller's cue to wait
+// for the connection and retry, never to surface an error.
++ (BOOL)downloadErrorIsNetworkFailure:(NSString * _Nullable)error;
+
+// Block the calling thread until reachability reports a
+// usable network path, then return so the caller retries
+// its download at once. Never fails: if the path flaps,
+// the next attempt fails as a network failure and the
+// caller waits again. This is the auto-resume half of
+// "no error screen for a recoverable failure" — airplane
+// mode during a required download shows Waiting for
+// connection…, and the download continues by itself when
+// connectivity returns.
++ (void)waitForNetworkReturn;
+
 // Re-attach to the background download session after the system
 // relaunched the app for background URL events: creates the
 // session (if needed) so the daemon delivers its pending events,

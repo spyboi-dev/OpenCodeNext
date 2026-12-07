@@ -104,6 +104,13 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // YES once the guest console printed "server listening" (the
 // bootstrap's curl probe to /api/info succeeded in the guest).
 @property (nonatomic, assign) BOOL serverListening;
+// YES once the boot script reports PROGRESS 90 (serve
+// launch). Health probes stay silent until then: probing
+// during the tools stage only fills engine.log with
+// bridge refusals for a server that was never asked to
+// exist yet (2026-12-07: 75 s of failure spam before the
+// named boot failure).
+@property (nonatomic, assign) BOOL serveLaunchReported;
 // /api/info probe through the vsock bridge (the path the native UI
 // uses): at most one in flight, last result remembered so a slow
 // probe cannot pile up on the 5 s health timer. serverProbeEverOK
@@ -1171,6 +1178,14 @@ static NSString *OCEngineStripANSI(NSString *line) {
         NSArray<NSString *> *parts = [clean componentsSeparatedByString:@" "];
         if (parts.count >= 3) {
             double pct = [parts[1] doubleValue] / 100.0;
+            if (pct >= 0.90 && !self.serveLaunchReported) {
+                // The boot script is launching serve: health
+                // probes may start now (the listening marker
+                // starts them at once; the fallback covers a
+                // dropped marker).
+                self.serveLaunchReported = YES;
+                [self armHealthFallback:self.serveGeneration];
+            }
             // Progress only moves forward: a stale PROGRESS 90 line
             // must not pull the bar back down.
             if (pct > self.serveProgressValue) {
@@ -1603,6 +1618,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.serveProgressDone = NO;
     self.cliReady = NO;
     self.serverListening = NO;
+    self.serveLaunchReported = NO;
     self.guestDiagnosticsFetched = NO;
     self.lastGuestDiagnosticsText = nil;
     self.guestDiagnosticsFetchAttempts = 0;
@@ -1670,25 +1686,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // a fixed tick: a probe fired before the server is ready
     // hangs the full request timeout through the vsock bridge
     // instead of failing fast (77b9a2f: first probe at ~6 s,
-    // server ready at ~8 s, healthy at 41 s). Fallback: if
-    // the console marker never arrives (the console has
-    // dropped output before), start the timer anyway 20 s
-    // after serve launch so the engine cannot stall forever.
-    __weak typeof(self) weakFallback = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        typeof(self) fallbackSelf = weakFallback;
-        if (!fallbackSelf) return;
-        if (generation != fallbackSelf.serveGeneration) return;
-        if (fallbackSelf.state == OCEngineStateStopped) return;
-        if (fallbackSelf.healthTimer) return;
-        [fallbackSelf appendEngineLog:@"Health timer fallback: no server listening marker in 20 s"];
-        [fallbackSelf startHealthTimer];
-        // The marker never arrived inside the health-probe
-        // window: give the guest curl loop a little longer,
-        // then type the recovery lines so the log names the
-        // serve failure (scheduleServeRecoveryCheck).
-        [fallbackSelf scheduleServeRecoveryCheck:generation];
-    });
+    // server ready at ~8 s, healthy at 41 s). The fallback
+    // arms when the boot script reports PROGRESS 90 (serve
+    // launch) — see armHealthFallback: — never during the
+    // tools stage, where probes only spam bridge refusals
+    // for a server that does not exist yet. A boot that
+    // never reaches serve launch is owned by the progress
+    // watchdog and the boot-script liveness check.
     self.phase1Pending = YES;
     self.phase1Sent = NO;
     self.phase1Generation = generation;
@@ -1808,6 +1812,30 @@ static NSString *OCEngineStripANSI(NSString *line) {
     if (self.phase1Generation != self.serveGeneration) return;
     if (self.phase1PromptSerial <= self.phase1PromptSerialAtSend) return;
     [self sendNextPhase1Group];
+}
+
+// Health-probe fallback, armed by PROGRESS 90 (serve
+// launch reported): if the "server listening" console
+// marker never arrives (the console has dropped output
+// before), start the health timer anyway 20 s after serve
+// launch so the engine cannot stall forever. Probes never
+// run during the tools stage.
+- (void)armHealthFallback:(NSUInteger)generation {
+    __weak typeof(self) weakFallback = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) fallbackSelf = weakFallback;
+        if (!fallbackSelf) return;
+        if (generation != fallbackSelf.serveGeneration) return;
+        if (fallbackSelf.state == OCEngineStateStopped) return;
+        if (fallbackSelf.healthTimer) return;
+        [fallbackSelf appendEngineLog:@"Health timer fallback: no server listening marker in 20 s"];
+        [fallbackSelf startHealthTimer];
+        // The marker never arrived inside the health-probe
+        // window: give the guest curl loop a little longer,
+        // then type the recovery lines so the log names the
+        // serve failure (scheduleServeRecoveryCheck).
+        [fallbackSelf scheduleServeRecoveryCheck:generation];
+    });
 }
 
 // Recovery diagnostics: the "server listening" marker never
@@ -1985,10 +2013,15 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // the file routes and shells have full read/write. Prove
     // it in the log from the serve process itself.
     [b appendString:@"sp=$(pgrep -f 'opencode serve' | head -n1); echo \"Serve user: $(ps -o user= -p $sp 2>/dev/null || echo unknown)\"\n"];
-    // The boot script installed the tools on first boot; a
-    // missing one is logged by name. gh and bun are not in
-    // the bundle: the agent installs them on demand.
-    [b appendString:@"for t in git python3 jq rg socat node opencode; do command -v $t >/dev/null 2>&1 || echo \"WARN tool missing: $t\"; done; command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v rg >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v node >/dev/null 2>&1 && command -v opencode >/dev/null 2>&1 && echo \"PROGRESS 89 Tools ready\" || echo \"ERROR A tool is missing (see above)\"\n"];
+    // The boot script installed the bundle tools on first
+    // boot; the apt extras (git, python3, jq, rg) install
+    // in the background after serve is up, so their
+    // absence here is a state, not an error: report core
+    // ready / extras installing / extras ready honestly.
+    // A missing core tool (node, opencode, socat) is a
+    // real defect and keeps its ERROR. gh and bun are not
+    // in the bundle: the agent installs them on demand.
+    [b appendString:@"for t in git python3 jq rg socat node opencode; do command -v $t >/dev/null 2>&1 || echo \"WARN tool missing: $t\"; done; if command -v node >/dev/null 2>&1 && command -v opencode >/dev/null 2>&1 && command -v socat >/dev/null 2>&1; then if [ -f /opt/opencode-tools/.apt-ready ]; then echo \"PROGRESS 89 Tools ready\"; else echo \"PROGRESS 89 Tools ready · extras installing\"; fi; else echo \"ERROR A core tool is missing (see above)\"; fi\n"];
     // The vsock proxies: replace the image's plain socat units
     // with tuned listeners (backlog 64, TCP_NODELAY, 256 KB
     // buffers) so small HTTP requests are not delayed by Nagle
@@ -2011,7 +2044,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // so it survives the bootstrap shell exiting, logging to
     // /root/Projects/server.log. A failure here never blocks
     // the engine start.
-    [b appendString:@"if [ -f /root/Projects/app.py ]; then (cd /root/Projects && nohup python3 app.py > server.log 2>&1 &); echo \"app.py started\"; else echo \"no app.py in guest\"; fi\n"];
+    [b appendString:@"if [ -f /root/Projects/app.py ]; then if command -v python3 >/dev/null 2>&1; then (cd /root/Projects && nohup python3 app.py > server.log 2>&1 &); echo \"app.py started\"; else echo \"app.py present, python3 still installing\"; fi; else echo \"no app.py in guest\"; fi\n"];
     // Guest-side timing probes: one curl per hot endpoint,
     // written to the serve log and echoed to the console, so
     // the device log shows the server's own numbers next to
@@ -2376,6 +2409,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.serveProgressDone = NO;
     self.cliReady = NO;
     self.serverListening = NO;
+    self.serveLaunchReported = NO;
     self.guestDiagnosticsFetched = NO;
     self.lastGuestDiagnosticsText = nil;
     self.guestDiagnosticsFetchAttempts = 0;

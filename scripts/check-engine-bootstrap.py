@@ -156,7 +156,7 @@ def main() -> None:
         sys.exit(1)
     print("OK password group keeps stty -echo / stty echo around the export")
 
-    for marker in ("systemctl stop opencode-vsock-proxy", "PERF guest", "app.py started", "A tool is missing"):
+    for marker in ("systemctl stop opencode-vsock-proxy", "PERF guest", "app.py started", "A core tool is missing"):
         if marker in phase1_payload:
             print(f"FAIL: {marker!r} is back in phase1; it belongs in postServeBootstrap")
             sys.exit(1)
@@ -164,7 +164,7 @@ def main() -> None:
 
     post_serve = "".join(payload_lines(method_body(src, "- (NSString *)postServeBootstrap {")))
     bash_n("postServe", post_serve)
-    for marker in ("systemctl stop opencode-vsock-proxy", "vsock proxy 4096 tuned", "app.py started", "PERF guest", "ERROR A tool is missing"):
+    for marker in ("systemctl stop opencode-vsock-proxy", "vsock proxy 4096 tuned", "app.py started", "PERF guest", "ERROR A core tool is missing", "extras installing"):
         if marker not in post_serve:
             print(f"FAIL: {marker!r} missing from postServeBootstrap")
             sys.exit(1)

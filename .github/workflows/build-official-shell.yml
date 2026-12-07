@@ -95,13 +95,26 @@ jobs:
           # rootfs-build); the base image is the plain TermX
           # slim fix10 (TermX pin hashes). The app downloads
           # boot.sh + tools.tar.xz itself (OCToolsInstall,
-          # t4 pins) and pushes them to the guest over the
+          # t5 pins) and pushes them to the guest over the
           # vsock bridge; phase 1 never fetches over the
           # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t4" OpenCode/Engine/OCToolsInstall.m
-          grep -q "88031ffe829bf2dc6db4278bd5649aad8948418af403c4dcb498af64b30ed751" OpenCode/Engine/OCToolsInstall.m
-          grep -q "06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece" OpenCode/Engine/OCToolsInstall.m
+          grep -q "releases/download/t5" OpenCode/Engine/OCToolsInstall.m
+          grep -q "9218621487ffff2dd182ee4eb97fd76ad33304609a3730657275397a709ea8ba" OpenCode/Engine/OCToolsInstall.m
+          grep -q "7a5951783833382255b71637e3fc1c6456de511a8a4298b2cbb10f1bf1f3d568" OpenCode/Engine/OCToolsInstall.m
+          # 2026-12-07 network failure: health probes stay
+          # silent until serve launch is reported, bridge
+          # refusal logs throttle, and required downloads
+          # wait for the connection and resume instead of
+          # surfacing an error.
+          grep -q "serveLaunchReported" OpenCode/Engine/OCEngine.m
+          grep -q "armHealthFallback" OpenCode/Engine/OCEngine.m
+          grep -q "more suppressed" OpenCode/Engine/OCVsockBridge.m
+          grep -q "Waiting for connection" OpenCode/Engine/OCGuestInstall.m
+          grep -q "Waiting for connection" OpenCode/Engine/OCToolsInstall.m
+          grep -q "waitForNetworkReturn" OpenCode/Engine/OCGuestInstall.m
+          grep -q "downloadErrorIsNetworkFailure" OpenCode/Engine/OCGuestInstall.m
+          grep -q "extras installing" OpenCode/Engine/OCEngine.m
           grep -q "OC-RECV" OpenCode/Engine/OCEngine.m
           grep -q "pushFileAtPath" OpenCode/Engine/KernGlue.m
           grep -q "failBootWithReason" OpenCode/Engine/OCEngine.m

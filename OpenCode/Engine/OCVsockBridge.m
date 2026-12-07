@@ -36,6 +36,8 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
     uint32_t _vsockPort;
     NSMutableSet<NSNumber *> *_liveFds;
     NSLock *_fdsLock;
+    NSTimeInterval _lastConnectFailLogAt;
+    NSUInteger _suppressedConnectFails;
 }
 @end
 
@@ -148,7 +150,21 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
         // Nothing listens in the guest yet (server not up, or the
         // guest-side socat proxy is not running). Fail fast with a
         // refused connection so health checks retry instead of hanging.
-        [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: guest connect failed (nothing listening in the guest)", _vsockPort]];
+        // Log at most once per 30 s (with the suppressed count):
+        // a health probe every 5 s against a down server would
+        // otherwise bury the boot story in identical lines.
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now - _lastConnectFailLogAt >= 30.0) {
+            if (_suppressedConnectFails > 0) {
+                [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: guest connect failed (nothing listening in the guest; %lu more suppressed)", _vsockPort, (unsigned long)_suppressedConnectFails]];
+            } else {
+                [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: guest connect failed (nothing listening in the guest)", _vsockPort]];
+            }
+            _lastConnectFailLogAt = now;
+            _suppressedConnectFails = 0;
+        } else {
+            _suppressedConnectFails++;
+        }
         [self untrackFd:client];
         close(client);
         return;
