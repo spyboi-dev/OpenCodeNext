@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build the first-boot tool bundle (release t5): OpenCode
+# Build the first-boot tool bundle (release t6): OpenCode
 # 2.3.0 + Node 22 + socat + the vsock proxy units, as
 # tools.tar.xz. The base image is the plain TermX slim
 # fix10; the boot script (opencode-boot-v2.sh, published
-# as boot.sh on t5) installs this bundle into the guest
+# as boot.sh on t6) installs this bundle into the guest
 # overlay on first boot. The app downloads both files
 # host-side and pushes them to the guest; t1-t4 stay
 # published untouched for older builds.
@@ -99,7 +99,29 @@ WantedBy=multi-user.target
 EOF
 chmod 644 stage/tools/units/*.service
 
+# Normalize modes before packing. The stage tree is built
+# under this machine's umask (077 + setgid workspace), which
+# produced 2770 directories and a 0770 wrapper in bundle v2:
+# extracted as root in the guest, the termx user could not
+# traverse /opt/opencode-tools/socat, socat never ran, and
+# the boot died naming the wrong cause (2026-12-08 device
+# log). Every directory 755, plain files 644, executables
+# 755 — then prove it from the packed tar.
+find stage -type d -exec chmod 755 {} +
+find stage -type f -exec chmod 644 {} +
+chmod 755 stage/tools/opencode stage/tools/node/bin/* stage/tools/socat/socat stage/tools/socat/socat.bin
 (cd stage && tar -cJf ../tools.tar.xz tools)
+python3 - <<'PYEOF'
+import tarfile, sys
+t = tarfile.open('tools.tar.xz')
+bad = []
+for m in t.getmembers():
+    if m.isdir() and (m.mode & 0o005) != 0o005: bad.append((m.name, oct(m.mode)))
+    if m.name.endswith(('socat/socat','socat/socat.bin','tools/opencode')) and (m.mode & 0o111) != 0o111: bad.append((m.name, oct(m.mode)))
+if bad:
+    print('bundle mode check FAILED:', bad); sys.exit(1)
+print('bundle mode check: directories traversable, executables executable')
+PYEOF
 ls -la tools.tar.xz
 sha256sum tools.tar.xz
 echo "Pin this SHA-256 in opencode-boot-v2.sh (OC_BUNDLE_SHA256)"

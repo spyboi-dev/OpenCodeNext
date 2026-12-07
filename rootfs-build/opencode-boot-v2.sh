@@ -68,7 +68,7 @@ echo "OC-BOOTSTRAP-START"
 : > "$OC_BOOT_LOG" 2>/dev/null || true
 echo "OC-BOOTSTRAP-START" >> "$OC_BOOT_LOG" 2>/dev/null || true
 OC_BOOT_OK=0
-trap 'rc=$?; if [ $rc -ne 0 ] && [ "$OC_BOOT_OK" != 1 ]; then echo "ERROR boot script failed (exit $rc)"; fi' EXIT
+trap 'rc=$?; if [ $rc -ne 0 ] && [ "$OC_BOOT_OK" != 1 ]; then echo "ERROR [engine] boot script failed (exit $rc)"; fi' EXIT
 set -o pipefail
 
 OC_OLD_HOME="${OC_OLD_HOME:-/home/termux}"
@@ -79,9 +79,9 @@ OC_TOOLS_DIR="${OC_TOOLS_DIR:-/opt/opencode-tools}"
 OC_BIN_DIR="${OC_BIN_DIR:-/usr/local/bin}"
 OC_SYSTEMD_DIR="${OC_SYSTEMD_DIR:-/etc/systemd/system}"
 OC_TMP_DIR="${OC_TMP_DIR:-/tmp}"
-OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-2}"
-OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-7a5951783833382255b71637e3fc1c6456de511a8a4298b2cbb10f1bf1f3d568}"
-OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-122944168}"
+OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-3}"
+OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2}"
+OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-121922160}"
 # Guest TCP port the bundle receiver listens on. The app
 # pushes the bundle here through tx-vsock-bridge (vsock
 # 5999 -> this port) when it sees the OC-RECV line.
@@ -107,18 +107,18 @@ OC_SELF="${OC_SELF:-$0}"
 # a link fix in a script update must reach installs that
 # already carry the marker.
 link_tools() {
-  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode" || { echo "ERROR Couldn't link the tools"; return 1; }
-  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node" || { echo "ERROR Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode" || { echo "ERROR [tools] Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node" || { echo "ERROR [tools] Couldn't link the tools"; return 1; }
   # socat rides the bundle behind a wrapper (libwrap is
   # not in the base); the vsock proxy units and the
   # post-serve swap call it through this link.
-  sudo ln -sf "$OC_TOOLS_DIR/socat/socat" "$OC_BIN_DIR/socat" || { echo "ERROR Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/socat/socat" "$OC_BIN_DIR/socat" || { echo "ERROR [tools] Couldn't link the tools"; return 1; }
   # npm/npx/corepack are relative symlinks inside node/bin
   # (../lib/node_modules/...): link their real targets, or
   # the link resolves against $OC_BIN_DIR and breaks.
-  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npm-cli.js" "$OC_BIN_DIR/npm" || { echo "ERROR Couldn't link the tools"; return 1; }
-  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npx-cli.js" "$OC_BIN_DIR/npx" || { echo "ERROR Couldn't link the tools"; return 1; }
-  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack" || { echo "ERROR Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npm-cli.js" "$OC_BIN_DIR/npm" || { echo "ERROR [tools] Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npx-cli.js" "$OC_BIN_DIR/npx" || { echo "ERROR [tools] Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack" || { echo "ERROR [tools] Couldn't link the tools"; return 1; }
 }
 
 # Receive the tool bundle from the app. An accept-loop
@@ -193,7 +193,7 @@ PERL
   done
   if [ ! -f "$ready" ]; then
     kill "$recv_pid" 2>/dev/null
-    echo "ERROR Couldn't download the tools — the guest receiver didn't start. Tap Try Again"
+    echo "ERROR [download] Couldn't download the tools — the guest receiver didn't start. Tap Try Again"
     return 1
   fi
   echo "OC-RECV tools.tar.xz $OC_RECV_PORT"
@@ -210,7 +210,7 @@ PERL
       fi
       kill "$recv_pid" 2>/dev/null
       rm -f "$bundle"
-      echo "ERROR The tools download is damaged — tap Try Again"
+      echo "ERROR [download] The tools download is damaged — tap Try Again"
       return 1
     fi
     if [ "$size" -gt 0 ] && [ "$size" = "$prev" ]; then
@@ -225,14 +225,14 @@ PERL
     # done file (alarm, bind failure) is named too.
     if [ "$stable" -ge 5 ] || ! kill -0 "$recv_pid" 2>/dev/null; then
       kill "$recv_pid" 2>/dev/null
-      echo "ERROR Couldn't download the tools — the guest didn't receive them. Tap Try Again"
+      echo "ERROR [download] Couldn't download the tools — the guest didn't receive them. Tap Try Again"
       return 1
     fi
     echo "PROGRESS 28 Receiving tools · $((size / 1000000)) MB"
     sleep 2
   done
   kill "$recv_pid" 2>/dev/null
-  echo "ERROR Couldn't download the tools — the guest didn't receive them. Tap Try Again"
+  echo "ERROR [download] Couldn't download the tools — the guest didn't receive them. Tap Try Again"
   return 1
 }
 
@@ -368,33 +368,51 @@ install_tools() {
   local bundle="$OC_TMP_DIR/tools.tar.xz"
   recv_bundle || return 1
   echo "PROGRESS 50 Extracting tools"
-  sudo mkdir -p "$OC_TOOLS_DIR" || { echo "ERROR Couldn't create $OC_TOOLS_DIR"; return 1; }
+  sudo mkdir -p "$OC_TOOLS_DIR" || { echo "ERROR [tools] Couldn't create $OC_TOOLS_DIR"; return 1; }
   if ! sudo tar -xJf "$bundle" -C "$OC_TOOLS_DIR" --strip-components=1; then
-    echo "ERROR Couldn't extract the tools"
+    echo "ERROR [tools] Couldn't extract the tools"
     return 1
   fi
   rm -f "$bundle"
+  # Bundle v2 shipped 2770 directories (build-machine
+  # umask): extracted as root, the termx user could not
+  # traverse the socat folder and the boot died blaming
+  # socat's features (2026-12-08). v3 normalizes modes at
+  # pack time; normalize again here so no bundle can lock
+  # the guest user out of its own tools.
+  sudo chmod -R a+rX "$OC_TOOLS_DIR" || { echo "ERROR [tools] Couldn't open the tools folder"; return 1; }
   link_tools || return 1
-  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service" || { echo "ERROR Couldn't install the vsock proxies"; return 1; }
-  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service" || { echo "ERROR Couldn't install the vsock proxies"; return 1; }
+  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service" || { echo "ERROR [bridge] Couldn't install the vsock proxies"; return 1; }
+  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service" || { echo "ERROR [bridge] Couldn't install the vsock proxies"; return 1; }
   # The whole vsock bridge depends on socat's VSOCK-LISTEN.
-  # Via a file, not a pipe: grep -q closes the pipe on its
-  # first match, socat dies on SIGPIPE, and pipefail then
-  # fails the check for a socat that has the support.
-  "$OC_BIN_DIR/socat" -hh > "$OC_TMP_DIR/socat-hh.txt" 2>&1 || true
-  if ! grep -q "VSOCK-LISTEN" "$OC_TMP_DIR/socat-hh.txt"; then
-    echo "ERROR socat has no VSOCK-LISTEN support"
+  # Run the exact binary the units exec (the /usr/local/bin
+  # link, through the wrapper), and separate the two ways
+  # this can fail: the binary does not run at all (missing
+  # library, bad modes) vs it runs without VSOCK compiled
+  # in. v2 conflated them and named the wrong one. Output
+  # goes via files, not pipes: grep -q closes a pipe on
+  # its first match, socat dies on SIGPIPE, and pipefail
+  # then fails the check for a socat that has the support.
+  if ! "$OC_BIN_DIR/socat" -V > "$OC_TMP_DIR/socat-v.txt" 2> "$OC_TMP_DIR/socat-v.err"; then
+    echo "ERROR [bridge] socat in the tools bundle does not run: $(head -1 "$OC_TMP_DIR/socat-v.err" 2>/dev/null)"
     return 1
   fi
+  "$OC_BIN_DIR/socat" -hh > "$OC_TMP_DIR/socat-hh.txt" 2>&1 || true
+  if ! grep -q "WITH_VSOCK 1" "$OC_TMP_DIR/socat-v.txt" || ! grep -q "VSOCK-LISTEN" "$OC_TMP_DIR/socat-hh.txt"; then
+    echo "socat features: $(grep -i vsock "$OC_TMP_DIR/socat-v.txt" | head -1)"
+    echo "ERROR [bridge] socat has no VSOCK-LISTEN support"
+    return 1
+  fi
+  echo "socat: $(sed -n 2p "$OC_TMP_DIR/socat-v.txt" | cut -c1-60) · WITH_VSOCK 1 · VSOCK-LISTEN present"
   echo "PROGRESS 60 Starting vsock proxies"
   sudo systemctl daemon-reload
   if ! sudo systemctl enable --now opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service; then
-    echo "ERROR Couldn't start the vsock proxies"
+    echo "ERROR [bridge] Couldn't start the vsock proxies"
     return 1
   fi
   echo "PROGRESS 80 Checking tools"
   if ! "$OC_BIN_DIR/opencode" --version >/dev/null 2>&1 || ! "$OC_BIN_DIR/node" --version >/dev/null 2>&1; then
-    echo "ERROR Tools installed but do not run"
+    echo "ERROR [tools] Tools installed but do not run"
     return 1
   fi
   echo "Tools: $("$OC_BIN_DIR/opencode" --version 2>/dev/null) · node $("$OC_BIN_DIR/node" --version 2>/dev/null)"
@@ -411,7 +429,7 @@ install_tools() {
 # deletes the marker line keeps their file untouched.
 install_browser_recipe() {
   local agents="$OC_ROOT_HOME/.config/opencode/AGENTS.md"
-  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" || { echo "ERROR Couldn't create the OpenCode config folder"; return 1; }
+  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" || { echo "ERROR [server] Couldn't create the OpenCode config folder"; return 1; }
   if [ -f "$agents" ]; then
     local have
     have=$(grep -o 'opencode-browser-recipe v[0-9]*' "$agents" 2>/dev/null | head -n1 | grep -o '[0-9]*$')
@@ -460,7 +478,7 @@ Save screenshots inside the project directory so the app can show them. Always c
 git, jq, ripgrep, and python3 install in the background after first boot; the marker /opt/opencode-tools/.apt-ready appears when they are ready. If a task needs one before the marker exists, install it directly: apt-get update && apt-get install -y --no-install-recommends <package>.
 EOF
   then
-    echo "ERROR Couldn't write the browser recipe"
+    echo "ERROR [server] Couldn't write the browser recipe"
     return 1
   fi
   echo "Browser recipe installed (v$OC_AGENTS_VERSION)"
@@ -468,7 +486,7 @@ EOF
 
 main() {
   if [ -z "$OPENCODE_SERVER_PASSWORD" ]; then
-    echo "ERROR OPENCODE_SERVER_PASSWORD is not set"
+    echo "ERROR [server] OPENCODE_SERVER_PASSWORD is not set"
     return 1
   fi
 
@@ -498,8 +516,8 @@ main() {
   # /root becomes traversable (711) so the symlinks resolve
   # for termx. Idempotent: a symlink or an absent source
   # skips. Failure logs and serve still starts.
-  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" "$OC_ROOT_HOME/.local/share/opencode" "$OC_ROOT_HOME/.local/state/opencode" || { echo "ERROR Couldn't create the OpenCode config folders"; return 1; }
-  sudo chmod 711 "$OC_ROOT_HOME" || { echo "ERROR Couldn't open the OpenCode config folders"; return 1; }
+  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" "$OC_ROOT_HOME/.local/share/opencode" "$OC_ROOT_HOME/.local/state/opencode" || { echo "ERROR [server] Couldn't create the OpenCode config folders"; return 1; }
+  sudo chmod 711 "$OC_ROOT_HOME" || { echo "ERROR [server] Couldn't open the OpenCode config folders"; return 1; }
   for d in .config/opencode .local/share/opencode .local/state/opencode; do
     s="$OC_HOME/$d"
     r="$OC_ROOT_HOME/$d"
@@ -545,8 +563,8 @@ main() {
   # sidecar; the service config carries the same Keychain
   # password the native UI uses, or serve --service would
   # generate a random one and lock the native UI out.
-  printf '{"password":"%s"}' "$OPENCODE_SERVER_PASSWORD" | sudo tee "$OC_ROOT_HOME/.config/opencode/service.json" >/dev/null || { echo "ERROR Couldn't write the server config"; return 1; }
-  sudo chmod 600 "$OC_ROOT_HOME/.config/opencode/service.json" || { echo "ERROR Couldn't protect the server config"; return 1; }
+  printf '{"password":"%s"}' "$OPENCODE_SERVER_PASSWORD" | sudo tee "$OC_ROOT_HOME/.config/opencode/service.json" >/dev/null || { echo "ERROR [server] Couldn't write the server config"; return 1; }
+  sudo chmod 600 "$OC_ROOT_HOME/.config/opencode/service.json" || { echo "ERROR [server] Couldn't protect the server config"; return 1; }
 
   # Serve runs as root from the termx home directory: full
   # file access for the agent, projects still under
@@ -554,7 +572,7 @@ main() {
   # tuning variable is passed explicitly. Hostname
   # 127.0.0.1: every consumer (vsock bridge, TUI, the curl
   # loop below) reaches the server on loopback.
-  cd "$OC_HOME" || { echo "ERROR cannot enter $OC_HOME"; return 1; }
+  cd "$OC_HOME" || { echo "ERROR [server] cannot enter $OC_HOME"; return 1; }
   # A Try Again after a failed boot re-runs this script on
   # a guest whose earlier serve may still hold port 4096;
   # stop it first so the launch below is the only serve.
@@ -572,7 +590,7 @@ main() {
     fi
     sleep 2
   done
-  ss -ltn 2>/dev/null | grep -q ':4096' && echo "Server on 4096 confirmed" || echo "ERROR Server did not start"
+  ss -ltn 2>/dev/null | grep -q ':4096' && echo "Server on 4096 confirmed" || echo "ERROR [server] Server did not start"
   if [ "$OC_BOOT_OK" = 1 ]; then
     # Serve is up; the apt extras install behind it. The
     # background run re-invokes this script in apt-extras

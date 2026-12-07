@@ -64,7 +64,13 @@ chmod +x "$FIX/bundle/tools/opencode" "$FIX/bundle/tools/node/bin/node"
 mkdir -p "$FIX/bundle/tools/socat/lib"
 cat > "$FIX/bundle/tools/socat/socat.bin" <<'EOF'
 #!/bin/bash
-echo "VSOCK-LISTEN VSOCK-CONNECT"
+if [ "$1" = "-V" ]; then
+  echo "socat by Gerhard Rieger and contributors"
+  echo "socat version 1.8.0.3 on fixture"
+  echo "  #define WITH_VSOCK 1"
+else
+  echo "VSOCK-LISTEN VSOCK-CONNECT"
+fi
 exit 0
 EOF
 cat > "$FIX/bundle/tools/socat/socat" <<'EOF'
@@ -269,14 +275,18 @@ grep -q "PROGRESS 35 Verifying tools" "$OUT" || fail "verify progress missing"
 grep -q "PROGRESS 50 Extracting tools" "$OUT" || fail "extract progress missing"
 grep -q "PROGRESS 60 Starting vsock proxies" "$OUT" || fail "proxy progress missing"
 grep -q "PROGRESS 80 Checking tools" "$OUT" || fail "check progress missing"
-grep -q "Tools installed (bundle v2)" "$OUT" || fail "tools installed line missing"
-[ -f "$FIX/tools/.installed-v2" ] || fail "bundle marker missing"
+grep -q "Tools installed (bundle v3)" "$OUT" || fail "tools installed line missing"
+[ -f "$FIX/tools/.installed-v3" ] || fail "bundle marker missing"
 grep -q "DNS: resolv.conf now points at the resolved stub" "$OUT" || fail "DNS fix line missing"
 [ "$(readlink "$FIX/resolv.conf")" = "$FIX/stub-resolv.conf" ] || fail "resolv.conf not the stub symlink"
 [ -L "$FIX/bin/opencode" ] || fail "opencode symlink missing"
 [ -L "$FIX/bin/node" ] || fail "node symlink missing"
 [ -L "$FIX/bin/socat" ] || fail "socat symlink missing"
 "$FIX/bin/socat" -hh | grep -q "VSOCK-LISTEN" || fail "bundle socat does not answer"
+grep -q "socat: .*WITH_VSOCK 1 · VSOCK-LISTEN present" "$OUT" || fail "socat VSOCK verification line missing"
+# Every fatal ERROR carries its stage tag so the host
+# headline names the stage that failed.
+if grep -q 'ERROR [^[]' "$OUT"; then fail "untagged ERROR line in boot output"; fi
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "npm symlink does not resolve to its target"
 [ "$("$FIX/bin/npx")" = "npx-fixture" ] || fail "npx symlink does not resolve to its target"
 [ "$("$FIX/bin/corepack")" = "corepack-fixture" ] || fail "corepack symlink does not resolve to its target"
@@ -305,7 +315,7 @@ echo "user edit" >> "$FIX/root/.config/opencode/AGENTS.md"
 : > "$OC_STUB_LOG"
 : > "$FIX/boot.log"
 run_boot
-grep -q "Tools already installed (bundle v2)" "$OUT" || fail "second run did not skip tool install"
+grep -q "Tools already installed (bundle v3)" "$OUT" || fail "second run did not skip tool install"
 grep -q "DNS: resolv.conf already the resolved stub" "$OUT" || fail "second run DNS fix not idempotent"
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "second run did not repair the npm link"
 grep -q "Browser recipe already installed (v3)" "$OUT" || fail "second run recipe not idempotent"
@@ -330,8 +340,8 @@ OC_PUSH_ATTEMPTS=3 python3 "$FIX/pusher.py" "$FIX/tools-damaged.tar.xz" 14098 &
 PUSHER=$!
 if run_boot; then fail "damaged bundle boot unexpectedly succeeded"; fi
 wait $PUSHER || true
-grep -q "ERROR Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "damaged bundle delivery not named"
-[ ! -f "$FIX/tools/.installed-v2" ] || fail "marker written for damaged bundle"
+grep -q "ERROR \[download\] Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "damaged bundle delivery not named"
+[ ! -f "$FIX/tools/.installed-v3" ] || fail "marker written for damaged bundle"
 
 # Case 3b: damaged first, good second: the receiver's
 # BAD loop accepts the retry and the boot succeeds.
@@ -340,7 +350,7 @@ PUSHER=$!
 run_boot
 wait $PUSHER
 grep -q "Tools bundle received" "$OUT" || fail "BAD-then-good bundle not received"
-[ -f "$FIX/tools/.installed-v2" ] || fail "BAD-then-good marker missing"
+[ -f "$FIX/tools/.installed-v3" ] || fail "BAD-then-good marker missing"
 grep -q "^server listening$" "$OUT" || fail "BAD-then-good boot did not reach listening"
 
 # Case 4: no push at all: the wait names the missing
@@ -348,7 +358,7 @@ grep -q "^server listening$" "$OUT" || fail "BAD-then-good boot did not reach li
 # override). Fresh tools dir: case 3b left the marker.
 rm -rf "$FIX/tools" && mkdir -p "$FIX/tools"
 if OC_RECV_WAIT_TRIES=6 run_boot; then fail "no-push boot unexpectedly succeeded"; fi
-grep -q "ERROR Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "missing delivery not named"
+grep -q "ERROR \[download\] Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "missing delivery not named"
 
 # Case 5: bundle arrives but the guest has no DNS:
 # serve still reaches listening (apt is off the critical
@@ -415,11 +425,11 @@ rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.ready /tmp/recv.pl
 # boot log exists. Marker present (case 5b installed
 # it), bin dir a regular file: linking the tools must
 # fail by name.
-[ -f "$FIX/tools/.installed-v2" ] || fail "case 7 setup has no marker"
+[ -f "$FIX/tools/.installed-v3" ] || fail "case 7 setup has no marker"
 touch "$FIX/binfile"
 if OC_BIN_DIR="$FIX/binfile" run_boot; then fail "broken-link boot unexpectedly succeeded"; fi
 grep -q "OC-BOOTSTRAP-START" "$OUT" || fail "start marker missing on broken boot"
-grep -q "ERROR Couldn't link the tools" "$OUT" || fail "link failure not named"
+grep -q "ERROR \[tools\] Couldn't link the tools" "$OUT" || fail "link failure not named"
 [ -f "$FIX/boot.log" ] || fail "boot log missing on broken boot"
 
 # Case 8: the EXIT trap names a failure the explicit
