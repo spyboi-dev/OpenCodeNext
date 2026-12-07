@@ -1036,3 +1036,93 @@ then a named failure inside ~60 s, never a frozen
 percent; second boot offline; hey on Big Pickle and
 DeepSeek; header Connected. Return engine.log +
 guest.log either way.
+
+## Liveness fix build (2026-12-07)
+
+Device test of 9e3521d (2026-12-07 13:55 IST, Copy log
+forwarded 13:59): the push worked — attempt 2 verified
+boot.sh in 1128 ms — then the t3 boot script exited
+within ~1 s with zero console output and no
+/tmp/opencode-boot.log, twice (initial run and the
+watchdog recovery retype). The Log sheet rendered blank
+(Copy pasted the full log fine). Local reproduction
+(qemu user-mode, chroot pty with and without job
+control, overlayfs upperdir on ext4) never reproduced
+the silent exit; the device-only deltas left are the
+UML kernel, ubd block devices, and the serial console.
+Bash exits 0 without running the script body only at a
+command-boundary EOF before the final invocation, so
+the fix is structural and mechanism-agnostic rather
+than aimed at one unproven cause.
+
+Boot script t4 (release t4: boot.sh 21,762 bytes,
+SHA-256 88031ffe…; bundle bytes unchanged 06ba24c2…;
+t1/t2/t3 stay published for their pins): the first
+action writes OC-BOOTSTRAP-START to the console and
+creates /tmp/opencode-boot.log before anything that
+can fail; an EXIT trap prints "ERROR boot script
+failed (exit N)" for any failure the explicit checks
+miss, and every early-exit path names itself (link,
+unit install, browser recipe, config and service.json
+writes). The bundle receiver reads exactly the
+expected byte count, hash-checks, replies, and closes
+— the verdict never waits for EOF. Phase 1: the
+receiver writes /tmp/recv.ready after listen() and
+OC-RECV goes out only once the port accepts (attempt 1
+no longer burns on the bind race); the receiver reads
+exactly the pinned size; the script runs from a /tmp
+copy (tmpfs) bracketed by OC-BOOT-LAUNCH and
+OC-BOOT-EXIT <rc>. Phase 1 is 1,844 typed bytes in 4
+prompt-awaited groups (bootstrap cap 2048).
+
+Host: the push stage deadline (150 s) is wall-clock
+from the first attempt and no retry resets it — byte
+movement on a fresh attempt satisfied the stall bound
+while the stage wedged. Boot-script liveness: no
+OC-BOOTSTRAP-START within 20 s of OC-BOOT-LAUNCH, or
+OC-BOOT-EXIT without the server listening, types one
+diagnostic round (script sizes + boot log tail), then
+fails by name ("The boot script exited without
+starting the server (exit N)") with Try Again. Every
+push attempt logs its transitions (connecting, bytes
+sent, verdict wait, outcome reason); a refused connect
+retries after 500 ms. The Log sheet renders a bounded
+64 KB tail (ANSI stripped, line-boundary cut),
+auto-scrolls, refreshes every second while open, and
+shows "No log yet" when empty; Copy still carries the
+full log. Unit tests cover the tail logic (2 MB
+synthetic log: bound, line-boundary cut, ANSI strip).
+
+Verification: fixture test passes (verified push,
+probe/BAD survival, size-known verdict without EOF,
+hash verify, network wait, failure names, never-silent
+cases: broken link and broken tee both print the
+marker + ERROR and leave a boot log; idempotent);
+bootstrap check passes (1,844 bytes, 4 groups); t4
+release digests match the pins by download-back. The
+silent-exit mechanism itself remains unproven — the
+device log from this build discriminates: OC-BOOT-LAUNCH
+→ OC-BOOTSTRAP-START → bundle OC-RECV → verified →
+server listening is the healthy chain, and any break
+now names itself in engine.log. Device proof pending.
+
+Build: commit 3e2b261, CI run 47785390392 green.
+Release opencode-3e2b261 (title "OpenCode 3e2b261"):
+OpenCode-Official-3e2b261.ipa, 60,098,841 bytes, SHA-256
+0deb9a88a99f85e2b807b2f99fe10f47281f0cf227279be2ff8e17fc20f678f3.
+Verified locally after download: bundle
+dev.spyboy.opencode, MinimumOSVersion 26.0, five
+frameworks, liveness/stage-deadline/attempt-logging
+strings and the t4 pins present, no t3 URL ("No log
+yet" is a Swift small-string literal, absent from the
+string table by encoding, not by omission). Guest
+tooling on kernarium-engine 71e9820. Device test:
+fresh install → tools stage attempt 1 succeeds (one
+attempt in engine.log, verified) → OC-BOOT-LAUNCH →
+OC-BOOTSTRAP-START → bundle OC-RECV → bundle verified
+→ server listening; Log sheet shows live text
+immediately, scrolls, Copy pastes the full log;
+airplane-mode first start names the failure and Try
+Again completes in place; second boot offline; hey on
+Big Pickle and DeepSeek; header Connected. Return
+engine.log + guest.log either way.
