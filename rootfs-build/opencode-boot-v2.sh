@@ -41,10 +41,26 @@
 # scratch tree.
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+OC_BOOT_LOG="${OC_BOOT_LOG:-/tmp/opencode-boot.log}"
+
+# First actions, before anything that can fail: name this
+# run on the console and create the boot log, so even a
+# script that dies in its first seconds leaves a marker
+# and a file. 2026-12-07 the t3 script exited on device
+# with no output and no boot log at all, and the startup
+# window sat frozen with nothing to name. The EXIT trap
+# names any nonzero exit that did not reach a listening
+# server; OC_BOOT_OK is set when the server answers.
+echo "OC-BOOTSTRAP-START"
+: > "$OC_BOOT_LOG" 2>/dev/null || true
+echo "OC-BOOTSTRAP-START" >> "$OC_BOOT_LOG" 2>/dev/null || true
+OC_BOOT_OK=0
+trap 'rc=$?; if [ $rc -ne 0 ] && [ "$OC_BOOT_OK" != 1 ]; then echo "ERROR boot script failed (exit $rc)"; fi' EXIT
+set -o pipefail
+
 OC_OLD_HOME="${OC_OLD_HOME:-/home/termux}"
 OC_HOME="${OC_HOME:-/home/termx}"
 OC_ROOT_HOME="${OC_ROOT_HOME:-/root}"
-OC_BOOT_LOG="${OC_BOOT_LOG:-/tmp/opencode-boot.log}"
 OC_SERVE_LOG="${OC_SERVE_LOG:-/tmp/opencode-serve.log}"
 OC_TOOLS_DIR="${OC_TOOLS_DIR:-/opt/opencode-tools}"
 OC_BIN_DIR="${OC_BIN_DIR:-/usr/local/bin}"
@@ -74,14 +90,14 @@ OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-2}"
 # a link fix in a script update must reach installs that
 # already carry the marker.
 link_tools() {
-  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode"
-  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node"
+  sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode" || { echo "ERROR Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node" || { echo "ERROR Couldn't link the tools"; return 1; }
   # npm/npx/corepack are relative symlinks inside node/bin
   # (../lib/node_modules/...): link their real targets, or
   # the link resolves against $OC_BIN_DIR and breaks.
-  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npm-cli.js" "$OC_BIN_DIR/npm"
-  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npx-cli.js" "$OC_BIN_DIR/npx"
-  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack"
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npm-cli.js" "$OC_BIN_DIR/npm" || { echo "ERROR Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/npm/bin/npx-cli.js" "$OC_BIN_DIR/npx" || { echo "ERROR Couldn't link the tools"; return 1; }
+  sudo ln -sf "$OC_TOOLS_DIR/node/lib/node_modules/corepack/dist/corepack.js" "$OC_BIN_DIR/corepack" || { echo "ERROR Couldn't link the tools"; return 1; }
 }
 
 # Receive the tool bundle from the app. An accept-loop
@@ -104,7 +120,7 @@ recv_bundle() {
   rm -f "$bundle" "$ready" "$done_file"
   cat >"$OC_TMP_DIR/recv.pl" <<'PERL'
 use IO::Socket::INET;
-my ($port, $file, $hash, $ready, $done) = @ARGV;
+my ($port, $file, $hash, $ready, $done, $size) = @ARGV;
 $SIG{PIPE} = "IGNORE";
 $SIG{ALRM} = sub { exit 2 };
 alarm 600;
@@ -114,17 +130,30 @@ close R;
 while (my $c = $s->accept) {
   open(F, ">", $file) or die "open: $!";
   binmode F;
-  my $b;
-  while (sysread($c, $b, 65536)) { syswrite(F, $b) }
+  # Read exactly the expected byte count: the verdict
+  # must not depend on EOF travelling through the bridge
+  # (a half-close that never propagates would leave both
+  # sides waiting). A short read is a damaged copy.
+  my $got = 0;
+  while ($got < $size) {
+    my $n = sysread($c, my $b, 65536);
+    last if !defined $n || $n == 0;
+    syswrite(F, $b);
+    $got += $n;
+  }
   close F;
-  my $h = `sha256sum $file`;
-  if ($h =~ /^$hash/) {
-    print $c "OK\n";
-    open(D, ">", $done) or die "done: $!";
-    close D;
-    exit 0;
+  if ($got == $size) {
+    my $h = `sha256sum $file`;
+    if ($h =~ /^$hash/) {
+      print $c "OK\n";
+      close $c;
+      open(D, ">", $done) or die "done: $!";
+      close D;
+      exit 0;
+    }
   }
   print $c "BAD\n";
+  close $c;
 }
 PERL
   # The receiver's stdout/stderr go to a file, never the
@@ -134,7 +163,7 @@ PERL
   # shell prompt Try Again waits for would never return.
   pkill -f "$OC_TMP_DIR/recv.pl" 2>/dev/null
   sleep 0.2
-  setsid perl "$OC_TMP_DIR/recv.pl" "$OC_RECV_PORT" "$bundle" "$OC_BUNDLE_SHA256" "$ready" "$done_file" >"$OC_TMP_DIR/tools-recv.log" 2>&1 </dev/null &
+  setsid perl "$OC_TMP_DIR/recv.pl" "$OC_RECV_PORT" "$bundle" "$OC_BUNDLE_SHA256" "$ready" "$done_file" "$OC_BUNDLE_SIZE" >"$OC_TMP_DIR/tools-recv.log" 2>&1 </dev/null &
   local recv_pid=$!
   local i
   for i in $(seq 25); do
@@ -210,7 +239,7 @@ install_tools() {
   local marker="$OC_TOOLS_DIR/.installed-v$OC_BUNDLE_VERSION"
   if [ -f "$marker" ]; then
     echo "Tools already installed (bundle v$OC_BUNDLE_VERSION)"
-    link_tools
+    link_tools || return 1
     return 0
   fi
   echo "PROGRESS 15 Installing tools"
@@ -223,9 +252,9 @@ install_tools() {
     return 1
   fi
   rm -f "$bundle"
-  link_tools
-  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service"
-  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service"
+  link_tools || return 1
+  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service" || { echo "ERROR Couldn't install the vsock proxies"; return 1; }
+  sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service" || { echo "ERROR Couldn't install the vsock proxies"; return 1; }
   wait_for_network || return 1
   echo "PROGRESS 65 Installing packages"
   export DEBIAN_FRONTEND=noninteractive
@@ -289,7 +318,7 @@ install_tools() {
 # deletes the marker line keeps their file untouched.
 install_browser_recipe() {
   local agents="$OC_ROOT_HOME/.config/opencode/AGENTS.md"
-  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode"
+  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" || { echo "ERROR Couldn't create the OpenCode config folder"; return 1; }
   if [ -f "$agents" ]; then
     local have
     have=$(grep -o 'opencode-browser-recipe v[0-9]*' "$agents" 2>/dev/null | head -n1 | grep -o '[0-9]*$')
@@ -302,7 +331,7 @@ install_browser_recipe() {
       return 0
     fi
   fi
-  sudo tee "$agents" >/dev/null <<EOF
+  if ! sudo tee "$agents" >/dev/null <<EOF
 <!-- opencode-browser-recipe v$OC_AGENTS_VERSION -->
 
 # Browser on demand
@@ -333,18 +362,21 @@ await browser.close();
 
 Save screenshots inside the project directory so the app can show them. Always close the browser when done: guest RAM is shared with the OpenCode server. For plain reading of static pages, prefer curl or fetch over launching a browser.
 EOF
+  then
+    echo "ERROR Couldn't write the browser recipe"
+    return 1
+  fi
   echo "Browser recipe installed (v$OC_AGENTS_VERSION)"
 }
 
 main() {
-  echo "OC-BOOTSTRAP-START"
   if [ -z "$OPENCODE_SERVER_PASSWORD" ]; then
     echo "ERROR OPENCODE_SERVER_PASSWORD is not set"
     return 1
   fi
 
   install_tools || return 1
-  install_browser_recipe
+  install_browser_recipe || return 1
 
   # Home migration (compat): overlays from the pre-rename
   # image carry the old home directory with the server's
@@ -368,8 +400,8 @@ main() {
   # /root becomes traversable (711) so the symlinks resolve
   # for termx. Idempotent: a symlink or an absent source
   # skips. Failure logs and serve still starts.
-  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" "$OC_ROOT_HOME/.local/share/opencode" "$OC_ROOT_HOME/.local/state/opencode"
-  sudo chmod 711 "$OC_ROOT_HOME"
+  sudo mkdir -p "$OC_ROOT_HOME/.config/opencode" "$OC_ROOT_HOME/.local/share/opencode" "$OC_ROOT_HOME/.local/state/opencode" || { echo "ERROR Couldn't create the OpenCode config folders"; return 1; }
+  sudo chmod 711 "$OC_ROOT_HOME" || { echo "ERROR Couldn't open the OpenCode config folders"; return 1; }
   for d in .config/opencode .local/share/opencode .local/state/opencode; do
     s="$OC_HOME/$d"
     r="$OC_ROOT_HOME/$d"
@@ -415,8 +447,8 @@ main() {
   # sidecar; the service config carries the same Keychain
   # password the native UI uses, or serve --service would
   # generate a random one and lock the native UI out.
-  printf '{"password":"%s"}' "$OPENCODE_SERVER_PASSWORD" | sudo tee "$OC_ROOT_HOME/.config/opencode/service.json" >/dev/null
-  sudo chmod 600 "$OC_ROOT_HOME/.config/opencode/service.json"
+  printf '{"password":"%s"}' "$OPENCODE_SERVER_PASSWORD" | sudo tee "$OC_ROOT_HOME/.config/opencode/service.json" >/dev/null || { echo "ERROR Couldn't write the server config"; return 1; }
+  sudo chmod 600 "$OC_ROOT_HOME/.config/opencode/service.json" || { echo "ERROR Couldn't protect the server config"; return 1; }
 
   # Serve runs as root from the termx home directory: full
   # file access for the agent, projects still under
@@ -437,6 +469,7 @@ main() {
   for i in $(seq 60); do
     if curl -fs -u "opencode:$OPENCODE_SERVER_PASSWORD" http://127.0.0.1:4096/api/info >/dev/null 2>&1; then
       echo "server listening"
+      OC_BOOT_OK=1
       break
     fi
     sleep 2
@@ -444,5 +477,4 @@ main() {
   ss -ltn 2>/dev/null | grep -q ':4096' && echo "Server on 4096 confirmed" || echo "ERROR Server did not start"
 }
 
-set -o pipefail
 main 2>&1 | tee -a "$OC_BOOT_LOG"

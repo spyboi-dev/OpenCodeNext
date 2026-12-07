@@ -147,7 +147,8 @@ for attempt in range(1, attempts + 1):
         time.sleep(0.5)
         continue
     s.sendall(data)
-    s.shutdown(socket.SHUT_WR)
+    if os.environ.get("OC_PUSH_NO_EOF") != "1":
+        s.shutdown(socket.SHUT_WR)
     s.settimeout(10)
     reply = b""
     try:
@@ -172,7 +173,7 @@ run_boot() {
   OC_BOOT_LOG="$FIX/boot.log" \
   OC_SERVE_LOG="$FIX/serve.log" \
   OC_TOOLS_DIR="$FIX/tools" \
-  OC_BIN_DIR="$FIX/bin" \
+  OC_BIN_DIR="${OC_BIN_DIR:-$FIX/bin}" \
   OC_SYSTEMD_DIR="$FIX/systemd" \
   OC_TMP_DIR="$FIX/tmp" \
   OC_BUNDLE_SHA256="$BUNDLE_SHA" \
@@ -284,21 +285,29 @@ wait $PUSHER
 grep -q "ERROR Couldn't download packages — the guest has no network connection" "$OUT" || fail "no-network failure not named"
 
 # Case 6: phase 1 receiver shape: the recv.pl the app
-# writes accepts in a loop, survives an empty probe
-# connection, replies BAD to a damaged copy and OK to
-# the pinned bytes, and installs the script itself
-# (mv + chmod + boot.ready) on OK.
+# writes signals readiness after listen(), accepts in a
+# loop, reads exactly the expected byte count (the
+# verdict never waits for EOF: the pusher keeps the
+# socket open), survives an empty probe connection,
+# replies BAD to a damaged copy and OK to the pinned
+# bytes, and installs the script itself on OK.
 cp opencode-boot-v2.sh "$FIX/boot.sh.src"
 H="$(sha256sum "$FIX/boot.sh.src" | cut -d' ' -f1)"
+S="$(stat -c %s "$FIX/boot.sh.src")"
 mkdir -p "$FIX/p1bin"
-rm -f /tmp/boot.sh.new /tmp/boot.ready
-printf '%s' 'use IO::Socket::INET;$SIG{PIPE}='IGNORE';$SIG{ALRM}=sub{exit 2};alarm 240;$s=IO::Socket::INET->new(LocalPort=>$ARGV[0],Listen=>5,ReuseAddr=>1)or die;' >/tmp/recv.pl
-printf '%s' 'while($c=$s->accept){open(F,">",$ARGV[1]);syswrite(F,$b)while sysread($c,$b,65536);close F;' >>/tmp/recv.pl
-printf '%s' '$h=`sha256sum $ARGV[1]`;if($h=~/^$ARGV[2]/&&system("sudo install -m 0755 $ARGV[1] /usr/local/bin/opencode-boot.sh")==0){print $c "OK\n";' >>/tmp/recv.pl
-printf '%s' 'open(R,">","/tmp/boot.ready");close R;exit 0}print $c "BAD\n"}' >>/tmp/recv.pl
+rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.ready
+printf '%s' 'use IO::Socket::INET;$SIG{PIPE}='IGNORE';$SIG{ALRM}=sub{exit 2};alarm 240;$s=IO::Socket::INET->new(LocalPort=>$ARGV[0],Listen=>5,ReuseAddr=>1)or die;open(R,">","/tmp/recv.ready");close R;' >/tmp/recv.pl
+printf '%s' 'while($c=$s->accept){open(F,">",$ARGV[1]);$g=0;while($g<$ARGV[3]){$n=sysread($c,$b,65536);last if !$n;syswrite(F,$b);$g+=$n}close F;' >>/tmp/recv.pl
+printf '%s' '$h=`sha256sum $ARGV[1]`;if($g==$ARGV[3]&&$h=~/^$ARGV[2]/&&system("sudo install -m 0755 $ARGV[1] /usr/local/bin/opencode-boot.sh")==0){print $c "OK\n";close $c;' >>/tmp/recv.pl
+printf '%s' 'open(R,">","/tmp/boot.ready");close R;exit 0}print $c "BAD\n";close $c}' >>/tmp/recv.pl
 perl -c /tmp/recv.pl >/dev/null || fail "phase1 recv.pl does not compile"
-PATH="$FIX/bin:$PATH" setsid perl /tmp/recv.pl 14097 /tmp/boot.sh.new "$H" >/tmp/recv.log 2>&1 </dev/null &
-OC_PUSH_PROBE=1 OC_PUSH_FIRST="$FIX/tools-damaged.tar.xz" python3 "$FIX/pusher.py" "$FIX/boot.sh.src" 14097 || fail "phase1 push never got OK"
+PATH="$FIX/bin:$PATH" setsid perl /tmp/recv.pl 14097 /tmp/boot.sh.new "$H" "$S" >/tmp/recv.log 2>&1 </dev/null &
+for i in $(seq 25); do
+  [ -f /tmp/recv.ready ] && break
+  sleep 0.2
+done
+[ -f /tmp/recv.ready ] || fail "phase1 receiver never signalled readiness"
+OC_PUSH_PROBE=1 OC_PUSH_NO_EOF=1 OC_PUSH_FIRST="$FIX/tools-damaged.tar.xz" python3 "$FIX/pusher.py" "$FIX/boot.sh.src" 14097 || fail "phase1 push never got OK"
 for i in $(seq 30); do
   [ -f /tmp/boot.ready ] && break
   sleep 1
@@ -306,6 +315,37 @@ done
 [ -f /tmp/boot.ready ] || fail "phase1 receiver did not install the script"
 [ "$(sha256sum /usr/local/bin/opencode-boot.sh | cut -d' ' -f1)" = "$H" ] || fail "phase1 installed script hash mismatch"
 [ -x /usr/local/bin/opencode-boot.sh ] || fail "phase1 installed script not executable"
-rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.pl
+rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.ready /tmp/recv.pl
 
-echo "OK opencode-boot-v2.sh fixture test (verified push, probe/BAD survival, hash verify, network wait, failure names, idempotent)"
+# Case 7: never silent. A broken step names itself on
+# the console, the start marker is printed, and the
+# boot log exists. Marker present, bin dir a regular
+# file: linking the tools must fail by name. Case 5
+# left no marker, so install first.
+python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
+PUSHER=$!
+run_boot
+wait $PUSHER
+[ -f "$FIX/tools/.installed-v1" ] || fail "case 7 setup install left no marker"
+touch "$FIX/binfile"
+if OC_BIN_DIR="$FIX/binfile" run_boot; then fail "broken-link boot unexpectedly succeeded"; fi
+grep -q "OC-BOOTSTRAP-START" "$OUT" || fail "start marker missing on broken boot"
+grep -q "ERROR Couldn't link the tools" "$OUT" || fail "link failure not named"
+[ -f "$FIX/boot.log" ] || fail "boot log missing on broken boot"
+
+# Case 8: the EXIT trap names a failure the explicit
+# checks miss: tee stubbed to fail, so the final
+# pipeline breaks; the script must still print an
+# ERROR line and leave a boot log behind.
+cat > "$FIX/bin/tee" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+chmod +x "$FIX/bin/tee"
+if run_boot; then fail "tee-broken boot unexpectedly succeeded"; fi
+grep -q "OC-BOOTSTRAP-START" "$OUT" || fail "start marker missing on tee-broken boot"
+grep -q "ERROR " "$OUT" || fail "tee-broken boot printed no ERROR"
+[ -f "$FIX/boot.log" ] || fail "boot log missing on tee-broken boot"
+rm -f "$FIX/bin/tee"
+
+echo "OK opencode-boot-v2.sh fixture test (verified push, probe/BAD survival, size-known verdict, hash verify, network wait, failure names, never silent, idempotent)"
