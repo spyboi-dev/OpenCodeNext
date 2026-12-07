@@ -4,14 +4,17 @@
 # pushed over TCP by a local pusher (the host endpoint,
 # simulated: the app pushes through tx-vsock-bridge to the
 # same guest TCP port), stubbed sudo/apt-get/systemctl/
-# socat/ss/ip/getent, and asserts the first-boot tool
-# install (receive, hash verify, marker, symlinks, units),
-# the network wait, the browser recipe (written once, user
+# ss/ip/getent, and asserts the first-boot tool install
+# (receive, hash verify, marker, symlinks, units), the DNS
+# stub fix, serve-first ordering (the server listens with
+# the network blackholed; apt extras defer and retry on
+# the next boot), the browser recipe (written once, user
 # edits kept), the migrations, the service config, the
 # serve command, the failure names (damaged bundle, bundle
-# never received, no network), and idempotence. Run before
-# publishing the t2 release; a failure here fails the
-# release.
+# never received), idempotence, and five consecutive fresh
+# boots all reaching listening with extras ready. Run
+# before publishing the t5 release; a failure here fails
+# the release.
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -e
 cd "$(dirname "$0")"
@@ -56,6 +59,23 @@ ln -s ../lib/node_modules/npm/bin/npm-cli.js "$FIX/bundle/tools/node/bin/npm"
 ln -s ../lib/node_modules/npm/bin/npx-cli.js "$FIX/bundle/tools/node/bin/npx"
 ln -s ../lib/node_modules/corepack/dist/corepack.js "$FIX/bundle/tools/node/bin/corepack"
 chmod +x "$FIX/bundle/tools/opencode" "$FIX/bundle/tools/node/bin/node"
+# socat rides the bundle (v2) behind a wrapper; the stub
+# binary answers -hh with VSOCK-LISTEN like the real one.
+mkdir -p "$FIX/bundle/tools/socat/lib"
+cat > "$FIX/bundle/tools/socat/socat.bin" <<'EOF'
+#!/bin/bash
+echo "VSOCK-LISTEN VSOCK-CONNECT"
+exit 0
+EOF
+cat > "$FIX/bundle/tools/socat/socat" <<'EOF'
+#!/bin/sh
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+DIR=$(dirname "$SELF")
+exec env LD_LIBRARY_PATH="$DIR/lib" "$DIR/socat.bin" "$@"
+EOF
+echo "fixture-libwrap" > "$FIX/bundle/tools/socat/lib/libwrap.so.0.7.6"
+ln -s libwrap.so.0.7.6 "$FIX/bundle/tools/socat/lib/libwrap.so.0"
+chmod +x "$FIX/bundle/tools/socat/socat" "$FIX/bundle/tools/socat/socat.bin"
 echo "[Service]" > "$FIX/bundle/tools/units/opencode-vsock-proxy.service"
 echo "[Service]" > "$FIX/bundle/tools/units/opencode-vsock-proxy-8000.service"
 (cd "$FIX/bundle" && tar -cJf "$FIX/tools.tar.xz" tools)
@@ -67,9 +87,10 @@ printf 'XXXX' | dd of="$FIX/tools-damaged.tar.xz" bs=1 seek=100 conv=notrunc sta
 export OC_STUB_LOG="$FIX/stub.log"
 
 # Stubs: sudo runs its arguments; curl succeeds for the
-# health probe; apt-get/systemctl/socat/ss/ip/getent record
+# health probe; apt-get/systemctl/ss/ip/getent record
 # and succeed. The getent stub fails when OC_STUB_NO_DNS=1
-# (the no-network case).
+# (the no-network case); the ip stub withholds the lease
+# when OC_STUB_NO_LEASE=1. socat comes from the bundle.
 cat > "$FIX/bin/sudo" <<'EOF'
 #!/bin/bash
 exec "$@"
@@ -88,11 +109,6 @@ cat > "$FIX/bin/systemctl" <<'EOF'
 echo "systemctl $*" >> "$OC_STUB_LOG"
 exit 0
 EOF
-cat > "$FIX/bin/socat" <<'EOF'
-#!/bin/bash
-echo "VSOCK-LISTEN VSOCK-CONNECT"
-exit 0
-EOF
 cat > "$FIX/bin/ss" <<'EOF'
 #!/bin/bash
 echo "LISTEN 0 4096 127.0.0.1:4096 0.0.0.0:*"
@@ -103,7 +119,17 @@ exit 0
 EOF
 cat > "$FIX/bin/ip" <<'EOF'
 #!/bin/bash
-echo "default via 10.0.2.2 dev eth0 proto dhcp"
+case "$*" in
+  *"addr show eth0"*)
+    if [ "$OC_STUB_NO_LEASE" = 1 ]; then echo "2: eth0: <BROADCAST,MULTICAST,UP> state UP"; exit 0; fi
+    echo "    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic eth0"
+    ;;
+  *"route show default"*)
+    if [ "$OC_STUB_NO_LEASE" = 1 ]; then exit 0; fi
+    echo "default via 10.0.2.2 dev eth0 proto dhcp"
+    ;;
+  *) echo "ip $*" ;;
+esac
 exit 0
 EOF
 cat > "$FIX/bin/getent" <<'EOF'
@@ -112,7 +138,30 @@ if [ "$OC_STUB_NO_DNS" = 1 ]; then exit 2; fi
 echo "151.101.2.132 deb.debian.org"
 exit 0
 EOF
+cat > "$FIX/bin/networkctl" <<'EOF'
+#!/bin/bash
+echo "State: routable"
+echo "Address: 10.0.2.15"
+echo "Gateway: 10.0.2.2"
+echo "DNS: 10.0.2.3"
+exit 0
+EOF
+cat > "$FIX/bin/resolvectl" <<'EOF'
+#!/bin/bash
+echo "Current DNS Server: 10.0.2.3"
+echo "DNS Servers: 10.0.2.3"
+exit 0
+EOF
 chmod +x "$FIX/bin/"*
+
+# The base image's broken DNS config, as shipped: a
+# static resolv.conf naming the build cell's server.
+cat > "$FIX/resolv.conf" <<'EOF'
+nameserver 198.19.0.1
+EOF
+cat > "$FIX/stub-resolv.conf" <<'EOF'
+nameserver 127.0.0.53
+EOF
 
 # The host pusher: implements the app's verified push
 # protocol — connect, stream, half-close, read the
@@ -181,12 +230,26 @@ run_boot() {
   OC_RECV_PORT=14098 \
   OC_RECV_WAIT_TRIES="${OC_RECV_WAIT_TRIES:-60}" \
   OC_NET_WAIT_SECONDS="${OC_NET_WAIT_SECONDS:-60}" \
+  OC_RESOLV_CONF="$FIX/resolv.conf" \
+  OC_RESOLV_STUB="$FIX/stub-resolv.conf" \
+  OC_SELF="$PWD/opencode-boot-v2.sh" \
   OPENCODE_SERVER_PASSWORD="fixture-password" \
   PATH="$FIX/bin:$PATH" \
     bash opencode-boot-v2.sh > "$FIX/out.txt" 2>&1
 }
 
 fail() { echo "FAIL: $1" >&2; cat "$FIX/out.txt" >&2; exit 1; }
+
+# The apt extras run in the background after serve is
+# listening; poll the boot log for their verdict line.
+wait_extras() {
+  local i
+  for i in $(seq 40); do
+    grep -q "APT extras ready\|APT extras deferred\|APT extras already installed" "$FIX/boot.log" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  return 1
+}
 
 # Case 1: happy path, pusher 5 s late and one empty probe
 # connection first (the receiver's accept loop must
@@ -204,27 +267,35 @@ grep -q "PROGRESS 25 Receiving tools" "$OUT" || fail "receive progress missing"
 grep -q "Tools bundle received" "$OUT" || fail "bundle received line missing"
 grep -q "PROGRESS 35 Verifying tools" "$OUT" || fail "verify progress missing"
 grep -q "PROGRESS 50 Extracting tools" "$OUT" || fail "extract progress missing"
-grep -q "PROGRESS 60 Waiting for network" "$OUT" || fail "network wait progress missing"
-grep -q "Network ready" "$OUT" || fail "network ready line missing"
-grep -q "PROGRESS 65 Installing packages" "$OUT" || fail "packages progress missing"
+grep -q "PROGRESS 60 Starting vsock proxies" "$OUT" || fail "proxy progress missing"
 grep -q "PROGRESS 80 Checking tools" "$OUT" || fail "check progress missing"
-grep -q "Tools installed (bundle v1)" "$OUT" || fail "tools installed line missing"
-[ -f "$FIX/tools/.installed-v1" ] || fail "bundle marker missing"
+grep -q "Tools installed (bundle v2)" "$OUT" || fail "tools installed line missing"
+[ -f "$FIX/tools/.installed-v2" ] || fail "bundle marker missing"
+grep -q "DNS: resolv.conf now points at the resolved stub" "$OUT" || fail "DNS fix line missing"
+[ "$(readlink "$FIX/resolv.conf")" = "$FIX/stub-resolv.conf" ] || fail "resolv.conf not the stub symlink"
 [ -L "$FIX/bin/opencode" ] || fail "opencode symlink missing"
 [ -L "$FIX/bin/node" ] || fail "node symlink missing"
+[ -L "$FIX/bin/socat" ] || fail "socat symlink missing"
+"$FIX/bin/socat" -hh | grep -q "VSOCK-LISTEN" || fail "bundle socat does not answer"
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "npm symlink does not resolve to its target"
 [ "$("$FIX/bin/npx")" = "npx-fixture" ] || fail "npx symlink does not resolve to its target"
 [ "$("$FIX/bin/corepack")" = "corepack-fixture" ] || fail "corepack symlink does not resolve to its target"
 [ -f "$FIX/systemd/opencode-vsock-proxy.service" ] || fail "4096 unit not installed"
 [ -f "$FIX/systemd/opencode-vsock-proxy-8000.service" ] || fail "8000 unit not installed"
-grep -q "apt-get install .*git jq ripgrep socat python3" "$OC_STUB_LOG" || fail "apt packages not installed"
 grep -q "systemctl enable --now opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service" "$OC_STUB_LOG" || fail "units not enabled"
-grep -q "Browser recipe installed (v2)" "$OUT" || fail "browser recipe not installed"
+grep -q "Browser recipe installed (v3)" "$OUT" || fail "browser recipe not installed"
 [ -f "$FIX/root/.config/opencode/AGENTS.md" ] || fail "AGENTS.md missing"
 grep -q "playwright-core" "$FIX/root/.config/opencode/AGENTS.md" || fail "AGENTS.md lacks recipe"
 grep -q "PROGRESS 90 Starting server" "$OUT" || fail "progress 90 missing"
 grep -q "^server listening$" "$OUT" || fail "server listening marker missing"
 grep -q "opencode serve --service --port 4096 --hostname 127.0.0.1" "$OC_STUB_LOG" || fail "serve command not assembled"
+# Extras install behind serve: the marker lands and the
+# boot log carries the network verdict + diagnostics.
+wait_extras || fail "apt extras never reported"
+grep -q "APT extras ready" "$FIX/boot.log" || fail "apt extras not ready"
+[ -f "$FIX/tools/.apt-ready" ] || fail "apt marker missing"
+grep -q "apt-get install .*git jq ripgrep python3" "$OC_STUB_LOG" || fail "apt packages not installed"
+grep -q "NETDIAG begin" "$FIX/boot.log" || fail "network diagnostics missing"
 
 # Case 2: second run: tools skipped, recipe kept, server
 # still starts, no push needed. Break the npm link first:
@@ -232,11 +303,15 @@ grep -q "opencode serve --service --port 4096 --hostname 127.0.0.1" "$OC_STUB_LO
 ln -sf /nonexistent/npm "$FIX/bin/npm"
 echo "user edit" >> "$FIX/root/.config/opencode/AGENTS.md"
 : > "$OC_STUB_LOG"
+: > "$FIX/boot.log"
 run_boot
-grep -q "Tools already installed (bundle v1)" "$OUT" || fail "second run did not skip tool install"
+grep -q "Tools already installed (bundle v2)" "$OUT" || fail "second run did not skip tool install"
+grep -q "DNS: resolv.conf already the resolved stub" "$OUT" || fail "second run DNS fix not idempotent"
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "second run did not repair the npm link"
-grep -q "Browser recipe already installed (v2)" "$OUT" || fail "second run recipe not idempotent"
+grep -q "Browser recipe already installed (v3)" "$OUT" || fail "second run recipe not idempotent"
 grep -q "user edit" "$FIX/root/.config/opencode/AGENTS.md" || fail "user AGENTS.md edit clobbered"
+wait_extras || fail "second run extras never reported"
+grep -q "APT extras already installed" "$FIX/boot.log" || fail "second run extras not skipped"
 if grep -q "apt-get install" "$OC_STUB_LOG"; then fail "second run re-ran apt install"; fi
 grep -q "^server listening$" "$OUT" || fail "second run did not reach listening"
 
@@ -256,7 +331,7 @@ PUSHER=$!
 if run_boot; then fail "damaged bundle boot unexpectedly succeeded"; fi
 wait $PUSHER || true
 grep -q "ERROR Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "damaged bundle delivery not named"
-[ ! -f "$FIX/tools/.installed-v1" ] || fail "marker written for damaged bundle"
+[ ! -f "$FIX/tools/.installed-v2" ] || fail "marker written for damaged bundle"
 
 # Case 3b: damaged first, good second: the receiver's
 # BAD loop accepts the retry and the boot succeeds.
@@ -265,7 +340,7 @@ PUSHER=$!
 run_boot
 wait $PUSHER
 grep -q "Tools bundle received" "$OUT" || fail "BAD-then-good bundle not received"
-[ -f "$FIX/tools/.installed-v1" ] || fail "BAD-then-good marker missing"
+[ -f "$FIX/tools/.installed-v2" ] || fail "BAD-then-good marker missing"
 grep -q "^server listening$" "$OUT" || fail "BAD-then-good boot did not reach listening"
 
 # Case 4: no push at all: the wait names the missing
@@ -275,14 +350,32 @@ rm -rf "$FIX/tools" && mkdir -p "$FIX/tools"
 if OC_RECV_WAIT_TRIES=6 run_boot; then fail "no-push boot unexpectedly succeeded"; fi
 grep -q "ERROR Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "missing delivery not named"
 
-# Case 5: bundle arrives but the guest has no DNS: the
-# network wait names it before apt runs.
+# Case 5: bundle arrives but the guest has no DNS:
+# serve still reaches listening (apt is off the critical
+# path), extras defer with diagnostics in the boot log,
+# and no ERROR fails the boot.
 rm -rf "$FIX/tools" && mkdir -p "$FIX/tools"
 python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
 PUSHER=$!
-if OC_STUB_NO_DNS=1 OC_NET_WAIT_SECONDS=4 run_boot; then fail "no-network boot unexpectedly succeeded"; fi
+OC_STUB_NO_DNS=1 OC_NET_WAIT_SECONDS=6 run_boot
 wait $PUSHER
-grep -q "ERROR Couldn't download packages — the guest has no network connection" "$OUT" || fail "no-network failure not named"
+grep -q "^server listening$" "$OUT" || fail "no-DNS boot did not reach listening"
+if grep -q "ERROR Couldn't download packages" "$OUT"; then fail "no-DNS boot still fails on apt"; fi
+wait_extras || fail "no-DNS extras never reported"
+grep -q "APT extras deferred: no guest network yet" "$FIX/boot.log" || fail "no-DNS extras deferral not logged"
+grep -q "NETDIAG begin" "$FIX/boot.log" || fail "no-DNS diagnostics missing"
+grep -q "lease=1 route=1 dns=0" "$FIX/boot.log" || fail "no-DNS heartbeat does not name the missing leg"
+[ ! -f "$FIX/tools/.apt-ready" ] || fail "apt marker written without network"
+
+# Case 5b: next boot with DNS back: extras retry and
+# land, serve still listening. The offline second boot
+# shape: tools marker present, only extras outstanding.
+: > "$FIX/boot.log"
+run_boot
+grep -q "^server listening$" "$OUT" || fail "retry boot did not reach listening"
+wait_extras || fail "retry extras never reported"
+grep -q "APT extras ready" "$FIX/boot.log" || fail "retry extras not ready"
+[ -f "$FIX/tools/.apt-ready" ] || fail "retry apt marker missing"
 
 # Case 6: phase 1 receiver shape: the recv.pl the app
 # writes signals readiness after listen(), accepts in a
@@ -319,14 +412,10 @@ rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.ready /tmp/recv.pl
 
 # Case 7: never silent. A broken step names itself on
 # the console, the start marker is printed, and the
-# boot log exists. Marker present, bin dir a regular
-# file: linking the tools must fail by name. Case 5
-# left no marker, so install first.
-python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
-PUSHER=$!
-run_boot
-wait $PUSHER
-[ -f "$FIX/tools/.installed-v1" ] || fail "case 7 setup install left no marker"
+# boot log exists. Marker present (case 5b installed
+# it), bin dir a regular file: linking the tools must
+# fail by name.
+[ -f "$FIX/tools/.installed-v2" ] || fail "case 7 setup has no marker"
 touch "$FIX/binfile"
 if OC_BIN_DIR="$FIX/binfile" run_boot; then fail "broken-link boot unexpectedly succeeded"; fi
 grep -q "OC-BOOTSTRAP-START" "$OUT" || fail "start marker missing on broken boot"
@@ -348,4 +437,23 @@ grep -q "ERROR " "$OUT" || fail "tee-broken boot printed no ERROR"
 [ -f "$FIX/boot.log" ] || fail "boot log missing on tee-broken boot"
 rm -f "$FIX/bin/tee"
 
-echo "OK opencode-boot-v2.sh fixture test (verified push, probe/BAD survival, size-known verdict, hash verify, network wait, failure names, never silent, idempotent)"
+# Case 9: five consecutive fresh boots (fresh tools,
+# homes, and DNS config each time) all reach listening
+# with extras ready. One success is not proof.
+for n in 1 2 3 4 5; do
+  rm -rf "$FIX/tools" "$FIX/home" "$FIX/root" "$FIX/systemd" "$FIX/tmp"
+  mkdir -p "$FIX/tools" "$FIX/home/termx" "$FIX/root" "$FIX/systemd" "$FIX/tmp"
+  printf 'nameserver 198.19.0.1\n' > "$FIX/resolv.conf"
+  rm -f "$FIX/bin/opencode" "$FIX/bin/node" "$FIX/bin/socat" "$FIX/bin/npm" "$FIX/bin/npx" "$FIX/bin/corepack"
+  python3 "$FIX/pusher.py" "$FIX/tools.tar.xz" 14098 &
+  PUSHER=$!
+  run_boot
+  wait $PUSHER
+  grep -q "^server listening$" "$OUT" || fail "fresh boot $n did not reach listening"
+  wait_extras || fail "fresh boot $n extras never reported"
+  grep -q "APT extras ready" "$FIX/boot.log" || fail "fresh boot $n extras not ready"
+  [ "$(readlink "$FIX/resolv.conf")" = "$FIX/stub-resolv.conf" ] || fail "fresh boot $n DNS fix missing"
+  echo "fresh boot $n OK"
+done
+
+echo "OK opencode-boot-v2.sh fixture test (verified push, probe/BAD survival, size-known verdict, hash verify, DNS stub fix, serve-first with background extras, failure names, never silent, idempotent, five fresh boots)"

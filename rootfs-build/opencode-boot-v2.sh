@@ -4,18 +4,31 @@
 # (148 MB); the OpenCode tools live in a bundle this script
 # installs into the persistent overlay on first boot:
 #
-#   1. Tools: receive the bundle (OpenCode + Node + vsock
-#      units) from the app over the vsock bridge, verify its
-#      SHA-256, extract to /opt/opencode-tools, link the
-#      binaries into /usr/local/bin, apt-install the small
-#      package set (git, jq, ripgrep, socat, python3), start
-#      the vsock proxies, and write the bundle marker. The
-#      app downloads the bundle itself and pushes it in, so
+#   1. Tools: receive the bundle (OpenCode + Node + socat
+#      + vsock units) from the app over the vsock bridge,
+#      verify its SHA-256, extract to /opt/opencode-tools,
+#      link the binaries into /usr/local/bin, start the
+#      vsock proxies, and write the bundle marker. The app
+#      downloads the bundle itself and pushes it in, so
 #      first boot never depends on guest DNS (2026-12-07:
 #      a guest-side curl ran before networking settled, DNS
 #      failed, and the boot hung). Later boots see the
 #      marker and skip straight to serve, so they work
-#      offline.
+#      offline. The apt extras (git, jq, ripgrep, python3)
+#      install in the background AFTER the server is
+#      listening: serve needs only the bundle, and a slow
+#      or missing guest network must never hold the first
+#      boot hostage (2026-12-07: the apt gate failed the
+#      boot before serve started). Extras carry their own
+#      marker and retry on the next boot until they land.
+#   2. DNS: the slim base ships a static /etc/resolv.conf
+#      rendered for the image-build cell (nameserver
+#      198.19.0.1); the runtime's user network serves DNS
+#      at 10.0.2.3 via DHCP, and NSS is "files dns", so
+#      every lookup went to a dead server and guest
+#      networking never came up. This script points
+#      resolv.conf at the systemd-resolved stub (which
+#      serves the DHCP DNS), idempotently, on every boot.
 #   2. The browser recipe: a global AGENTS.md teaching the
 #      agent to install Chromium + playwright-core on demand.
 #   3. Home and config migration, the service config, and
@@ -66,18 +79,22 @@ OC_TOOLS_DIR="${OC_TOOLS_DIR:-/opt/opencode-tools}"
 OC_BIN_DIR="${OC_BIN_DIR:-/usr/local/bin}"
 OC_SYSTEMD_DIR="${OC_SYSTEMD_DIR:-/etc/systemd/system}"
 OC_TMP_DIR="${OC_TMP_DIR:-/tmp}"
-OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-1}"
-OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece}"
-OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-121046012}"
+OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-2}"
+OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-7a5951783833382255b71637e3fc1c6456de511a8a4298b2cbb10f1bf1f3d568}"
+OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-122944168}"
 # Guest TCP port the bundle receiver listens on. The app
 # pushes the bundle here through tx-vsock-bridge (vsock
 # 5999 -> this port) when it sees the OC-RECV line.
 OC_RECV_PORT="${OC_RECV_PORT:-4098}"
-# Seconds the network wait allows before apt is attempted
-# anyway is none: no network by then is a named failure.
-OC_NET_WAIT_SECONDS="${OC_NET_WAIT_SECONDS:-60}"
-OC_APT_PACKAGES="${OC_APT_PACKAGES:-git jq ripgrep socat python3}"
-OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-2}"
+# Seconds the background apt-extras network wait allows.
+# Serve is already listening by then; the bound only
+# decides when extras defer to the next boot.
+OC_NET_WAIT_SECONDS="${OC_NET_WAIT_SECONDS:-300}"
+OC_APT_PACKAGES="${OC_APT_PACKAGES:-git jq ripgrep python3}"
+OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-3}"
+OC_RESOLV_CONF="${OC_RESOLV_CONF:-/etc/resolv.conf}"
+OC_RESOLV_STUB="${OC_RESOLV_STUB:-/run/systemd/resolve/stub-resolv.conf}"
+OC_SELF="${OC_SELF:-$0}"
 
 # First-boot tool install. Everything lands in the overlay
 # (the base image is read-only), so it persists across boots
@@ -92,6 +109,10 @@ OC_AGENTS_VERSION="${OC_AGENTS_VERSION:-2}"
 link_tools() {
   sudo ln -sf "$OC_TOOLS_DIR/opencode" "$OC_BIN_DIR/opencode" || { echo "ERROR Couldn't link the tools"; return 1; }
   sudo ln -sf "$OC_TOOLS_DIR/node/bin/node" "$OC_BIN_DIR/node" || { echo "ERROR Couldn't link the tools"; return 1; }
+  # socat rides the bundle behind a wrapper (libwrap is
+  # not in the base); the vsock proxy units and the
+  # post-serve swap call it through this link.
+  sudo ln -sf "$OC_TOOLS_DIR/socat/socat" "$OC_BIN_DIR/socat" || { echo "ERROR Couldn't link the tools"; return 1; }
   # npm/npx/corepack are relative symlinks inside node/bin
   # (../lib/node_modules/...): link their real targets, or
   # the link resolves against $OC_BIN_DIR and breaks.
@@ -215,24 +236,125 @@ PERL
   return 1
 }
 
-# Guest networking settles a few seconds after the login
-# prompt (DHCP + the SLiRP resolver). apt is the one
-# first-boot step that still needs the guest network, so
-# it waits for a default route and a resolving name
-# server, bounded, and a network that never comes is a
-# named failure — not a hang and not a bare apt error.
-wait_for_network() {
-  echo "PROGRESS 60 Waiting for network"
-  local tries=$((OC_NET_WAIT_SECONDS / 2)) i
-  for i in $(seq "$tries"); do
-    if ip route show default 2>/dev/null | grep -q . && getent hosts deb.debian.org >/dev/null 2>&1; then
-      echo "Network ready"
+# The slim base ships a static /etc/resolv.conf rendered
+# for the image-build cell (nameserver 198.19.0.1). The
+# runtime's user network is 10.0.2.0/24 with its DNS
+# proxy at 10.0.2.3, handed out by DHCP, and NSS is
+# "files dns" — glibc reads resolv.conf directly, so
+# every lookup went to a dead server and the guest
+# network never came up (2026-12-07 device log: route
+# and resolved fine, getent dead for the whole wait).
+# Point resolv.conf at the systemd-resolved stub, which
+# serves the DHCP-provided DNS. Idempotent; the symlink
+# lands in the overlay and persists.
+fix_dns() {
+  local target
+  target=$(readlink "$OC_RESOLV_CONF" 2>/dev/null || true)
+  if [ "$target" = "$OC_RESOLV_STUB" ]; then
+    echo "DNS: resolv.conf already the resolved stub"
+    return 0
+  fi
+  if sudo ln -sf "$OC_RESOLV_STUB" "$OC_RESOLV_CONF"; then
+    echo "DNS: resolv.conf now points at the resolved stub (was: ${target:-static file})"
+  else
+    echo "DNS: couldn't replace resolv.conf (continuing)"
+  fi
+}
+
+# One diagnostics block for the network step, success or
+# failure, so a device log discriminates lease vs route
+# vs DNS in one read. Bounded: every command is short.
+net_diag() {
+  echo "NETDIAG begin"
+  ip -4 addr show eth0 2>/dev/null | grep -E "inet |state" || echo "NETDIAG no eth0 address output"
+  ip route show default 2>/dev/null || echo "NETDIAG no default route"
+  echo "NETDIAG resolv.conf -> $(readlink "$OC_RESOLV_CONF" 2>/dev/null || echo static)"
+  grep nameserver "$OC_RESOLV_CONF" 2>/dev/null || true
+  timeout 5 networkctl status eth0 2>/dev/null | grep -E "State|Address|Gateway|DNS" || echo "NETDIAG networkctl unavailable"
+  timeout 5 resolvectl status eth0 2>/dev/null | grep -E "DNS Servers|Current DNS" || echo "NETDIAG resolvectl unavailable"
+  echo "NETDIAG end"
+}
+
+# Background network wait for the apt extras. Serve is
+# already listening; this only decides when extras run.
+# Checks the three things apt actually needs, in order:
+# a DHCP lease (global address), a default route, and a
+# resolving name server through the same NSS path apt
+# uses. One networkd/resolved restart if no lease has
+# arrived by 45 s. Heartbeats name which leg is missing.
+wait_for_network_bg() {
+  local waited=0 restarted=0 lease route dns
+  while [ "$waited" -lt "$OC_NET_WAIT_SECONDS" ]; do
+    lease=0; route=0; dns=0
+    ip -4 addr show eth0 scope global 2>/dev/null | grep -q "inet " && lease=1
+    ip route show default 2>/dev/null | grep -q . && route=1
+    getent hosts deb.debian.org >/dev/null 2>&1 && dns=1
+    if [ "$lease" = 1 ] && [ "$route" = 1 ] && [ "$dns" = 1 ]; then
+      echo "APT network ready (lease, route, DNS after ${waited}s)"
+      net_diag
       return 0
     fi
+    if [ "$waited" -ge 45 ] && [ "$lease" = 0 ] && [ "$restarted" = 0 ]; then
+      restarted=1
+      echo "APT no DHCP lease after 45s — restarting networkd and resolved once"
+      sudo systemctl restart systemd-networkd systemd-resolved 2>/dev/null || true
+    fi
+    if [ $((waited % 15)) -eq 0 ]; then
+      echo "APT waiting for network · lease=$lease route=$route dns=$dns · ${waited}s"
+    fi
     sleep 2
+    waited=$((waited + 2))
   done
-  echo "ERROR Couldn't download packages — the guest has no network connection. Check your connection and tap Try Again"
+  echo "APT network not ready after ${OC_NET_WAIT_SECONDS}s"
+  net_diag
   return 1
+}
+
+# The apt extras (git, jq, ripgrep, python3), installed
+# in the background after serve is listening. Never
+# fails the boot: a network or apt failure defers to
+# the next boot with the reason in the log. The marker
+# is written only on success.
+apt_extras() {
+  local marker="$OC_TOOLS_DIR/.apt-ready"
+  if [ -f "$marker" ]; then
+    echo "APT extras already installed"
+    return 0
+  fi
+  fix_dns
+  if ! wait_for_network_bg; then
+    echo "APT extras deferred: no guest network yet (retries next boot)"
+    return 0
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  local attempt update_ok=0 apt_ok=0
+  for attempt in 1 2; do
+    if sudo apt-get update -o Acquire::Queue-Mode=access; then
+      update_ok=1
+      break
+    fi
+    echo "APT package list attempt $attempt failed"
+    sleep 5
+  done
+  if [ "$update_ok" != 1 ]; then
+    echo "APT extras deferred: package list failed (retries next boot)"
+    return 0
+  fi
+  for attempt in 1 2; do
+    if sudo apt-get install -o Acquire::Queue-Mode=access -y --no-install-recommends $OC_APT_PACKAGES; then
+      apt_ok=1
+      break
+    fi
+    echo "APT package install attempt $attempt failed"
+    sleep 5
+  done
+  if [ "$apt_ok" != 1 ]; then
+    echo "APT extras deferred: package install failed (retries next boot)"
+    return 0
+  fi
+  echo "1" | sudo tee "$marker" >/dev/null
+  echo "APT extras ready"
+  return 0
 }
 
 install_tools() {
@@ -255,45 +377,16 @@ install_tools() {
   link_tools || return 1
   sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy.service" || { echo "ERROR Couldn't install the vsock proxies"; return 1; }
   sudo install -m 0644 "$OC_TOOLS_DIR/units/opencode-vsock-proxy-8000.service" "$OC_SYSTEMD_DIR/opencode-vsock-proxy-8000.service" || { echo "ERROR Couldn't install the vsock proxies"; return 1; }
-  wait_for_network || return 1
-  echo "PROGRESS 65 Installing packages"
-  export DEBIAN_FRONTEND=noninteractive
-  local attempt
-  local update_ok=0
-  for attempt in 1 2; do
-    if sudo apt-get update -o Acquire::Queue-Mode=access; then
-      update_ok=1
-      break
-    fi
-    echo "Package list attempt $attempt failed"
-    sleep 5
-  done
-  if [ "$update_ok" != 1 ]; then
-    echo "ERROR Couldn't download packages — check your connection and tap Try Again"
-    return 1
-  fi
-  local apt_ok=0
-  for attempt in 1 2; do
-    if sudo apt-get install -o Acquire::Queue-Mode=access -y --no-install-recommends $OC_APT_PACKAGES; then
-      apt_ok=1
-      break
-    fi
-    echo "Package install attempt $attempt failed"
-    sleep 5
-  done
-  if [ "$apt_ok" != 1 ]; then
-    echo "ERROR Couldn't install packages — check your connection and tap Try Again"
-    return 1
-  fi
   # The whole vsock bridge depends on socat's VSOCK-LISTEN.
   # Via a file, not a pipe: grep -q closes the pipe on its
   # first match, socat dies on SIGPIPE, and pipefail then
   # fails the check for a socat that has the support.
-  socat -hh > "$OC_TMP_DIR/socat-hh.txt" 2>&1 || true
+  "$OC_BIN_DIR/socat" -hh > "$OC_TMP_DIR/socat-hh.txt" 2>&1 || true
   if ! grep -q "VSOCK-LISTEN" "$OC_TMP_DIR/socat-hh.txt"; then
     echo "ERROR socat has no VSOCK-LISTEN support"
     return 1
   fi
+  echo "PROGRESS 60 Starting vsock proxies"
   sudo systemctl daemon-reload
   if ! sudo systemctl enable --now opencode-vsock-proxy.service opencode-vsock-proxy-8000.service tx-vsock-bridge.service; then
     echo "ERROR Couldn't start the vsock proxies"
@@ -361,6 +454,10 @@ await browser.close();
 \`\`\`
 
 Save screenshots inside the project directory so the app can show them. Always close the browser when done: guest RAM is shared with the OpenCode server. For plain reading of static pages, prefer curl or fetch over launching a browser.
+
+# Extra packages
+
+git, jq, ripgrep, and python3 install in the background after first boot; the marker /opt/opencode-tools/.apt-ready appears when they are ready. If a task needs one before the marker exists, install it directly: apt-get update && apt-get install -y --no-install-recommends <package>.
 EOF
   then
     echo "ERROR Couldn't write the browser recipe"
@@ -375,6 +472,7 @@ main() {
     return 1
   fi
 
+  fix_dns
   install_tools || return 1
   install_browser_recipe || return 1
 
@@ -475,6 +573,21 @@ main() {
     sleep 2
   done
   ss -ltn 2>/dev/null | grep -q ':4096' && echo "Server on 4096 confirmed" || echo "ERROR Server did not start"
+  if [ "$OC_BOOT_OK" = 1 ]; then
+    # Serve is up; the apt extras install behind it. The
+    # background run re-invokes this script in apt-extras
+    # mode so its output lands in the boot log and on the
+    # console without holding the boot open.
+    echo "Extras: installing in background"
+    nohup /bin/bash "$OC_SELF" apt-extras >>"$OC_BOOT_LOG" 2>&1 &
+  fi
 }
+
+# Background mode: only the apt extras, never serve.
+# Launched by main() after the server is listening.
+if [ "${1:-}" = "apt-extras" ]; then
+  apt_extras
+  exit 0
+fi
 
 main 2>&1 | tee -a "$OC_BOOT_LOG"

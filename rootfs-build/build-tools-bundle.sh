@@ -1,22 +1,34 @@
 #!/bin/bash
-# Build the first-boot tool bundle (release t2): OpenCode
-# 2.3.0 + Node 22 + the vsock proxy units, as tools.tar.xz.
-# The base image is the plain TermX slim fix10; the boot
-# script (opencode-boot-v2.sh, published as boot.sh on t2)
-# installs this bundle into the guest overlay on first boot.
-# The app downloads both files host-side and pushes them to
-# the guest; t1 stays published untouched for build 96e29b7.
+# Build the first-boot tool bundle (release t5): OpenCode
+# 2.3.0 + Node 22 + socat + the vsock proxy units, as
+# tools.tar.xz. The base image is the plain TermX slim
+# fix10; the boot script (opencode-boot-v2.sh, published
+# as boot.sh on t5) installs this bundle into the guest
+# overlay on first boot. The app downloads both files
+# host-side and pushes them to the guest; t1-t4 stay
+# published untouched for older builds.
+#
+# socat rides the bundle (v2): the vsock proxies are
+# socat VSOCK-LISTEN units, so serve reachability must
+# not wait for apt (2026-12-07: guest DNS never came up
+# on the critical path and the boot failed before serve
+# started). The Debian socat binary needs only libwrap
+# beyond the base (libssl/libcrypto/libc are in fix10),
+# so the bundle carries socat1 + libwrap behind a wrapper
+# that sets LD_LIBRARY_PATH.
 #
 # Pins: node v22.23.5 linux-arm64 tarball SHA-256
 # 8bd3dc69... (nodejs.org SHASUMS256), opencode v2.3.0
 # linux-arm64 tarball SHA-256 3207fb5c... (sst/opencode
-# release). Bump OC_BUNDLE_VERSION in opencode-boot-v2.sh
-# and the bundle SHA-256 pin there when the bundle changes.
+# release), socat 1.8.0.3-1+deb13u1 + libwrap0
+# 7.6.q-36 (Debian trixie arm64 .debs in bundle-work/debs).
+# Bump OC_BUNDLE_VERSION in opencode-boot-v2.sh and the
+# bundle SHA-256 pin there when the bundle changes.
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -e
 cd "$(dirname "$0")"
 WORK="bundle-work"
-mkdir -p "$WORK/stage/tools/node" "$WORK/stage/tools/units"
+mkdir -p "$WORK/stage/tools/node" "$WORK/stage/tools/units" "$WORK/stage/tools/socat/lib"
 cd "$WORK"
 
 NODE_VER="v22.23.5"
@@ -35,16 +47,40 @@ if [ ! -f opencode.tar.gz ]; then
 fi
 sha256sum opencode.tar.gz
 
-tar -xJf node.tar.xz -C stage/tools/node --strip-components=1
-tar -xzf opencode.tar.gz -C stage/tools opencode
+tar --no-same-owner -xJf node.tar.xz -C stage/tools/node --strip-components=1
+tar --no-same-owner -xzf opencode.tar.gz -C stage/tools opencode
 chmod +x stage/tools/opencode stage/tools/node/bin/*
+
+# socat from the pinned Debian .debs: the binary plus
+# libwrap (its only dependency the base lacks). The
+# wrapper resolves its own directory so the bundle works
+# wherever OC_TOOLS_DIR points (fixture tests included).
+rm -rf socat-extract
+mkdir -p socat-extract
+dpkg-deb -x "debs/socat_1.8.0.3-1%2bdeb13u1_arm64.deb" socat-extract
+dpkg-deb -x debs/libwrap0_7.6.q-36_arm64.deb socat-extract
+install -m 0755 socat-extract/usr/bin/socat1 stage/tools/socat/socat.bin
+install -m 0644 socat-extract/usr/lib/aarch64-linux-gnu/libwrap.so.0.7.6 stage/tools/socat/lib/libwrap.so.0.7.6
+ln -sf libwrap.so.0.7.6 stage/tools/socat/lib/libwrap.so.0
+cat > stage/tools/socat/socat <<'EOF'
+#!/bin/sh
+# Bundle socat: the binary needs libwrap, which the base
+# image does not carry; point the loader at the copy
+# beside this wrapper. Resolve symlinks first: the boot
+# script links this wrapper into /usr/local/bin, and
+# dirname "$0" would then name the link's directory.
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+DIR=$(dirname "$SELF")
+exec env LD_LIBRARY_PATH="$DIR/lib" "$DIR/socat.bin" "$@"
+EOF
+chmod +x stage/tools/socat/socat
 
 cat > stage/tools/units/opencode-vsock-proxy.service <<'EOF'
 [Unit]
 Description=OpenCode vsock proxy (server port 4096)
 After=network.target
 [Service]
-ExecStart=/usr/bin/socat VSOCK-LISTEN:4096,fork TCP:127.0.0.1:4096
+ExecStart=/opt/opencode-tools/socat/socat VSOCK-LISTEN:4096,fork TCP:127.0.0.1:4096
 Restart=on-failure
 RestartSec=2
 [Install]
@@ -55,7 +91,7 @@ cat > stage/tools/units/opencode-vsock-proxy-8000.service <<'EOF'
 Description=OpenCode vsock proxy (app.py port 8000)
 After=network.target
 [Service]
-ExecStart=/usr/bin/socat VSOCK-LISTEN:8000,fork TCP:127.0.0.1:8000
+ExecStart=/opt/opencode-tools/socat/socat VSOCK-LISTEN:8000,fork TCP:127.0.0.1:8000
 Restart=on-failure
 RestartSec=2
 [Install]
