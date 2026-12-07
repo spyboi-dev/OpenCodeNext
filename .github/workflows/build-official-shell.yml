@@ -353,5 +353,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA_NAME" --clobber
           else
-            gh release create "$TAG" "$IPA_NAME" --target "$GITHUB_SHA" --title "OpenCode official shell $SHORT_SHA" --notes "Official OpenCode iOS shell with the on-phone engine inside. Ad-hoc signed; install with SideStore/AltStore/LiveContainer."
+            gh release create "$TAG" "$IPA_NAME" --target "$GITHUB_SHA" --title "OpenCode $SHORT_SHA" --notes "OpenCode for iOS. Ad-hoc signed; install with SideStore, AltStore, or LiveContainer."
           fi
