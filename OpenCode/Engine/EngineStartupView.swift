@@ -12,6 +12,7 @@ import SwiftUI
 struct EngineStartupView: View {
   @ObservedObject var engine: EngineHost
   @State private var showingLog = false
+  @State private var logText = ""
   @State private var appeared = false
   @State private var actionTapCount = 0
   /// Bumped once per failure so the stage card shakes once and
@@ -623,12 +624,33 @@ struct EngineStartupView: View {
 
   private var logSheet: some View {
     NavigationStack {
-      ScrollView {
-        Text(engine.engineLogText())
-          .font(.system(.footnote, design: .monospaced))
-          .textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding()
+      ScrollViewReader { proxy in
+        ScrollView {
+          Text(logText.isEmpty ? "No log yet" : logText)
+            .font(.system(.footnote, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+            .id("log-bottom")
+        }
+        .onAppear {
+          logText = engine.engineLogText()
+          proxy.scrollTo("log-bottom", anchor: .bottom)
+        }
+        .onChange(of: logText) { _, _ in
+          proxy.scrollTo("log-bottom", anchor: .bottom)
+        }
+        .task {
+          // Live tail while the sheet is open: the boot
+          // writes lines every second or so, and a frozen
+          // snapshot hides exactly the lines that matter.
+          while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            if Task.isCancelled { break }
+            let fresh = engine.engineLogText()
+            if fresh != logText { logText = fresh }
+          }
+        }
       }
       .navigationTitle("Log")
       .navigationBarTitleDisplayMode(.inline)

@@ -83,7 +83,9 @@ def main() -> None:
     phase1 = payload_lines(method_body(src, "- (NSArray<NSString *> *)phase1Lines {"))
 
     def fill(line: str) -> str:
-        # The password is 32 hex chars; the boot-script hash is 64.
+        # The password is 32 hex chars; the boot-script hash is 64;
+        # the boot-script size is 5 digits.
+        line = line.replace("%lld", "21762")
         return line.replace("%@", "0" * 32) if "OPENCODE_SERVER_PASSWORD=" in line else line.replace("%@", "0" * 64)
 
     phase1_payload = "".join(fill(line) for line in phase1)
@@ -91,17 +93,19 @@ def main() -> None:
 
     total = len(phase1_payload.encode())
     print(f"phase1 typed payload: {total} bytes, {len(phase1)} lines")
-    # 1536 total: the verified-receive lines (accept-loop
-    # receiver written by printf lines, OC-RECV, ready
-    # wait with PROGRESS heartbeat) replaced the
-    # one-connection receiver whose single accept a
-    # refused bridge stream could burn (2026-12-07 stuck
-    # at 10%). The load-bearing guards are per-line <256
-    # and prompt-awaited groups <=512 below; the total
-    # cap keeps boot logic from creeping back into
-    # phase 1.
-    if total >= 1536:
-        print(f"FAIL: phase1 payload is {total} bytes, at or over the 1536 byte budget (boot logic belongs in the boot script)")
+    # 2048 total: the verified-receive lines (accept-loop
+    # receiver written by printf lines, readiness-gated
+    # OC-RECV, ready wait with PROGRESS heartbeat, the
+    # /tmp run copy with OC-BOOT-LAUNCH / OC-BOOT-EXIT
+    # liveness brackets) replaced the one-connection
+    # receiver whose single accept a refused bridge
+    # stream could burn (2026-12-07 stuck at 10%, then
+    # the silent boot-script exit). The load-bearing
+    # guards are per-line <256 and prompt-awaited groups
+    # <=512 below; the total cap keeps boot logic from
+    # creeping back into phase 1.
+    if total >= 2048:
+        print(f"FAIL: phase1 payload is {total} bytes, at or over the 2048 byte budget (boot logic belongs in the boot script)")
         sys.exit(1)
     for line in phase1:
         if len(fill(line).encode()) >= 256:
@@ -116,7 +120,7 @@ def main() -> None:
     # received copy is hash-verified before it replaces the
     # live script. The guest never fetches over its own
     # network: no URL may appear in phase 1.
-    for needle in ("sha256sum opencode-boot.sh", "LocalPort=>$ARGV[0]", "OC-RECV boot.sh 4097", "sha256sum $ARGV[1]", "/tmp/boot.sh.new", "/tmp/boot.ready", "PROGRESS 12 Waiting for tools"):
+    for needle in ("sha256sum opencode-boot.sh", "LocalPort=>$ARGV[0]", "OC-RECV boot.sh 4097", "sha256sum $ARGV[1]", "/tmp/boot.sh.new", "/tmp/boot.ready", "PROGRESS 12 Waiting for tools", "/tmp/recv.ready", "$g<$ARGV[3]", "cp opencode-boot.sh /tmp/opencode-boot.sh", "OC-BOOT-LAUNCH", "OC-BOOT-EXIT"):
         if needle not in phase1_payload:
             print(f"FAIL: phase1 missing {needle!r} (overlay-first host receive with hash verify)")
             sys.exit(1)

@@ -95,12 +95,12 @@ jobs:
           # rootfs-build); the base image is the plain TermX
           # slim fix10 (TermX pin hashes). The app downloads
           # boot.sh + tools.tar.xz itself (OCToolsInstall,
-          # t3 pins) and pushes them to the guest over the
+          # t4 pins) and pushes them to the guest over the
           # vsock bridge; phase 1 never fetches over the
           # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t3" OpenCode/Engine/OCToolsInstall.m
-          grep -q "e84b426d1b2028541829283a8cc80ba4147830e855c2bb1ec82ab78390d99550" OpenCode/Engine/OCToolsInstall.m
+          grep -q "releases/download/t4" OpenCode/Engine/OCToolsInstall.m
+          grep -q "88031ffe829bf2dc6db4278bd5649aad8948418af403c4dcb498af64b30ed751" OpenCode/Engine/OCToolsInstall.m
           grep -q "06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece" OpenCode/Engine/OCToolsInstall.m
           grep -q "OC-RECV" OpenCode/Engine/OCEngine.m
           grep -q "pushFileAtPath" OpenCode/Engine/KernGlue.m
@@ -109,6 +109,21 @@ jobs:
           grep -q "bootProgressAt" OpenCode/Engine/OCEngine.m
           grep -q "no boot progress for 120 s" OpenCode/Engine/OCEngine.m
           grep -q "moved no bytes for 60 s" OpenCode/Engine/OCEngine.m
+          # 2026-12-07 silent boot-script exit + empty Log
+          # sheet: receiver readiness, size-known verdicts,
+          # the 150 s stage deadline, boot-script liveness
+          # brackets, attempt transition logging, and the
+          # bounded log tail all stay in the build.
+          grep -q "recv.ready" OpenCode/Engine/OCEngine.m
+          grep -q "OC-BOOT-LAUNCH" OpenCode/Engine/OCEngine.m
+          grep -q "OC-BOOT-EXIT" OpenCode/Engine/OCEngine.m
+          grep -q "OC-BOOTSTRAP-START" OpenCode/Engine/OCEngine.m
+          grep -q "150 s stage deadline" OpenCode/Engine/OCEngine.m
+          grep -q "exited without starting the server" OpenCode/Engine/OCEngine.m
+          grep -q "connecting to guest port" OpenCode/Engine/KernGlue.m
+          grep -q "waiting for the guest verdict" OpenCode/Engine/KernGlue.m
+          grep -q "logTailText" OpenCode/Engine/EngineHost.swift
+          grep -q "No log yet" OpenCode/Engine/EngineStartupView.swift
           if grep -q "bootActivityAt" OpenCode/Engine/OCEngine.m; then echo "FAIL noise-reset watchdog remains"; exit 1; fi
           grep -q "rootfs-termx-fix10" OpenCode/Engine/OCGuestInstall.m
           grep -q "58a52f4d6a88ea4ae7ce9d9e6aab44f97870f9b0d6c164768694590ca74d3990" OpenCode/Engine/OCGuestInstall.m

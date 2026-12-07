@@ -4,18 +4,19 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 
-// Release t3 carries boot.sh and tools.tar.xz. t1/t2 stay
-// published untouched: build 96e29b7 pins the t1 boot
-// script's hash, and replacing that asset would break its
-// script-update path. The bundle bytes are identical in
-// both releases (same SHA-256); only the boot script
-// changed (host-push receive + network wait).
-NSString *const kOCBootScriptSHA256 = @"e84b426d1b2028541829283a8cc80ba4147830e855c2bb1ec82ab78390d99550";
-const long long kOCBootScriptSize = 19780;
+// Release t4 carries boot.sh and tools.tar.xz. t1/t2/t3
+// stay published untouched: earlier builds pin their
+// boot script hashes, and replacing an asset would break
+// their script-update path. The bundle bytes are
+// identical in every release (same SHA-256); only the
+// boot script changed (t4: never-silent start marker +
+// EXIT trap, size-known bundle receive).
+NSString *const kOCBootScriptSHA256 = @"88031ffe829bf2dc6db4278bd5649aad8948418af403c4dcb498af64b30ed751";
+const long long kOCBootScriptSize = 21762;
 NSString *const kOCToolBundleSHA256 = @"06ba24c2aa847e017244131764fe4ebeafb0f628a2d3235b4c772726eb382ece";
 const long long kOCToolBundleSize = 121046012;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t3";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t4";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {

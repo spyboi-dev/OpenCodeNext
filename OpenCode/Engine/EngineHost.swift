@@ -155,7 +155,70 @@ final class EngineHost: ObservableObject {
   }
 
   func engineLogText() -> String {
-    engine.fullLogText()
+    Self.logTailText(from: engine.fullLogText())
+  }
+
+  /// The Log sheet's text: the last 64 KB of the full
+  /// log, cut on a line boundary, with terminal escape
+  /// sequences stripped. The full log carries the whole
+  /// guest console (thousands of lines with ANSI
+  /// escapes); a SwiftUI Text holding all of it renders
+  /// blank (2026-12-07: Log sheet empty while Copy
+  /// pasted the full log fine). Copy still uses the
+  /// full text; only the sheet renders the tail.
+  nonisolated static func logTailText(from full: String, maxBytes: Int = 65536) -> String {
+    let stripped = stripANSI(full)
+    let bytes = Array(stripped.utf8)
+    guard bytes.count > maxBytes else { return stripped }
+    var start = bytes.count - maxBytes
+    while start < bytes.count, bytes[start] != 0x0A {
+      start += 1
+    }
+    if start < bytes.count { start += 1 }
+    let tail = String(decoding: bytes[start...], as: UTF8.self)
+    return "(... earlier log omitted — Copy has the full log)\n" + tail
+  }
+
+  /// Removes CSI/OSC escape sequences and carriage
+  /// returns (the guest console wraps output in
+  /// bracketed-paste markers and color codes, and ends
+  /// lines with CR LF).
+  nonisolated static func stripANSI(_ text: String) -> String {
+    var out = ""
+    out.reserveCapacity(text.count)
+    var scalars = text.unicodeScalars.makeIterator()
+    var pending: UnicodeScalar?
+    func next() -> UnicodeScalar? {
+      if let p = pending {
+        pending = nil
+        return p
+      }
+      return scalars.next()
+    }
+    while let c = next() {
+      if c == "\u{1B}" {
+        guard let n = next() else { break }
+        if n == "[" {
+          // CSI: consume until the final byte.
+          while let d = next() {
+            if d.value >= 0x40, d.value <= 0x7E { break }
+          }
+        } else if n == "]" {
+          // OSC: consume until BEL or ESC \.
+          while let d = next() {
+            if d == "\u{07}" { break }
+            if d == "\u{1B}" {
+              if let e = next(), e != "\\" { pending = e }
+              break
+            }
+          }
+        }
+        continue
+      }
+      if c == "\r" { continue }
+      out.unicodeScalars.append(c)
+    }
+    return out
   }
 
   func copyEngineLog() {

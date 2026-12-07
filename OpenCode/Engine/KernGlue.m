@@ -1237,6 +1237,8 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
                  attempt:(long)attempt
                 progress:(void (^)(long long, long long, long))progress
                    error:(NSString **)errorOut {
+    NSString *name = path.lastPathComponent;
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ attempt %ld connecting to guest port %u", name, attempt, port]];
     int fd = _api->connect_vsock(5999, 2000);
     if (fd < 0) {
         *errorOut = @"the guest bridge refused the connection";
@@ -1299,9 +1301,13 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         *errorOut = failure ?: @"the transfer to the guest failed";
         return NO;
     }
-    // Half-close: the receiver sees EOF, hash-checks the
-    // file, and replies on the same stream.
+    // Half-close, then read the verdict token. The
+    // receiver completes on byte count and replies OK or
+    // BAD without waiting for EOF, so the verdict read
+    // below depends only on the token arriving, never on
+    // the stream closing.
     shutdown(fd, SHUT_WR);
+    [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ attempt %ld sent %lld bytes, waiting for the guest verdict", name, attempt, sentTotal]];
     NSMutableData *reply = [NSMutableData data];
     NSDate *replyDeadline = [NSDate dateWithTimeIntervalSinceNow:20];
     while ([[NSDate date] compare:replyDeadline] == NSOrderedAscending) {
@@ -1314,11 +1320,12 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         if (n > 0) {
             [reply appendBytes:buf length:(NSUInteger)n];
             NSString *text = [[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding];
-            if ([text hasPrefix:@"OK"]) {
+            NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([trimmed hasPrefix:@"OK"]) {
                 close(fd);
                 return YES;
             }
-            if ([text hasPrefix:@"BAD"]) {
+            if ([trimmed hasPrefix:@"BAD"]) {
                 close(fd);
                 *errorOut = @"the guest received a damaged copy";
                 return NO;
@@ -1380,7 +1387,12 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
             }
             lastError = error ?: lastError;
             [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ attempt %ld failed — %@", name, attempt, lastError]];
-            if (attempt < 10) [NSThread sleepForTimeInterval:1.0];
+            // A refused connect usually means the receiver
+            // is still binding: retry sooner. Other
+            // failures keep the 1 s spacing.
+            if (attempt < 10) {
+                [NSThread sleepForTimeInterval:[lastError containsString:@"refused"] ? 0.5 : 1.0];
+            }
         }
         [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Tools push: %@ gave up — %@", name, lastError]];
         finish(NO, lastError);

@@ -172,6 +172,24 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 @property (nonatomic, strong, nullable) NSDate *pushLastByteAt;
 @property (nonatomic, assign) long long pushSentBytes;
 @property (nonatomic, assign) BOOL pushStallNoted;
+// Wall-clock start of the current tools push stage. The
+// stage deadline (150 s) runs from here and no retry
+// resets it: per-attempt byte movement kept the stall
+// bound satisfied while attempts cycled, so a wedged
+// stage could outlive every bound (2026-12-07).
+@property (nonatomic, strong, nullable) NSDate *pushStageStartedAt;
+// Boot script liveness: phase 1 echoes OC-BOOT-LAUNCH
+// before running the script and OC-BOOT-EXIT <rc> after
+// it; the script's first action echoes
+// OC-BOOTSTRAP-START. A script that exits without the
+// server listening — the 2026-12-07 silent exit: prompt
+// back, no output, no boot log — gets one diagnostic
+// round typed into the guest, then a named failure.
+@property (nonatomic, strong, nullable) NSDate *bootLaunchAt;
+@property (nonatomic, assign) BOOL bootScriptAlive;
+@property (nonatomic, assign) BOOL bootDiagSent;
+@property (nonatomic, strong, nullable) NSDate *bootDiagFailAt;
+@property (nonatomic, assign) long bootExitRc;
 // Tools pushes already started for this serve generation,
 // by file name, so a repeated OC-RECV line cannot start
 // a second push into the same receiver.
@@ -491,6 +509,22 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     if (!wasTools) [self noteAutoStartFailed:reason];
 }
 
+// One diagnostic round for a boot script that launched
+// but never proved it ran (no OC-BOOTSTRAP-START), or
+// exited without the server listening: ask the guest
+// for the script sizes and the boot log tail so the
+// device log names the failure, then fail by name when
+// the round answers (OC-DIAG-DONE) or 10 s pass. Once
+// per boot; Try Again starts a fresh generation.
+- (void)typeBootDiagnosticsWithExitRc:(long)rc {
+    if (self.bootDiagSent || self.state != OCEngineStateStarting || self.serverListening) return;
+    self.bootDiagSent = YES;
+    self.bootExitRc = rc;
+    self.bootDiagFailAt = [NSDate dateWithTimeIntervalSinceNow:10];
+    [self appendEngineLogSync:[NSString stringWithFormat:@"Boot diagnostic: asking the guest why the boot script stopped (exit %ld)", rc]];
+    [[OCKernGlue shared] sendConsoleText:@"wc -c /usr/local/bin/opencode-boot.sh /tmp/opencode-boot.sh;tail -n 30 /tmp/opencode-boot.log;echo OC-DIAG-DONE\n"];
+}
+
 - (void)pushToolsFileNamed:(NSString *)name toGuestPort:(uint16_t)port {
     NSString *path = nil;
     if ([name isEqualToString:@"boot.sh"]) path = [OCToolsInstall bootScriptPath];
@@ -515,6 +549,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     self.bootProgressAt = [NSDate date];
     self.pushActiveName = name;
     self.pushLastByteAt = [NSDate date];
+    self.pushStageStartedAt = [NSDate date];
     self.pushSentBytes = 0;
     self.pushStallNoted = NO;
     __weak typeof(self) weakSelf = self;
@@ -595,6 +630,16 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         return;
     }
     NSDate *now = [NSDate date];
+    if (self.pushActiveName && self.pushStageStartedAt &&
+        [now timeIntervalSinceDate:self.pushStageStartedAt] > 150) {
+        // The stage deadline is wall-clock from the first
+        // attempt and no retry resets it: byte movement on
+        // a fresh attempt satisfies the stall bound while
+        // the stage as a whole wedges.
+        [self appendEngineLogSync:[NSString stringWithFormat:@"Boot watchdog: tools push %@ exceeded the 150 s stage deadline", self.pushActiveName]];
+        [self failBootWithReason:@"The guest didn't finish receiving the tools" wasTools:YES];
+        return;
+    }
     if (self.pushActiveName && self.pushLastByteAt) {
         NSTimeInterval stall = [now timeIntervalSinceDate:self.pushLastByteAt];
         if (stall > 60) {
@@ -607,6 +652,21 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
             [self appendEngineLogSync:[NSString stringWithFormat:@"Boot watchdog: tools push %@ stalled — retrying", self.pushActiveName]];
             [self setServeProgress:self.serveProgressValue status:@"Retrying…"];
         }
+    }
+    if (self.bootDiagFailAt && [now compare:self.bootDiagFailAt] != NSOrderedAscending) {
+        [self failBootWithReason:[NSString stringWithFormat:@"The boot script exited without starting the server (exit %ld)", self.bootExitRc]
+                        wasTools:YES];
+        return;
+    }
+    if (self.bootLaunchAt && !self.bootScriptAlive && !self.bootDiagSent &&
+        [now timeIntervalSinceDate:self.bootLaunchAt] > 20) {
+        // Phase 1 launched the boot script 20 s ago and
+        // its first marker never arrived: the script died
+        // before its first echo (2026-12-07 silent exit).
+        // One diagnostic round, then a named failure.
+        [self appendEngineLogSync:@"Boot watchdog: boot script launched but its start marker never arrived — typing diagnostics"];
+        [self typeBootDiagnosticsWithExitRc:-1];
+        return;
     }
     if (self.bootWatchdogFailAt) {
         // Real progress after the recovery lines means
@@ -1103,6 +1163,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // is never read as a failed boot.
         self.lastProgressAt = [NSDate date];
         self.bootProgressAt = [NSDate date];
+        if (self.bootLaunchAt) self.bootScriptAlive = YES;
         NSDate *extended = [NSDate dateWithTimeIntervalSinceNow:180];
         if (!self.healthGraceUntil || [extended compare:self.healthGraceUntil] == NSOrderedDescending) {
             self.healthGraceUntil = extended;
@@ -1127,6 +1188,41 @@ static NSString *OCEngineStripANSI(NSString *line) {
         self.terminalBootstrapSent = NO;
         self.terminalStarting = NO;
         [self appendEngineLogSync:clean];
+        return;
+    }
+    if ([clean isEqualToString:@"OC-BOOT-LAUNCH"]) {
+        // Phase 1 is about to run the boot script: the
+        // liveness clock starts here. The script's first
+        // action echoes OC-BOOTSTRAP-START; if that never
+        // arrives, the watchdog types diagnostics.
+        self.bootLaunchAt = [NSDate date];
+        self.bootProgressAt = [NSDate date];
+        return;
+    }
+    if ([clean isEqualToString:@"OC-BOOTSTRAP-START"]) {
+        self.bootScriptAlive = YES;
+        self.bootProgressAt = [NSDate date];
+        return;
+    }
+    if ([clean hasPrefix:@"OC-BOOT-EXIT "]) {
+        // The boot script returned. With the server
+        // listening this is the normal end of phase 1;
+        // without it, the script stopped early — its own
+        // ERROR line fails the boot by name when it
+        // printed one, and this handler covers the exit
+        // that printed nothing.
+        long rc = (long)[[clean substringFromIndex:13] integerValue];
+        [self appendEngineLogSync:[NSString stringWithFormat:@"Boot script exited with code %ld", rc]];
+        if (self.state == OCEngineStateStarting && !self.serverListening) {
+            [self typeBootDiagnosticsWithExitRc:rc];
+        }
+        return;
+    }
+    if ([clean isEqualToString:@"OC-DIAG-DONE"]) {
+        if (self.bootDiagSent && self.state == OCEngineStateStarting && !self.serverListening) {
+            [self failBootWithReason:[NSString stringWithFormat:@"The boot script exited without starting the server (exit %ld)", self.bootExitRc]
+                            wasTools:YES];
+        }
         return;
     }
     if ([clean hasPrefix:@"OC-RECV "]) {
@@ -1532,6 +1628,12 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.pushLastByteAt = nil;
     self.pushSentBytes = 0;
     self.pushStallNoted = NO;
+    self.pushStageStartedAt = nil;
+    self.bootLaunchAt = nil;
+    self.bootScriptAlive = NO;
+    self.bootDiagSent = NO;
+    self.bootDiagFailAt = nil;
+    self.bootExitRc = 0;
     self.lastFailureWasTools = NO;
     [self setState:OCEngineStateStarting];
     [self startBootWatchdogIfNeeded];
@@ -1820,24 +1922,32 @@ static NSString *OCEngineStripANSI(NSString *line) {
         @"stty -echo\n",
         [NSString stringWithFormat:@"export OPENCODE_SERVER_PASSWORD='%@'\n", quotedPw],
         @"stty echo\n",
-        [NSString stringWithFormat:@"cd /usr/local/bin;H=%@;R=0\n", kOCBootScriptSHA256],
+        [NSString stringWithFormat:@"cd /usr/local/bin;H=%@;S=%lld;R=0\n", kOCBootScriptSHA256, kOCBootScriptSize],
         @"[ \"$(sha256sum opencode-boot.sh 2>/dev/null|cut -d' ' -f1)\" = $H ]||R=1\n",
         // The receiver is an accept-loop perl program written
-        // to /tmp/recv.pl by three short printf lines (each
+        // to /tmp/recv.pl by four short printf lines (each
         // typed while the shell is idle at its prompt). It
-        // hash-checks every received copy, replies OK only
-        // on a match (BAD otherwise, then accepts again),
-        // and on OK installs the script itself (mv + chmod
-        // + /tmp/boot.ready), so no shell line after the
-        // long wait carries the install. The 1c345aa
-        // one-connection receiver could be burned by a
-        // refused bridge stream and never accept again.
-        @"[ $R = 1 ]&&printf '%s' 'use IO::Socket::INET;$SIG{PIPE}='IGNORE';$SIG{ALRM}=sub{exit 2};alarm 240;$s=IO::Socket::INET->new(LocalPort=>$ARGV[0],Listen=>5,ReuseAddr=>1)or die;' >/tmp/recv.pl\n",
-        @"[ $R = 1 ]&&printf '%s' 'while($c=$s->accept){open(F,\">\",$ARGV[1]);syswrite(F,$b)while sysread($c,$b,65536);close F;' >>/tmp/recv.pl\n",
-        @"[ $R = 1 ]&&printf '%s' '$h=`sha256sum $ARGV[1]`;if($h=~/^$ARGV[2]/&&system(\"sudo install -m 0755 $ARGV[1] /usr/local/bin/opencode-boot.sh\")==0){print $c \"OK\\n\";' >>/tmp/recv.pl\n",
-        @"[ $R = 1 ]&&printf '%s' 'open(R,\">\",\"/tmp/boot.ready\");close R;exit 0}print $c \"BAD\\n\"}' >>/tmp/recv.pl\n",
-        @"[ $R = 1 ]&&pkill -f /tmp/recv.pl 2>/dev/null;rm -f /tmp/boot.ready /tmp/boot.sh.new;setsid perl /tmp/recv.pl 4097 /tmp/boot.sh.new $H >/tmp/recv.log 2>&1 </dev/null &\n",
-        @"[ $R = 1 ]&&echo OC-RECV boot.sh 4097\n",
+        // signals readiness with a file after listen() —
+        // OC-RECV goes out only once the port accepts, so
+        // the host never pushes at a socket that is not
+        // bound yet — reads exactly the expected byte count
+        // (the verdict never waits for EOF to cross the
+        // bridge), hash-checks every received copy, replies
+        // OK only on a match (BAD otherwise, then accepts
+        // again), and on OK installs the script itself
+        // (install + /tmp/boot.ready), so no shell line
+        // after the long wait carries the install. The
+        // 1c345aa one-connection receiver could be burned
+        // by a refused bridge stream and never accept
+        // again; the 9e3521d receiver echoed OC-RECV before
+        // perl bound the port, burning attempt 1.
+        @"[ $R = 1 ]&&printf '%s' 'use IO::Socket::INET;$SIG{PIPE}='IGNORE';$SIG{ALRM}=sub{exit 2};alarm 240;$s=IO::Socket::INET->new(LocalPort=>$ARGV[0],Listen=>5,ReuseAddr=>1)or die;open(R,\">\",\"/tmp/recv.ready\");close R;' >/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&printf '%s' 'while($c=$s->accept){open(F,\">\",$ARGV[1]);$g=0;while($g<$ARGV[3]){$n=sysread($c,$b,65536);last if !$n;syswrite(F,$b);$g+=$n}close F;' >>/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&printf '%s' '$h=`sha256sum $ARGV[1]`;if($g==$ARGV[3]&&$h=~/^$ARGV[2]/&&system(\"sudo install -m 0755 $ARGV[1] /usr/local/bin/opencode-boot.sh\")==0){print $c \"OK\\n\";close $c;' >>/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&printf '%s' 'open(R,\">\",\"/tmp/boot.ready\");close R;exit 0}print $c \"BAD\\n\";close $c}' >>/tmp/recv.pl\n",
+        @"[ $R = 1 ]&&pkill -f /tmp/recv.pl 2>/dev/null;rm -f /tmp/boot.ready /tmp/recv.ready /tmp/boot.sh.new;setsid perl /tmp/recv.pl 4097 /tmp/boot.sh.new $H $S >/tmp/recv.log 2>&1 </dev/null &\n",
+        @"[ $R = 1 ]&&for i in $(seq 25);do [ -f /tmp/recv.ready ]&&break;sleep 0.2;done\n",
+        @"[ $R = 1 ]&&{ [ -f /tmp/recv.ready ]&&echo OC-RECV boot.sh 4097||echo \"ERROR Couldn't download the tools — the guest receiver didn't start\"; }\n",
         // The wait prints PROGRESS so the startup window
         // and the progress watchdog see real life; the
         // ERROR echo rides in the line right after the
@@ -1845,8 +1955,18 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // on its own bound long before this expires.
         @"[ $R = 1 ]&&for i in $(seq 60);do [ -f /tmp/boot.ready ]&&break;echo \"PROGRESS 12 Waiting for tools\";sleep 2;done\n",
         @"[ $R = 1 ]&&{ [ -f /tmp/boot.ready ]&&R=0||echo \"ERROR Couldn't download the tools — the guest didn't receive the boot script\"; }\n",
-        @"sudo chmod +x opencode-boot.sh 2>/dev/null;:\n",
-        @"[ $R = 0 ]&&./opencode-boot.sh||echo \"ERROR boot script missing\"\n",
+        // Run the script from /tmp (tmpfs), not from the
+        // overlay: 2026-12-07 the t3 script exited on
+        // device with no output and no boot log when run
+        // from /usr/local/bin seconds after install. A
+        // plain copy is a sequential read (proven by the
+        // hash checks), and bash then reads the script
+        // from tmpfs. OC-BOOT-LAUNCH / OC-BOOT-EXIT bracket
+        // the run so the host can tell "never started"
+        // from "started, then stopped" and name either.
+        @"[ $R = 0 ]&&{ cp opencode-boot.sh /tmp/opencode-boot.sh&&chmod +x /tmp/opencode-boot.sh||echo \"ERROR boot script missing\"; }\n",
+        @"[ $R = 0 ]&&echo OC-BOOT-LAUNCH\n",
+        @"[ $R = 0 ]&&/tmp/opencode-boot.sh;echo \"OC-BOOT-EXIT $?\"\n",
     ];
 }
 
