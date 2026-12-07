@@ -1126,3 +1126,123 @@ airplane-mode first start names the failure and Try
 Again completes in place; second boot offline; hey on
 Big Pickle and DeepSeek; header Connected. Return
 engine.log + guest.log either way.
+
+## DNS root-cause fix build (2026-12-07)
+
+Device test of 3e2b261 (2026-12-07 21:14 IST, log
+Pasted_text-5f24dbc4.txt): every previously failing
+stage worked — RAM arithmetic 3264 MiB shortOfFloor=0,
+boot.sh verified attempt 1 in 59 ms, bundle verified
+attempt 1 in 502 ms, OC-BOOT-LAUNCH →
+OC-BOOTSTRAP-START → tools installed — then the boot
+script's network wait (default route + getent
+deb.debian.org, 60 s) never passed and the script
+stopped before serve with the named error "Couldn't
+download packages — the guest has no network
+connection" (exit 1).
+
+Root cause: guest DNS never worked in any build. The
+base image ships a static /etc/resolv.conf naming
+198.19.0.1 — the image-build cell's resolver — while
+the runtime user network serves DNS at 10.0.2.3
+(guest 10.0.2.15; provider.hpp in the runtime
+source). Evidence: /etc/resolv.conf, nsswitch.conf
+(hosts: files dns), and 10-eth0.network (DHCP=yes)
+are byte-identical in the r2 and fix10 images;
+ec06304's in-image boot script has no apt, getent, or
+network wait (loopback curl only), so it booted clean
+without ever needing guest DNS; no recorded boot ever
+completed a provider HTTPS call (f87cc4e's Big Pickle
+attempt died with provider.transport "Connection to
+the model dropped"). Neither TermX nor our glue sets
+any network serial/MAC/notice field, and those fields
+are Android-only or bug-report-only in the runtime
+header. The 3e2b261 apt gate was the first hard
+dependency on guest DNS and exposed the defect. A
+longer wait would not have fixed it: the resolver
+address was wrong, not slow.
+
+Boot script t5 (release t5: boot.sh 26,848 bytes,
+SHA-256 9218621487…; tools.tar.xz 122,944,168 bytes,
+SHA-256 7a595178…; t1–t4 stay published for their
+pins; guest tooling on kernarium-engine ef53c19):
+fix_dns() points /etc/resolv.conf at the
+systemd-resolved stub every boot (idempotent,
+overlay-persistent), so DNS follows the DHCP lease
+deterministically. Serve starts from the bundle
+alone: bundle v2 carries socat 1.8.0.3 + libwrap
+behind a symlink-resolving wrapper and the vsock
+units call /opt/opencode-tools/socat/socat, so the
+proxies never wait for apt. Apt extras (git, jq,
+ripgrep, python3) install in the background after
+serve is listening, behind the
+/opt/opencode-tools/.apt-ready marker; they never
+fail the boot and retry on the next boot. The
+background network wait checks lease + route + DNS
+with heartbeats naming the missing leg, restarts
+networkd/resolved once at 45 s without a lease, and
+captures a NETDIAG block (ip addr/route, resolv.conf,
+networkctl and resolved status) on success and
+failure. Browser recipe v3 notes extras may still be
+installing.
+
+Host: the health fallback arms only at PROGRESS 90
+(serveLaunchReported + armHealthFallback:) — no
+server probes during the tools stage, ending the
+bridge-failure log spam. OCVsockBridge refusal logs
+are throttled (first + 30 s summary with suppressed
+count). The post-serve tools check reports honest
+states (core missing = ERROR; extras pending =
+"Tools ready · extras installing"); the app.py
+localhost guard waits on python3 presence. Required
+downloads auto-resume: OCGuestInstall classifies
+network failures and waitForNetworkReturn blocks on
+reachability until a usable path returns; image
+parts and tools retry network failures without limit
+("Waiting for connection…"), surfacing only fatal
+failures or repeated hash mismatches. Try Again
+remains the backup path. What's New entry
+2026-12-07-03-first-start-network.
+
+Verification: fixture test passes, including five
+consecutive fresh boots reaching listening with
+extras ready, the blackholed-network serve-first
+case, extras deferral + next-boot retry, the DNS
+stub fix, failure names, and never-silent cases.
+Bootstrap check passes (phase1 1,844 bytes, 4 groups
+[485, 488, 411, 460]). t5 release digests match the
+pins. Qemu guest-network test on the real fix10
+userland: blackholed DNS fails getent and curl as
+expected; with the stub fix, guest getent resolves
+deb.debian.org. The HTTPS + apt-update cells hit a
+local approval timeout (curl 56 reset), so they are
+approval-pending, not guest-failed. Device-pending:
+the DHCP lease itself on device (qemu-user has no
+slirp lease; the base networkd config is
+byte-identical to TermX's device-proven base, and
+NETDIAG discriminates on device), the first real
+provider HTTPS call, second-boot-offline,
+kill-mid-download resume, and update-keeps-data.
+
+Build: commit c87a777, CI run 47886621978 green
+(attempt 5; attempts 1–4 were cancelled at 15 min
+with "The job was not acquired by Runner of type
+hosted" — xcode-27 capacity, no step ran).
+Release opencode-c87a777 (title "OpenCode c87a777"):
+OpenCode-Official-c87a777.ipa, 60,103,381 bytes,
+SHA-256
+a4e41cd028c335846881855d44781d9f4097f7d08193e82d6f58b0fafb8b1ec6.
+Verified locally after download: hash matches the
+release digest, bundle dev.spyboy.opencode,
+MinimumOSVersion 26.0, five frameworks, no .appex,
+t5 pins present (boot.sh and bundle SHA-256, t5
+URL), no t4 URL. Device test: fresh install → server
+listening + Connected within ~1 min with no error
+screen; "hey" streams to completion (first real
+provider-HTTPS proof); terminal git --version
+answers after extras finish; second boot offline;
+airplane-mode first start resumes by itself after
+reconnecting; update keeps sessions/keys/projects.
+Return engine.log either way (expect the DNS stub
+line, APT extras ready, NETDIAG block, no bridge
+spam).
