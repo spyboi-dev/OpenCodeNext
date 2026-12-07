@@ -95,13 +95,13 @@ jobs:
           # rootfs-build); the base image is the plain TermX
           # slim fix10 (TermX pin hashes). The app downloads
           # boot.sh + tools.tar.xz itself (OCToolsInstall,
-          # t5 pins) and pushes them to the guest over the
+          # t6 pins) and pushes them to the guest over the
           # vsock bridge; phase 1 never fetches over the
           # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t5" OpenCode/Engine/OCToolsInstall.m
-          grep -q "9218621487ffff2dd182ee4eb97fd76ad33304609a3730657275397a709ea8ba" OpenCode/Engine/OCToolsInstall.m
-          grep -q "7a5951783833382255b71637e3fc1c6456de511a8a4298b2cbb10f1bf1f3d568" OpenCode/Engine/OCToolsInstall.m
+          grep -q "releases/download/t6" OpenCode/Engine/OCToolsInstall.m
+          grep -q "66d1eb51dcb4e8ee9691631507366b83df8fe3b2064022fa6c4620c33f1443a1" OpenCode/Engine/OCToolsInstall.m
+          grep -q "7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2" OpenCode/Engine/OCToolsInstall.m
           # 2026-12-07 network failure: health probes stay
           # silent until serve launch is reported, bridge
           # refusal logs throttle, and required downloads
@@ -115,6 +115,17 @@ jobs:
           grep -q "waitForNetworkReturn" OpenCode/Engine/OCGuestInstall.m
           grep -q "downloadErrorIsNetworkFailure" OpenCode/Engine/OCGuestInstall.m
           grep -q "extras installing" OpenCode/Engine/OCEngine.m
+          # 2026-12-08 socat failure: the headline names
+          # the stage that failed (stage tags from the
+          # boot script, OCFailureStage in the host), so a
+          # bridge failure never headlines as a download
+          # failure. The boot script's socat execution
+          # proof (WITH_VSOCK + VSOCK-LISTEN) is asserted
+          # by the rootfs-build fixture + qemu test.
+          grep -q "OCFailureStageBridge" OpenCode/Engine/OCEngine.m
+          grep -q "\[bridge\] " OpenCode/Engine/OCEngine.m
+          grep -q "Couldn’t start the server connection" OpenCode/Engine/EngineStartupView.swift
+          grep -q "lastFailureStage" OpenCode/Engine/EngineStartupView.swift
           grep -q "OC-RECV" OpenCode/Engine/OCEngine.m
           grep -q "pushFileAtPath" OpenCode/Engine/KernGlue.m
           grep -q "failBootWithReason" OpenCode/Engine/OCEngine.m

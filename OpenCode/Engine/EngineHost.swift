@@ -143,6 +143,10 @@ final class EngineHost: ObservableObject {
   /// tools" and Try Again re-enters delivery.
   var lastFailureWasTools: Bool { engine.lastFailureWasTools }
 
+  /// The stage that produced the failure on screen; the
+  /// startup headline names it.
+  var lastFailureStage: OCFailureStage { engine.lastFailureStage }
+
   func retryTapped() {
     if engine.lastFailureWasInstall {
       runInstall()

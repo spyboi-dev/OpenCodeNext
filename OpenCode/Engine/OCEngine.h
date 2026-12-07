@@ -53,6 +53,22 @@ typedef void (^OCGuestExecutor)(NSString *command, NSString *workingDirectory,
 // receiving them): the startup window titles it "Couldn't
 // download the tools" and Try Again re-enters delivery.
 @property (nonatomic, readonly) BOOL lastFailureWasTools;
+// Which stage produced the failure on screen. The startup
+// headline names this stage ("Couldn't download the
+// tools" only for a download failure; a bridge failure
+// headlines the server connection), so headline and
+// detail always agree (2026-12-08: a socat failure
+// headlined as a download failure).
+typedef NS_ENUM(NSInteger, OCFailureStage) {
+    OCFailureStageNone = 0,
+    OCFailureStageInstall,
+    OCFailureStageDownload,
+    OCFailureStageTools,
+    OCFailureStageBridge,
+    OCFailureStageServer,
+    OCFailureStageEngine,
+};
+@property (nonatomic, readonly) OCFailureStage lastFailureStage;
 // Real byte counts while the tools download host-side;
 // zero outside that stage. The startup window shows them
 // as MB progress beside the stage text.

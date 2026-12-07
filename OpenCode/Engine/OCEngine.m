@@ -156,6 +156,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 @property (nonatomic, copy, nullable) NSString *lastFailureReason;
 @property (nonatomic, assign) BOOL lastFailureWasInstall;
 @property (nonatomic, assign) BOOL lastFailureWasTools;
+@property (nonatomic, assign) OCFailureStage lastFailureStage;
 // Real byte counts while the tools download host-side
 // (OCToolsInstall progress); zero outside that stage.
 @property (nonatomic, assign) long long toolsDownloadBytesReceived;
@@ -258,7 +259,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // timers stopped, generation bumped so stale callbacks
 // stand down. Tools failures wait for Try Again; other
 // boot failures keep the automatic retry.
-- (void)failBootWithReason:(NSString *)reason wasTools:(BOOL)wasTools;
+- (void)failBootWithReason:(NSString *)reason stage:(OCFailureStage)stage;
 // Push one tools file to the guest receiver that asked
 // for it (an OC-RECV console line).
 - (void)pushToolsFileNamed:(NSString *)name toGuestPort:(uint16_t)port;
@@ -493,12 +494,16 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     }];
 }
 
-- (void)failBootWithReason:(NSString *)reason wasTools:(BOOL)wasTools {
+- (void)failBootWithReason:(NSString *)reason stage:(OCFailureStage)stage {
     if (self.state != OCEngineStateStarting) return;
     [self appendEngineLogSync:[NSString stringWithFormat:@"Boot failed: %@", reason]];
     self.lastFailureReason = reason;
     self.lastFailureWasInstall = NO;
-    self.lastFailureWasTools = wasTools;
+    // wasTools keeps its Try Again meaning: a download
+    // failure re-enters delivery. The headline reads the
+    // stage, not this flag.
+    self.lastFailureWasTools = (stage == OCFailureStageDownload);
+    self.lastFailureStage = stage;
     [self.healthTimer invalidate];
     self.healthTimer = nil;
     [self.bootWatchdogTimer invalidate];
@@ -513,7 +518,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     // same delivery automatically would loop against the
     // same dead network. Other boot failures keep the
     // 60 s automatic retry.
-    if (!wasTools) [self noteAutoStartFailed:reason];
+    if (stage != OCFailureStageDownload) [self noteAutoStartFailed:reason];
 }
 
 // One diagnostic round for a boot script that launched
@@ -547,7 +552,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         // The tools gate verified this file before boot;
         // missing now means storage trouble. Fail by name
         // instead of leaving the guest waiting.
-        [self failBootWithReason:@"The tools are missing on this iPhone" wasTools:YES];
+        [self failBootWithReason:@"The tools are missing on this iPhone" stage:OCFailureStageDownload];
         return;
     }
     BOOL isBundle = [name isEqualToString:@"tools.tar.xz"];
@@ -604,7 +609,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
             NSString *reason = error.length
                 ? [[[error substringToIndex:1] uppercaseString] stringByAppendingString:[error substringFromIndex:1]]
                 : @"The guest didn't receive the tools";
-            [strongSelf failBootWithReason:reason wasTools:YES];
+            [strongSelf failBootWithReason:reason stage:OCFailureStageDownload];
         }
     }];
 }
@@ -644,14 +649,14 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
         // a fresh attempt satisfies the stall bound while
         // the stage as a whole wedges.
         [self appendEngineLogSync:[NSString stringWithFormat:@"Boot watchdog: tools push %@ exceeded the 150 s stage deadline", self.pushActiveName]];
-        [self failBootWithReason:@"The guest didn't finish receiving the tools" wasTools:YES];
+        [self failBootWithReason:@"The guest didn't finish receiving the tools" stage:OCFailureStageDownload];
         return;
     }
     if (self.pushActiveName && self.pushLastByteAt) {
         NSTimeInterval stall = [now timeIntervalSinceDate:self.pushLastByteAt];
         if (stall > 60) {
             [self appendEngineLogSync:[NSString stringWithFormat:@"Boot watchdog: tools push %@ moved no bytes for 60 s", self.pushActiveName]];
-            [self failBootWithReason:@"The guest didn't finish receiving the tools" wasTools:YES];
+            [self failBootWithReason:@"The guest didn't finish receiving the tools" stage:OCFailureStageDownload];
             return;
         }
         if (stall > 20 && !self.pushStallNoted) {
@@ -662,7 +667,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
     }
     if (self.bootDiagFailAt && [now compare:self.bootDiagFailAt] != NSOrderedAscending) {
         [self failBootWithReason:[NSString stringWithFormat:@"The boot script exited without starting the server (exit %ld)", self.bootExitRc]
-                        wasTools:YES];
+                        stage:OCFailureStageServer];
         return;
     }
     if (self.bootLaunchAt && !self.bootScriptAlive && !self.bootDiagSent &&
@@ -687,7 +692,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
             BOOL toolsStage = self.serveProgressValue >= 0.10 && self.serveProgressValue < 0.90;
             [self failBootWithReason:toolsStage ? @"The guest didn't finish installing the tools"
                                                 : @"The server didn't come up in the guest"
-                            wasTools:toolsStage];
+                            stage:toolsStage ? OCFailureStageTools : OCFailureStageServer];
         }
         return;
     }
@@ -1236,7 +1241,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     if ([clean isEqualToString:@"OC-DIAG-DONE"]) {
         if (self.bootDiagSent && self.state == OCEngineStateStarting && !self.serverListening) {
             [self failBootWithReason:[NSString stringWithFormat:@"The boot script exited without starting the server (exit %ld)", self.bootExitRc]
-                            wasTools:YES];
+                            stage:OCFailureStageServer];
         }
         return;
     }
@@ -1262,9 +1267,37 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // a boot failure).
         if (self.state == OCEngineStateStarting && !self.serverListening) {
             NSString *body = [clean substringFromIndex:6];
-            BOOL tools = [body containsString:@"tools"] || [body containsString:@"packages"] ||
-                         [body containsString:@"boot script"] || [body containsString:@"socat"] ||
-                         [body containsString:@"vsock proxies"];
+            // The boot script tags fatal errors with their
+            // stage ("ERROR [bridge] ...") so the headline
+            // names the stage that failed. Untagged lines
+            // (phase 1's typed errors) fall back to keyword
+            // mapping. The old mapping lumped socat/vsock
+            // into "tools", headlining a bridge failure as
+            // a download failure (2026-12-08).
+            OCFailureStage stage = OCFailureStageEngine;
+            static NSDictionary<NSString *, NSNumber *> *stageTags;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                stageTags = @{@"[download] ": @(OCFailureStageDownload),
+                              @"[tools] ": @(OCFailureStageTools),
+                              @"[bridge] ": @(OCFailureStageBridge),
+                              @"[server] ": @(OCFailureStageServer),
+                              @"[engine] ": @(OCFailureStageEngine)};
+            });
+            for (NSString *tag in stageTags) {
+                if ([body hasPrefix:tag]) {
+                    stage = (OCFailureStage)stageTags[tag].integerValue;
+                    body = [body substringFromIndex:tag.length];
+                    break;
+                }
+            }
+            if (stage == OCFailureStageEngine) {
+                if ([body containsString:@"socat"] || [body containsString:@"vsock"]) stage = OCFailureStageBridge;
+                else if ([body containsString:@"download"] || [body containsString:@"receive"] ||
+                         [body containsString:@"receiver"] || [body containsString:@"damaged"]) stage = OCFailureStageDownload;
+                else if ([body containsString:@"Server"] || [body containsString:@"server config"]) stage = OCFailureStageServer;
+                else if ([body containsString:@"tools"] || [body containsString:@"packages"]) stage = OCFailureStageTools;
+            }
             // "Couldn't download the tools — the guest
             // didn't receive them. Tap Try Again": the
             // detail after the dash is the reason; the
@@ -1287,12 +1320,12 @@ static NSString *OCEngineStripANSI(NSString *line) {
             }
             if ([body isEqualToString:@"boot script missing"]) {
                 reason = @"The boot script didn't reach the guest";
-                tools = YES;
+                stage = OCFailureStageDownload;
             }
             if ([body isEqualToString:@"Server did not start"]) {
                 reason = @"The server didn't start in the guest";
             }
-            [self failBootWithReason:reason.length ? reason : body wasTools:tools];
+            [self failBootWithReason:reason.length ? reason : body stage:stage];
         } else {
             [self setServeProgress:self.serveProgressValue status:clean];
         }
@@ -1453,6 +1486,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
                     // stage fast-paths) and retries delivery.
                     strongSelf.lastFailureWasInstall = YES;
                     strongSelf.lastFailureWasTools = YES;
+                    strongSelf.lastFailureStage = OCFailureStageDownload;
                     [strongSelf setState:OCEngineStateError];
                     NSError *e = [OCEngine setupErrorWithCode:7 message:toolsError ?: @"Tools download failed"];
                     dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
@@ -1473,6 +1507,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
             [strongSelf appendEngineLogSync:[NSString stringWithFormat:@"First-launch setup failed: %@", error ?: @"unknown"]];
             strongSelf.lastFailureReason = error ?: @"The system image couldn’t be installed. Try again";
             strongSelf.lastFailureWasInstall = YES;
+            strongSelf.lastFailureStage = OCFailureStageInstall;
             [strongSelf setState:OCEngineStateError];
             NSError *e = [OCEngine setupErrorWithCode:6 message:error ?: @"Setup failed"];
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
@@ -1532,7 +1567,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         if (toolsOk) {
             [strongSelf startEngineAfterToolsWithCompletion:completion];
         } else {
-            [strongSelf failBootWithReason:toolsError ?: @"The tools couldn't be downloaded" wasTools:YES];
+            [strongSelf failBootWithReason:toolsError ?: @"The tools couldn't be downloaded" stage:OCFailureStageDownload];
             NSError *e = [NSError errorWithDomain:@"OCEngine" code:8
                                          userInfo:@{NSLocalizedDescriptionKey: toolsError ?: @"Tools download failed"}];
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, e); });
@@ -1717,7 +1752,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         [watchdogSelf appendEngineLog:@"ERROR: no shell prompt on the guest console after 30 s — the guest is at a login prompt, so the bootstrap was not sent"];
         // The guest never reached a shell: a named failure,
         // not a frozen percent.
-        [watchdogSelf failBootWithReason:@"The guest didn't reach a shell prompt" wasTools:NO];
+        [watchdogSelf failBootWithReason:@"The guest didn't reach a shell prompt" stage:OCFailureStageEngine];
     });
     dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
 #else

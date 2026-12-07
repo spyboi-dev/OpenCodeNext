@@ -4,22 +4,24 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 
-// Release t5 carries boot.sh and tools.tar.xz. t1-t4
+// Release t6 carries boot.sh and tools.tar.xz. t1-t5
 // stay published untouched: earlier builds pin their
 // boot script hashes, and replacing an asset would break
-// their script-update path. t5: the boot script fixes
-// guest DNS (resolv.conf to the resolved stub — the base
-// image's static file names the build cell's server, not
-// the runtime's 10.0.2.3), starts serve before apt, and
-// installs the apt extras in the background; bundle v2
-// adds socat + libwrap so the vsock proxies never wait
-// for apt.
-NSString *const kOCBootScriptSHA256 = @"9218621487ffff2dd182ee4eb97fd76ad33304609a3730657275397a709ea8ba";
-const long long kOCBootScriptSize = 26848;
-NSString *const kOCToolBundleSHA256 = @"7a5951783833382255b71637e3fc1c6456de511a8a4298b2cbb10f1bf1f3d568";
-const long long kOCToolBundleSize = 122944168;
+// their script-update path. t6: bundle v3 normalizes tar
+// modes (v2's 2770 directories locked the guest user out
+// of the socat folder; the boot blamed socat's features,
+// 2026-12-08), the boot script re-normalizes after
+// extraction, proves socat by executing it (WITH_VSOCK +
+// VSOCK-LISTEN logged), and tags fatal errors with their
+// stage so the startup headline names the stage that
+// failed. t5's DNS stub fix, serve-first order, and
+// background apt extras carry over.
+NSString *const kOCBootScriptSHA256 = @"66d1eb51dcb4e8ee9691631507366b83df8fe3b2064022fa6c4620c33f1443a1";
+const long long kOCBootScriptSize = 28282;
+NSString *const kOCToolBundleSHA256 = @"7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2";
+const long long kOCToolBundleSize = 121922160;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t5";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t6";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {

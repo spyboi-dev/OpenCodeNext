@@ -185,8 +185,18 @@ struct EngineStartupView: View {
   /// itself rides in the footnote under the stages.
   private var statusLine: String {
     if isFailed {
-      if engine.lastFailureWasTools { return "Couldn’t download the tools" }
-      return engine.lastFailureWasInstall ? "Couldn’t install the system image" : "Couldn’t start"
+      // The headline names the stage that failed; the
+      // specific reason rides in the footnote. A bridge
+      // failure must not headline as a download failure
+      // (2026-12-08).
+      switch engine.lastFailureStage {
+      case .install: return "Couldn’t install the system image"
+      case .download: return "Couldn’t download the tools"
+      case .tools: return "Couldn’t install the tools"
+      case .bridge: return "Couldn’t start the server connection"
+      case .server: return "Couldn’t start the server"
+      default: return "Couldn’t start"
+      }
     }
     return engine.statusText.isEmpty ? "Starting" : engine.statusText
   }
