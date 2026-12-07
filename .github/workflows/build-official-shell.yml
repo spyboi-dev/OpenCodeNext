@@ -349,7 +349,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="official-shell-$SHORT_SHA"
+          TAG="opencode-$SHORT_SHA"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA_NAME" --clobber
           else
