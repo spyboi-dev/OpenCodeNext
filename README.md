@@ -7,22 +7,36 @@ never leave the device. Only model requests go out to your provider.
 
 ## Features
 
-- **Local engine** — OpenCode 2.3.0 server running in a Debian 13 (Linux
-  6.18) guest, reachable at `127.0.0.1:4096` through a vsock bridge
-- **Full sessions** — streaming replies, tool calls, diffs, permission
-  prompts, and question forms, matching desktop OpenCode
-- **Terminal** — root shell in the guest, working directory `/home/termx`
-- **File access** — browse and edit the full guest filesystem, including
+The interface is the official OpenCode iOS app, with its feature set:
+
+- **Sessions** — streaming replies, tool calls, diffs, permission prompts,
+  and question forms
+- **Session drawer** — pinned sessions in your order, recents by latest
+  activity, search across both. Row indicators for pending questions and
+  permissions, unread replies, and running agents
+- **Session actions** — pin, mark read or unread, mute, and delete from
+  the drawer
+- **Voice** — voice conversations with OpenAI Realtime, xAI, or Gemini
+  Live
+- **Notifications** — alerts when a session finishes or needs input
+- **Settings** — connection, notifications, voice, diagnostics, and
+  What's New
+
+## Local engine
+
+What this build adds: the OpenCode server runs on the phone instead of a
+computer.
+
+- OpenCode 2.3.0 in a Debian 13 (Linux 6.18) guest, at `127.0.0.1:4096`
+  through a vsock bridge. No pairing, no remote server
+- Terminal with a root shell in the guest
+- File browser over the guest filesystem, including
   `/root/.config/opencode`
-- **Projects** — import and export project folders through the Files app
-- **Voice** — OpenAI Realtime, xAI, and Gemini Live, using the server's
-  provider key or your own
-- **Notifications** — local alerts when a session finishes or needs input
-- **Port forwarding** — guest ports 3000, 5000, 8080, and 8888 are exposed
-  on the phone, so dev servers open in Safari at `localhost:<port>`
-- **Package management** — apt works in the guest. git, jq, ripgrep, and
-  python3 install on first boot; Chromium and playwright-core install on
-  the first browser task and persist afterwards
+- Project import and export through the Files app
+- Guest ports 3000, 5000, 8080, and 8888 forwarded to the phone, so dev
+  servers open in Safari
+- apt in the guest: git, jq, ripgrep, and python3 on first boot; Chromium
+  and playwright-core on the first browser task
 
 ## Requirements
 
