@@ -14,7 +14,7 @@ From the official app:
 
 Added by this build:
 
-- OpenCode 2.3.0 server on-device
+- OpenCode server on-device
 - Root shell in the guest, read/write access to the guest filesystem
 - Project import/export via Files
 - Port forwarding: 3000, 5000, 8080, 8888
@@ -27,7 +27,7 @@ Download the IPA from
 [Releases](https://github.com/spyboi-dev/opencode-ios/releases).
 Sideload with SideStore, AltStore, or LiveContainer. iOS 26+.
 
-First launch downloads a 148 MB Debian guest image and a 122 MB
+First launch downloads the Debian guest image and the
 tool bundle.
 
 ## How it works
