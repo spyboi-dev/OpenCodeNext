@@ -16,7 +16,7 @@ Added by this build:
 
 - OpenCode 2.3.0 server on-device, Debian 13 guest
 - Root shell access to the guest
-- Guest filesystem access (read/write), including /root/.config/opencode
+- Read/write access to the guest filesystem
 - Project import/export via Files
 - Port forwarding: 3000, 5000, 8080, 8888 reachable from Safari
 - apt package management; git, jq, ripgrep, python3 on first boot,
