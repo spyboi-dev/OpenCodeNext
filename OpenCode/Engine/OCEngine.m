@@ -194,6 +194,27 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // back, no output, no boot log — gets one diagnostic
 // round typed into the guest, then a named failure.
 @property (nonatomic, strong, nullable) NSDate *bootLaunchAt;
+// Boot timing marks for the TIMING host line: boot start,
+// shell prompt, phase 1 sent, script start, listening.
+// The guest script logs its own per-stage TIMING lines;
+// together they prove where every second of a start went
+// (2026-12-08: warm boots read 10-15 s against the ~4 s
+// ec06304 reference, with no stage breakdown).
+@property (nonatomic, strong, nullable) NSDate *bootStartedAt;
+@property (nonatomic, strong, nullable) NSDate *guestUpAt;
+@property (nonatomic, strong, nullable) NSDate *phase1SentAt;
+@property (nonatomic, strong, nullable) NSDate *scriptStartAt;
+@property (nonatomic, strong, nullable) NSDate *listeningAt;
+// YES once the OC-SCRIPT-STALE marker started the
+// receiver lines for this serve generation (the warm
+// phase 1 never types them; only a stale overlay script
+// asks for them).
+@property (nonatomic, assign) BOOL scriptStaleHandled;
+// Last health probe start: the health timer ticks at
+// 1 s while starting (a 5 s tick added up to 5 s after
+// the server was already answering) and probes at most
+// every 5 s once running.
+@property (nonatomic, strong, nullable) NSDate *lastHealthProbeAt;
 @property (nonatomic, assign) BOOL bootScriptAlive;
 @property (nonatomic, assign) BOOL bootDiagSent;
 @property (nonatomic, strong, nullable) NSDate *bootDiagFailAt;
@@ -217,7 +238,11 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // the console stream or a short timeout, and every group send
 // re-checks the serve generation.
 - (NSArray<NSString *> *)phase1Lines;
+// The stale-script receive lines, typed only after the
+// guest answers OC-SCRIPT-STALE (warm boots never see them).
+- (NSArray<NSString *> *)phase1ReceiverLines;
 - (NSArray<NSString *> *)buildPhase1Groups;
+- (NSArray<NSString *> *)buildGroupsForLines:(NSArray<NSString *> *)lines;
 - (void)sendNextPhase1Group;
 // A fresh shell prompt reached the console stream: advance the
 // phase 1 group send if one is waiting on it.
@@ -1127,6 +1152,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // health probe through the vsock bridge.)
         if (!self.serverListening) {
             self.serverListening = YES;
+            self.listeningAt = [NSDate date];
             self.bootProgressAt = [NSDate date];
             [self appendEngineLogSync:@"Server listening (from guest console)"];
             // The guest's curl probe already proved /api/info
@@ -1210,6 +1236,39 @@ static NSString *OCEngineStripANSI(NSString *line) {
         [self appendEngineLogSync:clean];
         return;
     }
+    if ([clean isEqualToString:@"OC-SCRIPT-STALE"]) {
+        // The overlay boot script is missing or stale:
+        // type the receiver lines now (phase1ReceiverLines)
+        // through the same prompt-awaited group sender.
+        // A current script never reaches here, so warm
+        // boots skip the receiver lines entirely.
+        if (!self.scriptStaleHandled && self.state == OCEngineStateStarting) {
+            self.scriptStaleHandled = YES;
+            self.bootProgressAt = [NSDate date];
+            [self appendEngineLogSync:@"Boot script stale in guest — sending receiver lines"];
+            self.phase1Groups = [self buildGroupsForLines:[self phase1ReceiverLines]];
+            self.phase1GroupIndex = 0;
+            self.phase1Complete = NO;
+            [self sendNextPhase1Group];
+        }
+        return;
+    }
+    if ([clean hasPrefix:@"OC-TOOLS-CURRENT "]) {
+        // The guest verified its installed bundle (marker
+        // version + hash, binaries present): the tools
+        // stage is complete with no push. First-class
+        // outcome, logged so the boot record shows the
+        // fast path was taken.
+        self.bootProgressAt = [NSDate date];
+        [self appendEngineLogSync:[NSString stringWithFormat:@"Tools already current in guest (%@) — no push needed", [clean substringFromIndex:17]]];
+        return;
+    }
+    if ([clean hasPrefix:@"TIMING "]) {
+        // Guest per-stage boot timing: belongs in the
+        // engine log beside the host TIMING line.
+        [self appendEngineLogSync:clean];
+        return;
+    }
     if ([clean isEqualToString:@"OC-BOOT-LAUNCH"]) {
         // Phase 1 is about to run the boot script: the
         // liveness clock starts here. The script's first
@@ -1221,6 +1280,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     }
     if ([clean isEqualToString:@"OC-BOOTSTRAP-START"]) {
         self.bootScriptAlive = YES;
+        self.scriptStartAt = [NSDate date];
         self.bootProgressAt = [NSDate date];
         return;
     }
@@ -1612,6 +1672,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         [self setState:OCEngineStateStarting];
         [self setServeProgress:0.05 status:@"Starting…"];
         [self startBootWatchdogIfNeeded];
+        self.bootStartedAt = [NSDate date];
         [self appendEngineLogSync:@"Guest boot started"];
         // A fresh boot means a fresh console: the shell prompt
         // sighting from any earlier boot is stale, so phase 1
@@ -1654,6 +1715,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.cliReady = NO;
     self.serverListening = NO;
     self.serveLaunchReported = NO;
+    self.scriptStaleHandled = NO;
+    self.bootStartedAt = nil;
+    self.guestUpAt = nil;
+    self.phase1SentAt = nil;
+    self.scriptStartAt = nil;
+    self.listeningAt = nil;
+    self.lastHealthProbeAt = nil;
     self.guestDiagnosticsFetched = NO;
     self.lastGuestDiagnosticsText = nil;
     self.guestDiagnosticsFetchAttempts = 0;
@@ -1772,6 +1840,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
 - (void)noteShellPromptSeen {
     if (!self.shellPromptSeen) {
         self.shellPromptSeen = YES;
+        self.guestUpAt = [NSDate date];
         [self appendEngineLogSync:@"Shell prompt seen on the guest console"];
     }
     [self sendPhase1IfPending];
@@ -1793,6 +1862,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.phase1GroupIndex = 0;
     NSUInteger totalBytes = 0;
     for (NSString *group in self.phase1Groups) totalBytes += [group lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    self.phase1SentAt = [NSDate date];
     [self appendEngineLogSync:@"Phase 1 sent (shell prompt seen)"];
     [self appendEngineLogSync:[NSString stringWithFormat:@"Phase 1: %lu groups, %lu bytes", (unsigned long)self.phase1Groups.count, (unsigned long)totalBytes]];
     [self sendNextPhase1Group];
@@ -1915,10 +1985,14 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // the first four lines total ~120 bytes, so they always land
 // in one group.
 - (NSArray<NSString *> *)buildPhase1Groups {
+    return [self buildGroupsForLines:[self phase1Lines]];
+}
+
+- (NSArray<NSString *> *)buildGroupsForLines:(NSArray<NSString *> *)lines {
     NSMutableArray<NSString *> *groups = [NSMutableArray array];
     NSMutableString *current = [NSMutableString string];
     NSUInteger currentBytes = 0;
-    for (NSString *line in [self phase1Lines]) {
+    for (NSString *line in lines) {
         NSUInteger lineBytes = [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         if (currentBytes > 0 && currentBytes + lineBytes > 512) {
             [groups addObject:[current copy]];
@@ -1987,6 +2061,42 @@ static NSString *OCEngineStripANSI(NSString *line) {
         @"stty echo\n",
         [NSString stringWithFormat:@"cd /usr/local/bin;H=%@;S=%lld;R=0\n", kOCBootScriptSHA256, kOCBootScriptSize],
         @"[ \"$(sha256sum opencode-boot.sh 2>/dev/null|cut -d' ' -f1)\" = $H ]||R=1\n",
+        // Warm-first split: when the overlay script is
+        // current, launch it at once — the whole warm
+        // phase 1 is two prompt-awaited groups. The
+        // receiver lines are typed only when the guest
+        // answers OC-SCRIPT-STALE (phase1ReceiverLines),
+        // so a warm boot never pays their prompt round
+        // trips (2026-12-08: every typed line costs a
+        // console round trip, and the old single list
+        // typed ~14 lines before the script could start).
+        // Run the script from /tmp (tmpfs), not from the
+        // overlay: 2026-12-07 the t3 script exited on
+        // device with no output and no boot log when run
+        // from /usr/local/bin seconds after install. A
+        // plain copy is a sequential read (proven by the
+        // hash checks), and bash then reads the script
+        // from tmpfs. OC-BOOT-LAUNCH / OC-BOOT-EXIT bracket
+        // the run so the host can tell "never started"
+        // from "started, then stopped" and name either.
+        @"[ $R = 0 ]&&{ cp opencode-boot.sh /tmp/opencode-boot.sh&&chmod +x /tmp/opencode-boot.sh||R=2; }\n",
+        @"[ $R = 0 ]&&echo OC-BOOT-LAUNCH\n",
+        @"[ $R = 0 ]&&{ /tmp/opencode-boot.sh;echo \"OC-BOOT-EXIT $?\"; }\n",
+        @"[ $R = 1 ]&&echo OC-SCRIPT-STALE\n",
+        @"[ $R = 2 ]&&echo \"ERROR boot script missing\"\n",
+    ];
+}
+
+// The stale-script receive lines, typed only after the
+// guest answers OC-SCRIPT-STALE to the warm phase 1.
+// Same receiver contract as before: accept-loop perl,
+// readiness file before OC-RECV, exact byte count,
+// hash-verified install, /tmp run copy bracketed by
+// OC-BOOT-LAUNCH / OC-BOOT-EXIT. The boot.ready wait
+// polls at 0.5 s (the old 2 s granularity added up to
+// 2 s after the push had already landed).
+- (NSArray<NSString *> *)phase1ReceiverLines {
+    return @[
         // The receiver is an accept-loop perl program written
         // to /tmp/recv.pl by four short printf lines (each
         // typed while the shell is idle at its prompt). It
@@ -2016,7 +2126,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // ERROR echo rides in the line right after the
         // wait, and the host push fails the boot by name
         // on its own bound long before this expires.
-        @"[ $R = 1 ]&&for i in $(seq 60);do [ -f /tmp/boot.ready ]&&break;echo \"PROGRESS 12 Waiting for tools\";sleep 2;done\n",
+        @"[ $R = 1 ]&&for i in $(seq 240);do [ -f /tmp/boot.ready ]&&break;[ $((i%4)) = 0 ]&&echo \"PROGRESS 12 Waiting for tools\";sleep 0.5;done\n",
         @"[ $R = 1 ]&&{ [ -f /tmp/boot.ready ]&&R=0||echo \"ERROR Couldn't download the tools — the guest didn't receive the boot script\"; }\n",
         // Run the script from /tmp (tmpfs), not from the
         // overlay: 2026-12-07 the t3 script exited on
@@ -2027,9 +2137,10 @@ static NSString *OCEngineStripANSI(NSString *line) {
         // from tmpfs. OC-BOOT-LAUNCH / OC-BOOT-EXIT bracket
         // the run so the host can tell "never started"
         // from "started, then stopped" and name either.
-        @"[ $R = 0 ]&&{ cp opencode-boot.sh /tmp/opencode-boot.sh&&chmod +x /tmp/opencode-boot.sh||echo \"ERROR boot script missing\"; }\n",
+        @"[ $R = 0 ]&&{ cp opencode-boot.sh /tmp/opencode-boot.sh&&chmod +x /tmp/opencode-boot.sh||R=2; }\n",
         @"[ $R = 0 ]&&echo OC-BOOT-LAUNCH\n",
-        @"[ $R = 0 ]&&/tmp/opencode-boot.sh;echo \"OC-BOOT-EXIT $?\"\n",
+        @"[ $R = 0 ]&&{ /tmp/opencode-boot.sh;echo \"OC-BOOT-EXIT $?\"; }\n",
+        @"[ $R = 2 ]&&echo \"ERROR boot script missing\"\n",
     ];
 }
 
@@ -2445,6 +2556,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.cliReady = NO;
     self.serverListening = NO;
     self.serveLaunchReported = NO;
+    self.scriptStaleHandled = NO;
+    self.bootStartedAt = nil;
+    self.guestUpAt = nil;
+    self.phase1SentAt = nil;
+    self.scriptStartAt = nil;
+    self.listeningAt = nil;
+    self.lastHealthProbeAt = nil;
     self.guestDiagnosticsFetched = NO;
     self.lastGuestDiagnosticsText = nil;
     self.guestDiagnosticsFetchAttempts = 0;
@@ -2561,9 +2679,17 @@ static NSString *OCEngineStripANSI(NSString *line) {
     if (self.healthTimer) return;
     self.healthFailures = 0;
     __weak typeof(self) weakSelf = self;
-    self.healthTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+    // 1 s tick while starting: the first probe fires at
+    // once, and a failed first probe (bridge proxy still
+    // coming up) retries in 1 s, not 5 — the 5 s tick
+    // added up to 5 s after the server was already
+    // answering. Once running, probes gate to every 5 s.
+    self.healthTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
+        if (strongSelf.serveProgressDone && strongSelf.lastHealthProbeAt &&
+            [[NSDate date] timeIntervalSinceDate:strongSelf.lastHealthProbeAt] < 5.0) return;
+        strongSelf.lastHealthProbeAt = [NSDate date];
         [strongSelf checkHealthWithCompletion:^(BOOL healthy, NSDictionary * _Nullable info) {
             (void)info;
             if (healthy) {
@@ -2575,6 +2701,20 @@ static NSString *OCEngineStripANSI(NSString *line) {
                     strongSelf.serveProgressDone = YES;
                     [strongSelf setServeProgress:1.0 status:@"Engine running"];
                     [strongSelf appendEngineLog:@"Server healthy at 127.0.0.1:4096"];
+                    // Host-side boot timing: every leg from
+                    // guest boot to Connected, so the next
+                    // device log proves where the seconds
+                    // went (the guest logs its own stages).
+                    {
+                        NSDate *now = [NSDate date];
+                        long long msBoot = strongSelf.bootStartedAt ? (long long)([now timeIntervalSinceDate:strongSelf.bootStartedAt] * 1000) : -1;
+                        long long msGuest = (strongSelf.bootStartedAt && strongSelf.guestUpAt) ? (long long)([strongSelf.guestUpAt timeIntervalSinceDate:strongSelf.bootStartedAt] * 1000) : -1;
+                        long long msPhase1 = (strongSelf.guestUpAt && strongSelf.scriptStartAt) ? (long long)([strongSelf.scriptStartAt timeIntervalSinceDate:strongSelf.guestUpAt] * 1000) : -1;
+                        long long msScript = (strongSelf.scriptStartAt && strongSelf.listeningAt) ? (long long)([strongSelf.listeningAt timeIntervalSinceDate:strongSelf.scriptStartAt] * 1000) : -1;
+                        long long msProbe = strongSelf.listeningAt ? (long long)([now timeIntervalSinceDate:strongSelf.listeningAt] * 1000) : -1;
+                        long long msLoginToListening = (strongSelf.guestUpAt && strongSelf.listeningAt) ? (long long)([strongSelf.listeningAt timeIntervalSinceDate:strongSelf.guestUpAt] * 1000) : -1;
+                        [strongSelf appendEngineLog:[NSString stringWithFormat:@"TIMING host total=%lldms guest-boot=%lldms phase1=%lldms script=%lldms probe=%lldms login-to-listening=%lldms", msBoot, msGuest, msPhase1, msScript, msProbe, msLoginToListening]];
+                    }
                     // Phase 2 of the bootstrap goes now, not with
                     // the serve launch — and not as typed console
                     // input. Typing a multi-KB script dropped

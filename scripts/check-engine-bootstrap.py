@@ -119,18 +119,35 @@ def main() -> None:
     # receiver starts, so a current script boots offline; the
     # received copy is hash-verified before it replaces the
     # live script. The guest never fetches over its own
-    # network: no URL may appear in phase 1.
-    for needle in ("sha256sum opencode-boot.sh", "LocalPort=>$ARGV[0]", "OC-RECV boot.sh 4097", "sha256sum $ARGV[1]", "/tmp/boot.sh.new", "/tmp/boot.ready", "PROGRESS 12 Waiting for tools", "/tmp/recv.ready", "$g<$ARGV[3]", "cp opencode-boot.sh /tmp/opencode-boot.sh", "OC-BOOT-LAUNCH", "OC-BOOT-EXIT"):
+    # network: no URL may appear in phase 1. Warm-first
+    # split (t7): phase 1 hashes and launches a current
+    # script in two groups; the receiver lines live in
+    # phase1ReceiverLines and are typed only after the
+    # guest answers OC-SCRIPT-STALE.
+    receiver = payload_lines(method_body(src, "- (NSArray<NSString *> *)phase1ReceiverLines {"))
+    receiver_payload = "".join(fill(line) for line in receiver)
+    bash_n("phase1Receiver", receiver_payload)
+    combined_payload = phase1_payload + receiver_payload
+    for needle in ("sha256sum opencode-boot.sh", "OC-SCRIPT-STALE", "cp opencode-boot.sh /tmp/opencode-boot.sh", "OC-BOOT-LAUNCH", "OC-BOOT-EXIT"):
         if needle not in phase1_payload:
-            print(f"FAIL: phase1 missing {needle!r} (overlay-first host receive with hash verify)")
+            print(f"FAIL: warm phase1 missing {needle!r} (hash, launch, stale signal)")
             sys.exit(1)
-    if "github.com" in phase1_payload or "curl" in phase1_payload:
+    for needle in ("LocalPort=>$ARGV[0]", "OC-RECV boot.sh 4097", "sha256sum $ARGV[1]", "/tmp/boot.sh.new", "/tmp/boot.ready", "PROGRESS 12 Waiting for tools", "/tmp/recv.ready", "$g<$ARGV[3]", "setsid perl /tmp/recv.pl"):
+        if needle not in receiver_payload:
+            print(f"FAIL: receiver lines missing {needle!r} (host receive with hash verify)")
+            sys.exit(1)
+    if "setsid perl" in phase1_payload or "LocalPort" in phase1_payload:
+        print("FAIL: warm phase1 types receiver lines (they belong behind OC-SCRIPT-STALE)")
+        sys.exit(1)
+    if "github.com" in combined_payload or "curl" in combined_payload:
         print("FAIL: phase1 fetches over the guest network (the host delivers the script; guest DNS at boot is the 2026-12-07 failure)")
         sys.exit(1)
-    if phase1_payload.index("sha256sum opencode-boot.sh") > phase1_payload.index("setsid perl /tmp/recv.pl"):
-        print("FAIL: phase1 starts the receiver before checking the overlay copy (offline boot would break)")
-        sys.exit(1)
     print("OK phase1 prefers the overlay boot script, receives hash-verified from the host when stale")
+    for line in receiver:
+        if len(fill(line).encode()) >= 256:
+            print(f"FAIL: receiver line at or over 256 bytes: {line[:80]!r}")
+            sys.exit(1)
+    print("OK every receiver line under 256 bytes")
 
     groups: list[str] = []
     current = ""
@@ -146,6 +163,21 @@ def main() -> None:
     if current:
         groups.append(current)
     print(f"phase1 groups: {len(groups)} ({[len(g.encode()) for g in groups]} bytes)")
+    if len(groups) > 2:
+        print(f"FAIL: warm phase1 takes {len(groups)} prompt-awaited groups (target 2; every group is a console round trip on the critical path)")
+        sys.exit(1)
+    print("OK warm phase1 is two groups")
+    rgroups: list[str] = []
+    current = ""
+    for line in receiver:
+        line = fill(line)
+        if current and len(current.encode()) + len(line.encode()) > 512:
+            rgroups.append(current)
+            current = ""
+        current += line
+    if current:
+        rgroups.append(current)
+    print(f"receiver groups: {len(rgroups)} ({[len(g.encode()) for g in rgroups]} bytes)")
 
     pw_group = next((g for g in groups if "OPENCODE_SERVER_PASSWORD=" in g), None)
     if pw_group is None:

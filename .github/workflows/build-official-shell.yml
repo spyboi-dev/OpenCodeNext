@@ -95,13 +95,25 @@ jobs:
           # rootfs-build); the base image is the plain TermX
           # slim fix10 (TermX pin hashes). The app downloads
           # boot.sh + tools.tar.xz itself (OCToolsInstall,
-          # t6 pins) and pushes them to the guest over the
+          # t7 pins) and pushes them to the guest over the
           # vsock bridge; phase 1 never fetches over the
           # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t6" OpenCode/Engine/OCToolsInstall.m
-          grep -q "66d1eb51dcb4e8ee9691631507366b83df8fe3b2064022fa6c4620c33f1443a1" OpenCode/Engine/OCToolsInstall.m
+          grep -q "releases/download/t7" OpenCode/Engine/OCToolsInstall.m
+          grep -q "ac69d564a326afc83070d1fac4f5e76495012c987d2db82dd321d6424a87ae02" OpenCode/Engine/OCToolsInstall.m
           grep -q "7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2" OpenCode/Engine/OCToolsInstall.m
+          # 2026-12-08 slow start: warm phase 1 launches a
+          # current script in two groups (receiver lines
+          # only behind OC-SCRIPT-STALE), the guest signals
+          # OC-TOOLS-CURRENT instead of a bundle push, and
+          # both sides log TIMING so a device log proves
+          # where the seconds went.
+          grep -q "OC-SCRIPT-STALE" OpenCode/Engine/OCEngine.m
+          grep -q "phase1ReceiverLines" OpenCode/Engine/OCEngine.m
+          grep -q "OC-TOOLS-CURRENT" OpenCode/Engine/OCEngine.m
+          grep -q "TIMING host" OpenCode/Engine/OCEngine.m
+          grep -q "login-to-listening" OpenCode/Engine/OCEngine.m
+          grep -q "lastHealthProbeAt" OpenCode/Engine/OCEngine.m
           # 2026-12-07 network failure: health probes stay
           # silent until serve launch is reported, bridge
           # refusal logs throttle, and required downloads

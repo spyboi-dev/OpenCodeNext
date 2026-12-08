@@ -4,24 +4,25 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 
-// Release t6 carries boot.sh and tools.tar.xz. t1-t5
+// Release t7 carries boot.sh and tools.tar.xz. t1-t6
 // stay published untouched: earlier builds pin their
 // boot script hashes, and replacing an asset would break
-// their script-update path. t6: bundle v3 normalizes tar
-// modes (v2's 2770 directories locked the guest user out
-// of the socat folder; the boot blamed socat's features,
-// 2026-12-08), the boot script re-normalizes after
-// extraction, proves socat by executing it (WITH_VSOCK +
-// VSOCK-LISTEN logged), and tags fatal errors with their
-// stage so the startup headline names the stage that
-// failed. t5's DNS stub fix, serve-first order, and
-// background apt extras carry over.
-NSString *const kOCBootScriptSHA256 = @"66d1eb51dcb4e8ee9691631507366b83df8fe3b2064022fa6c4620c33f1443a1";
-const long long kOCBootScriptSize = 28282;
+// their script-update path. t7: the bundle is v3
+// unchanged (same SHA-256); the boot script adds the
+// warm-boot fast path (marker version + hash, cheap
+// binary checks, cached socat proof — no receive, no
+// extract, no chmod walk on a current install),
+// per-stage TIMING lines, 250 ms listening poll, and
+// version checks moved behind serve. t6's mode
+// normalization, socat execution proof, and stage-tagged
+// errors carry over, as do t5's DNS stub fix,
+// serve-first order, and background apt extras.
+NSString *const kOCBootScriptSHA256 = @"ac69d564a326afc83070d1fac4f5e76495012c987d2db82dd321d6424a87ae02";
+const long long kOCBootScriptSize = 33518;
 NSString *const kOCToolBundleSHA256 = @"7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2";
 const long long kOCToolBundleSize = 121922160;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t6";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t7";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {
