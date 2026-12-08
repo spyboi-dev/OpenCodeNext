@@ -1,64 +1,50 @@
 # OpenCode for iOS
 
-OpenCode running on your iPhone. The official OpenCode app interface with the
-real OpenCode engine inside it, so your code, files, and sessions stay on the
-phone.
+OpenCode on your iPhone. The real engine runs inside the app. No computer,
+no server to pair with. Your code stays on your phone.
 
-## Features
+## What it does
 
-- OpenCode 2.3.0 server running in a Debian 13 guest on the phone. The app
-  connects to 127.0.0.1:4096; there is no remote server to pair with
-- Sessions with streaming replies, tool calls, diffs, permission prompts,
-  and question forms, same as desktop OpenCode
-- Terminal into the guest. Shells run as root in /home/termx
-- File browser over the whole guest filesystem. Edit
-  /root/.config/opencode/opencode.json in the app, no SSH needed
-- Import a project folder from Files, export it back out the same way
-- Voice mode over OpenAI Realtime, xAI, or Gemini Live, using the server's
-  provider key or your own
-- Local notifications when a session finishes or waits for input
-- Ports 3000, 5000, 8080, and 8888 forwarded to the phone. Run a dev
-  server in the guest, open localhost:5000 in Safari
-- apt works. git, jq, ripgrep, and python3 install on first boot.
-  Chromium and playwright-core install the first time a task needs a
-  browser, then stay installed
+- OpenCode 2.3.0 running in a Debian 13 guest on the phone
+- Chat, tool calls, diffs, permissions, questions. Same as desktop
+- Terminal, root shell
+- Browse and edit guest files, config included
+- Import/export projects from Files
+- Voice: OpenAI, xAI, Gemini Live
+- Notification when a session finishes or needs input
+- localhost:3000, 5000, 8080, 8888 work in Safari
+- apt works. git, jq, ripgrep, python3 on first boot. Chromium installs
+  when a task needs a browser
 
 ## Install
 
-Download the IPA from [Releases](https://github.com/spyboi-dev/opencode-ios/releases)
-and sideload it with LiveContainer, SideStore, or AltStore. Requires iOS 26
-or later.
+Grab the IPA from
+[Releases](https://github.com/spyboi-dev/opencode-ios/releases). Sideload
+with LiveContainer, SideStore, or AltStore. iOS 26+.
 
-On first launch the app downloads a 148 MB system image and a 121 MB tool
-bundle, then starts the engine. Later launches work offline. Model replies
-need an internet connection to your provider.
+First launch downloads 148 MB system image + 121 MB tools. After that,
+offline works. Models need internet, obviously.
 
 ## How it works
 
-The app boots a Debian 13 guest (Linux 6.18, Kernarium runtime) and runs
-`opencode serve` inside it. A vsock bridge maps the guest's port 4096 to
-the phone's loopback, so the interface talks to the local server exactly
-like the official app talks to a remote one. Guest RAM is sized from what
-iOS gives the app at boot (about 3.2 GB on an iPhone 15 Plus). Projects,
-config, and installed packages live in a persistent overlay disk that
-survives app and image updates.
+The app boots Debian 13 (Linux 6.18) on the Kernarium runtime and runs
+`opencode serve` in it. The app talks to 127.0.0.1:4096 over a vsock
+bridge. Guest RAM depends on the phone, ~3.2 GB on iPhone 15 Plus. Your
+projects and config are on a persistent disk. Updates don't wipe them.
 
-## Running in the background
+## Background
 
-Turn on **Running in Background** in Settings and the engine keeps working
-while you use other apps. iOS can still stop the app under memory pressure.
+Settings > Running in Background. iOS can still kill it if memory gets
+tight.
 
 ## Build
 
-CI builds the IPA on GitHub Actions (macOS). Pushes to `main` run
-`.github/workflows/build-official-shell.yml`, which generates the project,
-embeds the runtime frameworks, signs the app, and publishes a release.
+GitHub Actions. Push to `main`, IPA comes out.
 
 ## Credits
 
-- [OpenCode](https://opencode.ai) and the official iOS app source by
+- [OpenCode](https://opencode.ai), official iOS source by
   [anomalyco](https://github.com/anomalyco/opencode-mobile)
-- [Kernarium](https://github.com/imxieyi/Kernarium) runtime and kernel
-- [ShipSwift](https://github.com/signerlabs/ShipSwift) and
-  [SwiftMotion](https://github.com/ajagatobby/SwiftMotion) (MIT) for startup
-  screen effects
+- [Kernarium](https://github.com/imxieyi/Kernarium)
+- [ShipSwift](https://github.com/signerlabs/ShipSwift),
+  [SwiftMotion](https://github.com/ajagatobby/SwiftMotion) (MIT)
