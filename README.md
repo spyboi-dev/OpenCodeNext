@@ -14,13 +14,13 @@ From the official app:
 
 Added by this build:
 
-- OpenCode 2.3.0 server on the phone, in a Debian 13 guest
-- Terminal with root shell
-- Guest file browser with editing
+- OpenCode 2.3.0 server on-device, Debian 13 guest
+- Root shell access to the guest
+- Guest filesystem access (read/write), including /root/.config/opencode
 - Project import/export via Files
-- localhost ports 3000, 5000, 8080, 8888 in Safari
-- apt works: git, jq, ripgrep, python3 preinstalled on first boot;
-  Chromium installs on the first browser task
+- Port forwarding: 3000, 5000, 8080, 8888 reachable from Safari
+- apt package management; git, jq, ripgrep, python3 on first boot,
+  Chromium on first browser task
 
 ## Install
 
@@ -28,17 +28,19 @@ Download the IPA from
 [Releases](https://github.com/spyboi-dev/opencode-ios/releases). Sideload
 with LiveContainer, SideStore, or AltStore. iOS 26+.
 
-First launch downloads 148 MB system image + 121 MB tools. After that,
-offline works. Models need internet.
+First launch downloads a 148 MB system image and a 121 MB tool bundle.
+Subsequent launches run offline; model requests require a connection.
 
 ## How it works
 
 The app boots Debian 13 (Linux 6.18) on the Kernarium runtime and runs
 `opencode serve` in it. The app talks to 127.0.0.1:4096 over a vsock
-bridge. Guest RAM depends on the phone (~3.2 GB on iPhone 15 Plus).
-Projects and config live on a persistent disk; updates don't wipe them.
+bridge. Guest RAM is sized from the memory iOS grants the app (~3.2 GB on
+iPhone 15 Plus). Projects and config persist on an overlay disk across
+updates.
 
-Settings > Running in Background keeps the engine alive in other apps.
+Settings > Running in Background keeps the engine running while the app
+is backgrounded.
 
 ## Build
 
