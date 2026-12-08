@@ -6,15 +6,22 @@ phone.
 
 ## Features
 
-- Full OpenCode sessions: chat, tool calls, diffs, permissions, questions
-- Real terminal and shell access to the on-phone Linux system
-- File browser for the whole system, with editing
-- Import and export projects through the Files app
-- Voice conversations (OpenAI, xAI, Gemini Live)
-- Local notifications when a session finishes or needs input
-- Localhost ports forwarded to the phone, so dev servers open in Safari
-- apt works in the guest. git, jq, ripgrep, and python3 install on first
-  boot; Chromium installs the first time a task needs a real browser
+- OpenCode 2.3.0 server running in a Debian 13 guest on the phone. The app
+  connects to 127.0.0.1:4096; there is no remote server to pair with
+- Sessions with streaming replies, tool calls, diffs, permission prompts,
+  and question forms, same as desktop OpenCode
+- Terminal into the guest. Shells run as root in /home/termx
+- File browser over the whole guest filesystem. Edit
+  /root/.config/opencode/opencode.json in the app, no SSH needed
+- Import a project folder from Files, export it back out the same way
+- Voice mode over OpenAI Realtime, xAI, or Gemini Live, using the server's
+  provider key or your own
+- Local notifications when a session finishes or waits for input
+- Ports 3000, 5000, 8080, and 8888 forwarded to the phone. Run a dev
+  server in the guest, open localhost:5000 in Safari
+- apt works. git, jq, ripgrep, and python3 install on first boot.
+  Chromium and playwright-core install the first time a task needs a
+  browser, then stay installed
 
 ## Install
 
@@ -28,11 +35,13 @@ need an internet connection to your provider.
 
 ## How it works
 
-The app embeds a Linux system that runs the OpenCode server (2.3.0) on the
-phone. The interface talks to that local server, the same way the official
-app talks to a remote one. Guest RAM is sized from what iOS gives the app at
-boot. Your projects and configuration live in persistent storage that
-survives updates.
+The app boots a Debian 13 guest (Linux 6.18, Kernarium runtime) and runs
+`opencode serve` inside it. A vsock bridge maps the guest's port 4096 to
+the phone's loopback, so the interface talks to the local server exactly
+like the official app talks to a remote one. Guest RAM is sized from what
+iOS gives the app at boot (about 3.2 GB on an iPhone 15 Plus). Projects,
+config, and installed packages live in a persistent overlay disk that
+survives app and image updates.
 
 ## Running in the background
 
