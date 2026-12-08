@@ -274,9 +274,13 @@ grep -q "Tools bundle received" "$OUT" || fail "bundle received line missing"
 grep -q "PROGRESS 35 Verifying tools" "$OUT" || fail "verify progress missing"
 grep -q "PROGRESS 50 Extracting tools" "$OUT" || fail "extract progress missing"
 grep -q "PROGRESS 60 Starting vsock proxies" "$OUT" || fail "proxy progress missing"
-grep -q "PROGRESS 80 Checking tools" "$OUT" || fail "check progress missing"
 grep -q "Tools installed (bundle v3)" "$OUT" || fail "tools installed line missing"
 [ -f "$FIX/tools/.installed-v3" ] || fail "bundle marker missing"
+[ "$(cat "$FIX/tools/.installed-v3")" = "3 $BUNDLE_SHA" ] || fail "bundle marker does not carry version + hash"
+[ "$(cat "$FIX/tools/.socat-ok-v3")" = "$BUNDLE_SHA" ] || fail "socat proof cache missing"
+for stage in dns receive verify extract chmod socat proxies tools recipe migrations serve-launch listening total; do
+  grep -q "TIMING stage=$stage " "$OUT" || fail "TIMING stage $stage missing"
+done
 grep -q "DNS: resolv.conf now points at the resolved stub" "$OUT" || fail "DNS fix line missing"
 [ "$(readlink "$FIX/resolv.conf")" = "$FIX/stub-resolv.conf" ] || fail "resolv.conf not the stub symlink"
 [ -L "$FIX/bin/opencode" ] || fail "opencode symlink missing"
@@ -314,7 +318,16 @@ ln -sf /nonexistent/npm "$FIX/bin/npm"
 echo "user edit" >> "$FIX/root/.config/opencode/AGENTS.md"
 : > "$OC_STUB_LOG"
 : > "$FIX/boot.log"
+WARM_T0=$(date +%s%3N)
 run_boot
+WARM_MS=$(( $(date +%s%3N) - WARM_T0 ))
+echo "warm boot fixture time: ${WARM_MS}ms"
+[ "$WARM_MS" -lt 5000 ] || fail "warm boot took ${WARM_MS}ms (target under 5000ms)"
+grep -q "OC-TOOLS-CURRENT v3" "$OUT" || fail "warm boot did not signal tools current"
+if grep -q "OC-RECV" "$OUT"; then fail "warm boot requested a bundle push"; fi
+if grep -q "Extracting tools" "$OUT"; then fail "warm boot re-extracted the bundle"; fi
+grep -q "socat: WITH_VSOCK 1 · VSOCK-LISTEN present (cached proof" "$OUT" || fail "warm boot did not use the cached socat proof"
+grep -q "TIMING stage=listening " "$OUT" || fail "warm boot TIMING lines missing"
 grep -q "Tools already installed (bundle v3)" "$OUT" || fail "second run did not skip tool install"
 grep -q "DNS: resolv.conf already the resolved stub" "$OUT" || fail "second run DNS fix not idempotent"
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "second run did not repair the npm link"
@@ -324,6 +337,20 @@ wait_extras || fail "second run extras never reported"
 grep -q "APT extras already installed" "$FIX/boot.log" || fail "second run extras not skipped"
 if grep -q "apt-get install" "$OC_STUB_LOG"; then fail "second run re-ran apt install"; fi
 grep -q "^server listening$" "$OUT" || fail "second run did not reach listening"
+
+# Case 2b: a legacy version-only marker (pre-t7 installs)
+# upgrades in place: cheap verification passes, the socat
+# proof re-runs once (no cache yet), the marker gains the
+# hash, and no bundle push happens.
+echo "3" > "$FIX/tools/.installed-v3"
+rm -f "$FIX/tools/.socat-ok-v3"
+run_boot
+grep -q "OC-TOOLS-CURRENT v3" "$OUT" || fail "legacy marker boot did not take the warm path"
+if grep -q "OC-RECV" "$OUT"; then fail "legacy marker boot requested a bundle push"; fi
+grep -q "socat: socat version 1.8.0.3" "$OUT" || fail "legacy marker boot did not re-run the socat proof"
+[ "$(cat "$FIX/tools/.installed-v3")" = "3 $BUNDLE_SHA" ] || fail "legacy marker not upgraded with the hash"
+[ "$(cat "$FIX/tools/.socat-ok-v3")" = "$BUNDLE_SHA" ] || fail "socat proof cache not rewritten"
+grep -q "^server listening$" "$OUT" || fail "legacy marker boot did not reach listening"
 
 # User AGENTS.md without our marker is left untouched.
 rm "$FIX/root/.config/opencode/AGENTS.md"
