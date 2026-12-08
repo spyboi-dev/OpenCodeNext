@@ -1246,3 +1246,97 @@ reconnecting; update keeps sessions/keys/projects.
 Return engine.log either way (expect the DNS stub
 line, APT extras ready, NETDIAG block, no bridge
 spam).
+
+## a5116ef — socat tar modes, stage-named failures
+
+Device test of c87a777 (2026-12-08 03:09 IST, log
+Pasted_text-7c2d89bc.txt): the DNS fix applied on
+device ("DNS: resolv.conf now points at the resolved
+stub"), the bundle received and verified, then the
+boot died at "ERROR socat has no VSOCK-LISTEN
+support". The user's screenshot showed a second
+defect: the failure headline read "Couldn't download
+the tools" while the detail correctly named socat —
+the headline named the wrong stage.
+
+Root cause: the bundled socat was never the problem.
+Debian trixie socat 1.8.0.3-1+deb13u1 (the same build
+the r2 image proved on device) executes under
+qemu-aarch64 against the fix10 libraries with
+WITH_VSOCK 1 and VSOCK-LISTEN in -hh. Bundle v2's tar
+carried 2770 directories and a 0770 wrapper (the
+build machine's umask 007 + setgid workspace):
+extracted as root in the guest, the termx user could
+not traverse /opt/opencode-tools/socat, the wrapper
+never ran, the -hh output file held the exec error,
+and the feature grep failed naming the wrong cause.
+The headline bug: the host classified any ERROR
+containing "socat" as a tools-download failure.
+
+Fixes (boot script t6, bundle v3, guest tooling
+f6ec73c on kernarium-engine):
+- Bundle modes normalized at pack time (directories
+  755, files 644, executables 755) with a tar-level
+  assertion in build-tools-bundle.sh; the boot script
+  re-normalizes after extraction (chmod -R a+rX), so
+  no bundle can lock the guest user out of its tools.
+- The socat check executes the exact binary the units
+  exec and separates the failure modes: a binary that
+  does not run fails as "socat in the tools bundle
+  does not run: <first stderr line>"; a binary missing
+  VSOCK fails as before. Pass logs the version line
+  with WITH_VSOCK 1 and VSOCK-LISTEN present.
+- Every fatal boot-script ERROR carries a stage tag
+  ([download], [tools], [bridge], [server], [engine]).
+  The host parses the tag into OCFailureStage
+  (keyword fallback for phase-1 lines) and the startup
+  headline names the stage: download → "Couldn't
+  download the tools", tools → "Couldn't install the
+  tools", bridge → "Couldn't start the server
+  connection", server → "Couldn't start the server",
+  install → "Couldn't install the system image".
+  Try Again routing keeps its meaning (download
+  failures re-enter delivery; the auto-retry gate is
+  unchanged). CI greps assert the stage mapping.
+- t6 published and digest-verified: boot.sh 28,282
+  bytes SHA-256 66d1eb51…, tools.tar.xz (bundle v3)
+  121,922,160 bytes SHA-256 7a0514eb…. Pins updated
+  in the boot script and OCToolsInstall; t1–t5 stay
+  published untouched. NETDIAG still captures on the
+  post-serve network step (unreached on c87a777
+  because socat gated earlier).
+
+Verification: fixture test passes, including five
+consecutive fresh boots, the socat VSOCK log line,
+stage-tagged failure names, and an untagged-ERROR
+assertion. New qemu test (test-socat-qemu.sh)
+executes the packed bundle's socat against the real
+fix10 libraries: tar modes traversable, -V shows
+WITH_VSOCK 1, -hh shows VSOCK-LISTEN, and socat
+holds a VSOCK-LISTEN socket under qemu. Bootstrap
+check passes. Device-pending: the full first-boot
+chain on device (DNS stub line → socat VSOCK line →
+server listening → Connected → first provider HTTPS
+→ extras), second-boot-offline, update-keeps-data.
+
+Build: commit a5116ef, CI run 47929218418 green
+(attempt 14; attempts 1–13 were cancelled at 15 min
+with the job not acquired by a hosted runner —
+xcode-27 capacity, no step ran). Release
+opencode-a5116ef (title "OpenCode a5116ef"):
+OpenCode-Official-a5116ef.ipa, 60,101,254 bytes,
+SHA-256
+da6e51191961abb0dc9b87c776f98cece1b657150aace232a23f2509963c119d.
+Verified locally after download: hash matches the
+release digest, bundle dev.spyboy.opencode,
+MinimumOSVersion 26.0, five frameworks, no .appex,
+t6 pins present (boot.sh SHA-256, t6 URL), no t5
+boot hash. Device test: fresh install → DNS stub
+line → socat VSOCK line → server listening →
+Connected within ~1 min, no error screen; "hey"
+streams to completion (first real provider-HTTPS
+proof); terminal git --version answers after
+extras; second boot offline; update keeps
+sessions/keys/projects. Return engine.log either
+way (expect the socat VSOCK line, APT extras ready,
+NETDIAG block).
