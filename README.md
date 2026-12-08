@@ -29,7 +29,6 @@ Download the IPA from
 with LiveContainer, SideStore, or AltStore. iOS 26+.
 
 First launch downloads a 148 MB system image and a 121 MB tool bundle.
-Subsequent launches run offline; model requests require a connection.
 
 ## How it works
 
@@ -39,8 +38,7 @@ bridge. Guest RAM is sized from the memory iOS grants the app (~3.2 GB on
 iPhone 15 Plus). Projects and config persist on an overlay disk across
 updates.
 
-Settings > Running in Background keeps the engine running while the app
-is backgrounded.
+Background execution: Settings > Running in Background.
 
 ## Build
 
