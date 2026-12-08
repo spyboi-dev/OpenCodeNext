@@ -1,7 +1,7 @@
 # OpenCode for iOS
 
-OpenCode running on your iPhone. The official OpenCode interface with the
-OpenCode engine inside it, running entirely on the phone.
+OpenCode for iPhone, with the OpenCode server running on the phone
+in a Debian 13 guest.
 
 ## Features
 
@@ -14,9 +14,8 @@ From the official app:
 
 Added by this build:
 
-- OpenCode 2.3.0 server on-device, Debian 13 guest
-- Root shell access to the guest
-- Read/write access to the guest filesystem
+- OpenCode 2.3.0 server on-device
+- Root shell in the guest, read/write access to the guest filesystem
 - Project import/export via Files
 - Port forwarding: 3000, 5000, 8080, 8888
 - apt package management; git, jq, ripgrep, python3 on first boot,
@@ -25,20 +24,22 @@ Added by this build:
 ## Install
 
 Download the IPA from
-[Releases](https://github.com/spyboi-dev/opencode-ios/releases). Sideload
-with LiveContainer, SideStore, or AltStore. iOS 26+.
+[Releases](https://github.com/spyboi-dev/opencode-ios/releases).
+Sideload with SideStore, AltStore, or LiveContainer. iOS 26+.
 
-First launch downloads a 148 MB system image and a 121 MB tool bundle.
+First launch downloads a 148 MB Debian guest image and a 122 MB
+tool bundle.
 
 ## How it works
 
-The app boots Debian 13 (Linux 6.18) on the Kernarium runtime and runs
-`opencode serve` in it. The app talks to 127.0.0.1:4096 over a vsock
-bridge. Guest RAM is sized from the memory iOS grants the app (~3.2 GB on
-iPhone 15 Plus). Projects and config persist on an overlay disk across
+Debian 13 (Linux 6.18) boots on the Kernarium runtime and runs
+`opencode serve`. The app connects to 127.0.0.1:4096 over vsock.
+Guest RAM comes from the memory budget iOS grants the app (1 GiB
+floor). Projects and config persist on an overlay disk across
 updates.
 
-Background execution: Settings > Running in Background.
+Running in Background (Settings, on by default) keeps the guest
+running when the app is not in the foreground.
 
 ## Build
 
@@ -48,6 +49,6 @@ GitHub Actions builds the IPA on every push to `main`.
 
 - [OpenCode](https://opencode.ai), official iOS source by
   [anomalyco](https://github.com/anomalyco/opencode-mobile)
-- [Kernarium](https://github.com/imxieyi/Kernarium)
+- [Kernarium](https://github.com/imxieyi/Kernarium) runtime (GPL-2.0)
 - [ShipSwift](https://github.com/signerlabs/ShipSwift),
   [SwiftMotion](https://github.com/ajagatobby/SwiftMotion) (MIT)
