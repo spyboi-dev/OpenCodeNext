@@ -1,7 +1,7 @@
 # OpenCode for iOS
 
 OpenCode running on your iPhone. The official OpenCode interface with the
-real OpenCode engine inside it. No computer, no remote server.
+OpenCode engine inside it, running entirely on the phone.
 
 ## Features
 
@@ -18,7 +18,7 @@ Added by this build:
 - Root shell access to the guest
 - Read/write access to the guest filesystem
 - Project import/export via Files
-- Port forwarding: 3000, 5000, 8080, 8888 reachable from Safari
+- Port forwarding: 3000, 5000, 8080, 8888
 - apt package management; git, jq, ripgrep, python3 on first boot,
   Chromium on first browser task
 
