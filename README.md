@@ -10,10 +10,11 @@ phone.
 - Real terminal and shell access to the on-phone Linux system
 - File browser for the whole system, with editing
 - Import and export projects through the Files app
-- Voice conversations with supported providers
+- Voice conversations (OpenAI, xAI, Gemini Live)
 - Local notifications when a session finishes or needs input
 - Localhost ports forwarded to the phone, so dev servers open in Safari
-- The agent can install tools on demand, including a headless browser
+- apt works in the guest. git, jq, ripgrep, and python3 install on first
+  boot; Chromium installs the first time a task needs a real browser
 
 ## Install
 
