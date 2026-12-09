@@ -22,7 +22,17 @@ android {
             ?: ("0.1.0" + (providers.environmentVariable("OC_VERSION_SUFFIX").orNull?.let { "-$it" } ?: ""))
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    // The release bundle is built unsigned; release.yml signs it with the Play upload key.
+    signingConfigs {
+        create("release") {
+            val ksPath = providers.environmentVariable("OC_KEYSTORE_PATH").orNull
+            if (ksPath != null) {
+                storeFile = file(ksPath)
+                storePassword = providers.environmentVariable("OC_KEYSTORE_PASSWORD").orNull
+                keyAlias = "opencode"
+                keyPassword = providers.environmentVariable("OC_KEYSTORE_PASSWORD").orNull
+            }
+        }
+    }
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -33,6 +43,7 @@ android {
             // proguard-rules.pro holds workarounds.
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         create("benchmark") {
