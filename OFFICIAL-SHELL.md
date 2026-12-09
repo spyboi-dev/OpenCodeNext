@@ -1340,3 +1340,53 @@ extras; second boot offline; update keeps
 sessions/keys/projects. Return engine.log either
 way (expect the socat VSOCK line, APT extras ready,
 NETDIAG block).
+
+## 10adb62 — faster start, warm-boot fast path
+
+Device test of a5116ef (2026-12-08): the build boots and
+reaches Connected, but startup regressed from under 5 s to
+10–15 s. The guest is up in about 4 s; the extra time sits
+in the roughly 122 MB tools-bundle receive, verify,
+extract, permission and tool-check stages that ran again
+after the bundle version changed.
+
+Fix (cf8ac18, boot script t7): warm boots take a fast path.
+Phase 1 hashes the overlay boot script and launches a
+current one in two prompt-awaited groups, typing the
+receiver lines only after the guest answers
+OC-SCRIPT-STALE. The script verifies an installed bundle
+cheaply (marker version + bundle SHA-256, serve-critical
+binaries executable, socat verdict cached per bundle
+version + hash) and signals OC-TOOLS-CURRENT instead of
+requesting a push: no receive, no extract, no chmod -R
+(the mode walk runs only right after an extract). The
+server starts once its binary exists and non-critical
+checks defer. Both sides log TIMING (guest per-stage
+elapsed/delta, host boot-to-Connected legs including
+login-to-listening), and the health timer ticks at 1 s
+while starting so a ready server is never waited on by a
+5 s tick. Target: about 5 s to Connected on warm boots;
+the first boot after an update pays one extraction. t7
+pins: boot.sh SHA-256 ac69d564…, tools.tar.xz SHA-256
+7a0514eb… (bundle v3, unchanged).
+
+Build: head 10adb62 (cf8ac18 the fix, then README commits
+to 10adb62), CI run 48150370040 green (attempt 15;
+attempts 1–14 were cancelled with no runner acquired —
+xcode-27 capacity, no step ran). Release
+opencode-10adb62 (title "OpenCode 10adb62"):
+OpenCode-Official-10adb62.ipa, 60,103,148 bytes, SHA-256
+4c3d74516307e4094029a95744be4aa86155b05294683f7ffef85ab2d3c3fb9a.
+Verified locally after download: hash matches the release
+digest, bundle dev.spyboy.opencode, MinimumOSVersion
+26.0, five frameworks (KRuntime_6_18_4K, MesaEGL,
+MesaGallium, KosmicKrisp, WebRTC), no .appex, t7 pins
+present (boot.sh SHA-256, t7 URL, OC-SCRIPT-STALE,
+OC-TOOLS-CURRENT, TIMING host), no t6 URL. CI-and-local
+verification only; the warm-boot timing is device-pending.
+
+Device test: update install over a5116ef. First boot pays
+one bundle extract (script and bundle version changed).
+Close and reopen twice: warm boots should reach Connected
+in about 5 s. Return engine.log with the TIMING lines
+either way.
