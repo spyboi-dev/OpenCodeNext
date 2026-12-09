@@ -1562,3 +1562,63 @@ line, throttled bridge closes, engine.log back).
 Android: install on Android 13+ ARM64, first launch
 extracts the engine and opens a session, one message,
 one browser tool call.
+
+## Android upstream remap + engine 2.5.0 (2026-12-09)
+
+- Android sync source corrected: the real upstream is
+  `anomalyco/opencode-android` (dev), not the `android/` tree
+  of opencode-mobile. `UPSTREAM.md` and
+  `scripts/upstream-sync.sh` now track three sources: iOS
+  shell from opencode-mobile, Android shell from
+  opencode-android, engine from opencode releases.
+- First Android sync: our fork base identified as upstream
+  `1ad20d72d` (17 local files differ outside protected
+  paths). Upstream moved 29 commits / 565 files since the
+  base. The 3-way merge applied cleanly except 2 conflicts,
+  both resolved by hand: `OpenCodeApplication.kt` (kept the
+  WebView whole-document draw call, took upstream's
+  isolated-process and unlock guards) and
+  `scripts/generate-themes-android.py` (took upstream's
+  header, pointed the default input at this repo's iOS
+  tree). Protected files (engine package, AgentBrowser
+  bridge, fetch-engine.sh, build.gradle.kts) untouched.
+  Synced to `15101d93a`.
+- Engine 2.3.0 → 2.5.0, adopted after verification
+  (standing authorization: updates auto-adopt once
+  verified). Serve smoke against the real 2.5.0 binary
+  under qemu: listening with our launch env and
+  `service.json` auth; `/api/info`, `/api/model`,
+  `/api/session` create + get, `/api/session/:id/form`,
+  `/api/fs/list`, `/api/experimental/fs/write` (query path
+  + octet-stream, as the app sends it), `/api/event`,
+  `/api/experimental/voice/models`, `/api/shell`, `/api/agent`,
+  `/api/command`, `/api/config`, `/api/project`,
+  `/api/provider`, `/api/skill`, `/api/mcp`, `/api/location`,
+  `/api/integration` all 200; `OPENCODE_CONFIG_CONTENT`
+  accepted. No route or config incompatibility found.
+- iOS: tool bundle v4 (OpenCode 2.5.0, Node 22.23.5,
+  socat 1.8.0.3): `tools.tar.xz` 130,014,216 bytes,
+  SHA-256 `8a899dc3…`. Boot script t9 (t8 + v4 pins):
+  36,166 bytes, SHA-256 `d6e0e1ce…`. Fixture green: five
+  consecutive fresh boots, warm-boot 102 ms fixture time,
+  socat VSOCK proof on the packed bundle, packed binary
+  reports `opencode v2.5.0`. Release `t9` published,
+  digests verified. `OCToolsInstall` pins and CI greps
+  moved to t9.
+- Android: engine archive rebuilt from the 2.5.0 binary
+  in the existing layout (glibc libs, patched loader,
+  libsigsys_trap, rg, CA bundle unchanged; the old asset
+  carried 2.0.20). Qemu smoke: `--version` 2.5.0, serve
+  listening on 41298, `/api/info` and `/api/model` 200.
+  Published as `android-engine-v2.5.0`
+  (`opencode-engine-aarch64.tar.gz`, 135,894,564 bytes,
+  SHA-256 `b1a74115…`); `fetch-engine.sh` defaults moved.
+- Standing authorization recorded in AGENTS.md Shipping
+  and UPSTREAM.md: shell syncs and engine updates proceed
+  without approval prompts; only unverifiable updates or
+  conflicts file issues. Issue #1 closed by this adoption.
+
+Device test owed: iOS warm launch (engine 2.5.0 line in
+the log, TIMING total <6 s), one chat reply, screen
+off/on recovery; Android first launch on 2.5.0 engine,
+one message, one browser tool call.

@@ -275,13 +275,20 @@ runs its calls under `NetworkRetry.$policy.withValue(.once)`. What the person se
 ## Shipping
 
 - **Upstream sync (standing rule):** before every release, sync the upstream
-  sources (anomalyco/opencode-mobile dev for both shells; engine pin checked
+  sources (anomalyco/opencode-mobile dev for the iOS shell,
+  anomalyco/opencode-android dev for the Android shell; engine pin checked
   against anomalyco/opencode releases). Releases never ship stale upstream
   code silently: the workflow's sync job merges clean upstream changes,
   keeps our files on conflict in `OpenCode/Engine/`, `.github/`, `README.md`,
   `OFFICIAL-SHELL.md`, `UPSTREAM.md`, `AGENTS.md`, and files an issue listing
   the conflicted files when a merge cannot land cleanly. State lives in
   `UPSTREAM.md`; mechanics in `scripts/upstream-sync.sh`.
+- **Updates are auto-adopted (standing authorization, 2026-12-09):** upstream
+  shell syncs and engine updates proceed without asking. An engine update
+  ships once verified: rebuild the tool bundle, publish the boot script,
+  update the pins, run the fixture and the serve smoke; green means adopt.
+  Only an update that cannot be verified, or a sync conflict, stops for an
+  issue. Routine updates never wait for an approval prompt.
 - Agent PR Flow (Kit's global rules, `~/.dotfiles/docs/opencode-studio-host.md`): gate on
   unit tests, build and lint, not on known-red or quarantined UI legs (say so); one
   different-model review before the first push; wait with `skulk`, never poll GitHub.

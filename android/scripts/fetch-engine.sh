@@ -7,9 +7,9 @@ ASSETS_DIR="$ROOT_DIR/app/src/main/assets"
 ENGINE_DIR="$ASSETS_DIR/engine"
 
 REPO="${OPENCODE_ENGINE_REPO:-spyboi-dev/OpenCodeNext}"
-TAG="${OPENCODE_ENGINE_TAG:-android-engine-v0.1.0}"
+TAG="${OPENCODE_ENGINE_TAG:-android-engine-v2.5.0}"
 ASSET_NAME="opencode-engine-aarch64.tar.gz"
-EXPECTED_SHA256="a30ed786fdacce076e9af693c66c46c9bfc09be9a9d39bd303d8379cd4cc6c8d"
+EXPECTED_SHA256="b1a7411511315d47a82b124122e91ce852d970f21f34486f0edc5302590311aa"
 URL="${OPENCODE_ENGINE_URL:-https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME}"
 
 if [[ -f "$ENGINE_DIR/opencode" && -f "$ENGINE_DIR/lib/ld-linux-aarch64.so.1" ]]; then

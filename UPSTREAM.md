@@ -1,19 +1,32 @@
 # Upstream sync
 
-OpenCodeNext tracks two upstream sources. The workflow sync job
+OpenCodeNext tracks three upstream sources. The workflow sync job
 compares this file against upstream before every build and updates
 it in the sync commit.
 
 | Source | Upstream | Branch / pin | Synced |
 | --- | --- | --- | --- |
-| App shells (iOS + Android) | anomalyco/opencode-mobile | dev @ 246428c2d11069ddac184e84a2802cf412f9e89d | 2026-12-09 |
-| Engine | anomalyco/opencode | 2.3.0 (a6b15d33daf6ab7d35569f6d711fdb630b9f04e7) | 2026-12-09 |
+| iOS shell | anomalyco/opencode-mobile | ios dev @ 246428c2d11069ddac184e84a2802cf412f9e89d | 2026-12-09 |
+| Android shell | anomalyco/opencode-android | android dev @ 15101d93afedc2bcb3621fa75a42e9985fd4837c | 2026-12-09 |
+| Engine | anomalyco/opencode | 2.5.0 (v2.5.0) | 2026-12-09 |
 
-Mapping: upstream `ios/` lands at the repo root, upstream
-`android/` lands in `android/`. Our files win conflicts:
-`OpenCode/Engine/`, `.github/`, `README.md`, `OFFICIAL-SHELL.md`,
-`UPSTREAM.md`, `AGENTS.md`. A conflict anywhere else stops the
-sync and files an issue; the release proceeds on current code.
+Mapping: upstream `ios/` lands at the repo root; the
+opencode-android tree lands in `android/`. Our files win
+conflicts: `OpenCode/Engine/`, `.github/`, `README.md`,
+`OFFICIAL-SHELL.md`, `UPSTREAM.md`, `AGENTS.md`, and on Android
+`android/app/src/main/kotlin/ai/opencode/app/engine/`, the
+`AgentBrowser*` bridge under `android/feature/media/`,
+`android/scripts/fetch-engine.sh`, and
+`android/app/build.gradle.kts`. A conflict anywhere else stops
+that shell's sync and files an issue; the release proceeds on
+current code.
 
-Engine updates are not automatic: a newer engine release files an
-issue with the bundle-rebuild steps.
+Updates are auto-adopted after verification (standing
+authorization, 2026-12-09): shell syncs merge clean upstream
+changes, and an engine update ships once the rebuilt bundle
+passes the fixture and the serve smoke. Only an update that
+cannot be verified, or a sync conflict, stops for an issue.
+Routine updates never wait for an approval prompt.
+
+Engine assets: iOS tool bundle v4 on boot script release `t9`;
+Android engine archive on release `android-engine-v2.5.0`.
