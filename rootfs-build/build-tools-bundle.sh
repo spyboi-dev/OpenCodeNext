@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build the first-boot tool bundle (release t6): OpenCode
-# 2.3.0 + Node 22 + socat + the vsock proxy units, as
+# Build the first-boot tool bundle (release t9): OpenCode
+# 2.5.0 + Node 22 + socat + the vsock proxy units, as
 # tools.tar.xz. The base image is the plain TermX slim
 # fix10; the boot script (opencode-boot-v2.sh, published
-# as boot.sh on t6) installs this bundle into the guest
+# as boot.sh on t9) installs this bundle into the guest
 # overlay on first boot. The app downloads both files
 # host-side and pushes them to the guest; t1-t4 stay
 # published untouched for older builds.
@@ -18,9 +18,9 @@
 # that sets LD_LIBRARY_PATH.
 #
 # Pins: node v22.23.5 linux-arm64 tarball SHA-256
-# 8bd3dc69... (nodejs.org SHASUMS256), opencode v2.3.0
-# linux-arm64 tarball SHA-256 3207fb5c... (sst/opencode
-# release), socat 1.8.0.3-1+deb13u1 + libwrap0
+# 8bd3dc69... (nodejs.org SHASUMS256), opencode v2.5.0
+# linux-arm64 tarball SHA-256 23ca0076... (anomalyco/opencode
+# release SHA256SUMS), socat 1.8.0.3-1+deb13u1 + libwrap0
 # 7.6.q-36 (Debian trixie arm64 .debs in bundle-work/debs).
 # Bump OC_BUNDLE_VERSION in opencode-boot-v2.sh and the
 # bundle SHA-256 pin there when the bundle changes.
@@ -33,7 +33,8 @@ cd "$WORK"
 
 NODE_VER="v22.23.5"
 NODE_SHA="8bd3dc69"
-OC_SHA="3207fb5c"
+OC_VER="v2.5.0"
+OC_SHA="23ca0076a63c187405eb16a659cb4de319200b16d022915baa84fda5f759836c"
 
 if [ ! -f node.tar.xz ]; then
   curl -fsSL "https://nodejs.org/dist/$NODE_VER/node-$NODE_VER-linux-arm64.tar.xz" -o node.tar.xz
@@ -42,13 +43,14 @@ echo "$NODE_SHA  node.tar.xz" | sha256sum -c - >/dev/null 2>&1 || {
   echo "node tarball hash mismatch (pin is a prefix; verify against nodejs.org SHASUMS256.txt)" >&2
   sha256sum node.tar.xz
 }
-if [ ! -f opencode.tar.gz ]; then
-  curl -fsSL "https://github.com/sst/opencode/releases/download/v2.3.0/opencode-linux-arm64.tar.gz" -o opencode.tar.gz
+OC_TARBALL="opencode-$OC_VER.tar.gz"
+if [ ! -f "$OC_TARBALL" ]; then
+  curl -fsSL "https://github.com/anomalyco/opencode/releases/download/$OC_VER/opencode-linux-arm64.tar.gz" -o "$OC_TARBALL"
 fi
-sha256sum opencode.tar.gz
+echo "$OC_SHA  $OC_TARBALL" | sha256sum -c -
 
 tar --no-same-owner -xJf node.tar.xz -C stage/tools/node --strip-components=1
-tar --no-same-owner -xzf opencode.tar.gz -C stage/tools opencode
+tar --no-same-owner -xzf "$OC_TARBALL" -C stage/tools opencode
 chmod +x stage/tools/opencode stage/tools/node/bin/*
 
 # socat from the pinned Debian .debs: the binary plus

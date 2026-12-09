@@ -95,9 +95,9 @@ OC_TOOLS_DIR="${OC_TOOLS_DIR:-/opt/opencode-tools}"
 OC_BIN_DIR="${OC_BIN_DIR:-/usr/local/bin}"
 OC_SYSTEMD_DIR="${OC_SYSTEMD_DIR:-/etc/systemd/system}"
 OC_TMP_DIR="${OC_TMP_DIR:-/tmp}"
-OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-3}"
-OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2}"
-OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-121922160}"
+OC_BUNDLE_VERSION="${OC_BUNDLE_VERSION:-4}"
+OC_BUNDLE_SHA256="${OC_BUNDLE_SHA256:-8a899dc33295c2b8663dd075f4a40abfd5d54794ee053d6937ca8bf02836cccc}"
+OC_BUNDLE_SIZE="${OC_BUNDLE_SIZE:-130014216}"
 # Guest TCP port the bundle receiver listens on. The app
 # pushes the bundle here through tx-vsock-bridge (vsock
 # 5999 -> this port) when it sees the OC-RECV line.
