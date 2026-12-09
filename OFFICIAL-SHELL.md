@@ -1645,3 +1645,33 @@ and DeepSeek, screen off/on recovery without -3, 2048 MiB
 cap line, return engine.log. Android: install on Android
 13+ ARM64, first launch extracts the 2.5.0 engine and
 opens a session, one message, one browser tool call.
+
+## OpenCodeNext 1.0.1 signed release (2026-12-10)
+
+Supersedes the 1.0.1 asset record above: the earlier APK
+shipped unsigned (release buildType had no signingConfig).
+Head 1c5375a adds the stable release keystore from CI
+secrets and verifies the signature in CI. Unified run
+48381051394: success on attempt 5 after repeated ios
+zero-step cancellations (xcode-27 runner not acquired);
+no code failure. Engine 2.5.0 on both platforms.
+
+Assets (re-downloaded from the release, digests match):
+OpenCode-1.0.1.ipa 60,118,703 bytes SHA-256
+80b5a6b0d31a793a95868a29cc93e5d5f315f790c05896d37d44cc58d6157850;
+OpenCode-1.0.1.apk 208,894,728 bytes SHA-256
+f7aba2458ce0f2ac45cc6fbc2864609bf4471709a39f1c4f5668b178fab9b82b.
+APK signature verified locally with apksigner: v2 scheme,
+signer CN=OpenCodeNext, OU=Spyboy, O=Spyboy, C=IN,
+certificate SHA-256
+8be8d3e5feabad89716fe7e2983d412e36ea174e613e3b59451c49be8cc88787.
+Release:
+https://github.com/spyboi-dev/OpenCodeNext/releases/tag/v1.0.1
+
+Device test owed: iOS warm launch (engine 2.5.0 in log,
+TIMING total <6 s, no -1), one chat reply on Big Pickle
+and DeepSeek, screen off/on recovery without -3, 2048 MiB
+cap line, return engine.log. Android: install the signed
+APK on Android 13+ ARM64, first launch extracts the 2.5.0
+engine and opens a session, one message, one browser tool
+call.
