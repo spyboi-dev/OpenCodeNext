@@ -654,7 +654,7 @@ main() {
   # as a dropped connection. Generous chunk/header windows
   # for the built-in provider route; TCP keepalives below
   # keep the NAT mapping warm meanwhile.
-  export OPENCODE_CONFIG_CONTENT='{"update":"disable","share":"disabled","formatter":false,"lsp":false,"warming":false,"providers":{"opencode":{"settings":{"chunkTimeout":300000,"headerTimeout":120000,"timeout":600000}}},"watcher":{"ignore":["node_modules",".git","dist","build","target",".next",".cache","__pycache__",".venv","venv"]}}'
+  export OPENCODE_CONFIG_CONTENT='{"update":"disable","share":"disabled","formatter":false,"lsp":false,"warming":false,"providers":{"opencode":{"settings":{"chunkTimeout":300000,"headerTimeout":120000,"timeout":600000}}},"watcher":{"ignore":["node_modules",".git","dist","build","target",".next",".cache","__pycache__",".venv","venv",".local",".config","tmp",".npm",".bun"]}}'
   if [ "$(sysctl -n net.ipv4.tcp_keepalive_time 2>/dev/null)" != "60" ]; then
     sudo sysctl -w net.ipv4.tcp_keepalive_time=60 net.ipv4.tcp_keepalive_intvl=15 net.ipv4.tcp_keepalive_probes=4 >/dev/null 2>&1 || true
   fi
@@ -678,24 +678,81 @@ main() {
 
   # Serve runs as root from the termx home directory: full
   # file access for the agent, projects still under
-  # /home/termx. sudo strips the environment, so every
-  # tuning variable is passed explicitly. Hostname
-  # 127.0.0.1: every consumer (vsock bridge, TUI, the curl
-  # loop below) reaches the server on loopback.
+  # /home/termx. Hostname 127.0.0.1: every consumer (vsock
+  # bridge, TUI, the curl loop below) reaches the server on
+  # loopback.
+  #
+  # Serve launches through a systemd unit (t8): the unit is
+  # enabled, so systemd starts serve during guest boot,
+  # before the console login this script runs from — serve
+  # init overlaps the boot instead of starting after it
+  # (serve-launch to listening measured 5038 ms on device,
+  # 2026-12-09). The script keeps the unit and its env file
+  # current, starts or restarts the unit when needed, and
+  # falls back to the direct launch only if the unit path
+  # fails. Restart=on-failure also relaunches a serve that
+  # dies mid-session without a guest restart.
   cd "$OC_HOME" || { echo "ERROR [server] cannot enter $OC_HOME"; return 1; }
-  # A Try Again after a failed boot re-runs this script on
-  # a guest whose earlier serve may still hold port 4096;
-  # stop it first so the launch below is the only serve.
-  # A warm boot has no earlier serve, so the pkill and its
-  # wait run only when one actually exists.
-  if pgrep -f 'opencode serve' >/dev/null 2>&1; then
-    sudo pkill -f 'opencode serve' 2>/dev/null || true
-    for i in $(seq 20); do
-      pgrep -f 'opencode serve' >/dev/null 2>&1 || break
-      sleep 0.1
-    done
+  OC_SERVE_ENV="$OC_ROOT_HOME/.config/opencode/serve.env"
+  OC_SERVE_UNIT="$OC_SYSTEMD_DIR/opencode-serve.service"
+  OC_SERVE_CHANGED=0
+  OC_SERVE_ENV_CONTENT=$(printf 'HOME=%q\nOPENCODE_SERVER_PASSWORD=%q\nOPENCODE_DISABLE_AUTOUPDATE=1\nOPENCODE_DISABLE_MODELS_FETCH=1\nOPENCODE_CONFIG_CONTENT=%q\n' "$OC_ROOT_HOME" "$OPENCODE_SERVER_PASSWORD" "$OPENCODE_CONFIG_CONTENT")
+  if ! printf '%s\n' "$OC_SERVE_ENV_CONTENT" | sudo cmp -s - "$OC_SERVE_ENV" 2>/dev/null; then
+    printf '%s\n' "$OC_SERVE_ENV_CONTENT" | sudo tee "$OC_SERVE_ENV" >/dev/null || { echo "ERROR [server] Couldn't write the server environment"; return 1; }
+    sudo chmod 600 "$OC_SERVE_ENV" || { echo "ERROR [server] Couldn't protect the server environment"; return 1; }
+    OC_SERVE_CHANGED=1
   fi
-  nohup sudo env HOME="$OC_ROOT_HOME" OPENCODE_SERVER_PASSWORD="$OPENCODE_SERVER_PASSWORD" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_CONFIG_CONTENT="$OPENCODE_CONFIG_CONTENT" opencode serve --service --port 4096 --hostname 127.0.0.1 >"$OC_SERVE_LOG" 2>&1 &
+  OC_SERVE_UNIT_CONTENT=$(cat <<EOF
+[Unit]
+Description=OpenCode server
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=$OC_HOME
+ExecStart=/bin/sh -c 'set -a; . $OC_SERVE_ENV; exec $OC_TOOLS_DIR/opencode serve --service --port 4096 --hostname 127.0.0.1'
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:$OC_SERVE_LOG
+StandardError=append:$OC_SERVE_LOG
+
+[Install]
+WantedBy=multi-user.target
+EOF
+)
+  if ! printf '%s\n' "$OC_SERVE_UNIT_CONTENT" | sudo cmp -s - "$OC_SERVE_UNIT" 2>/dev/null; then
+    printf '%s\n' "$OC_SERVE_UNIT_CONTENT" | sudo tee "$OC_SERVE_UNIT" >/dev/null || { echo "ERROR [server] Couldn't write the server unit"; return 1; }
+    sudo systemctl daemon-reload >/dev/null 2>&1 || true
+    OC_SERVE_CHANGED=1
+  fi
+  sudo systemctl enable opencode-serve.service >/dev/null 2>&1 || true
+  OC_SERVE_VIA_UNIT=0
+  if sudo systemctl is-active --quiet opencode-serve.service 2>/dev/null; then
+    if [ "$OC_SERVE_CHANGED" = "1" ]; then
+      echo "serve unit config changed; restarting serve"
+      sudo systemctl restart opencode-serve.service >/dev/null 2>&1 && OC_SERVE_VIA_UNIT=1
+    else
+      echo "serve already running (systemd unit, started at guest boot)"
+      OC_SERVE_VIA_UNIT=1
+    fi
+  else
+    # A serve from an earlier direct launch (pre-t8 boot or
+    # a fallback run) may still hold port 4096; stop it so
+    # the unit's serve is the only one.
+    if pgrep -f 'opencode serve' >/dev/null 2>&1; then
+      sudo pkill -f 'opencode serve' 2>/dev/null || true
+      for i in $(seq 20); do
+        pgrep -f 'opencode serve' >/dev/null 2>&1 || break
+        sleep 0.1
+      done
+    fi
+    sudo systemctl start opencode-serve.service >/dev/null 2>&1 && OC_SERVE_VIA_UNIT=1
+  fi
+  if [ "$OC_SERVE_VIA_UNIT" != "1" ]; then
+    echo "serve unit did not start; launching serve directly"
+    nohup sudo env HOME="$OC_ROOT_HOME" OPENCODE_SERVER_PASSWORD="$OPENCODE_SERVER_PASSWORD" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_CONFIG_CONTENT="$OPENCODE_CONFIG_CONTENT" opencode serve --service --port 4096 --hostname 127.0.0.1 >"$OC_SERVE_LOG" 2>&1 &
+  fi
 
   # The curl wait loop proves the server answers in the
   # guest; the "server listening" echo is the marker the

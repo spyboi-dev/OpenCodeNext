@@ -113,6 +113,28 @@ EOF
 cat > "$FIX/bin/systemctl" <<'EOF'
 #!/bin/bash
 echo "systemctl $*" >> "$OC_STUB_LOG"
+# Serve-unit state machine: start/restart runs the unit's
+# ExecStart (the fixture serve stub logs and exits, like a
+# serve that came up), is-active answers from the state file.
+STATE="$OC_SYSTEMD_DIR/.serve-active"
+case "$1" in
+  is-active)
+    [ -f "$STATE" ] && exit 0 || exit 3
+    ;;
+  start|restart)
+    if [ "$2" = "opencode-serve.service" ]; then
+      EXEC_LINE=$(grep '^ExecStart=' "$OC_SYSTEMD_DIR/opencode-serve.service" | head -1 | cut -d= -f2-)
+      [ -n "$EXEC_LINE" ] || exit 1
+      eval "$EXEC_LINE" >> "$OC_SERVE_LOG" 2>&1
+      touch "$STATE"
+    fi
+    exit 0
+    ;;
+  stop)
+    rm -f "$STATE"
+    exit 0
+    ;;
+esac
 exit 0
 EOF
 cat > "$FIX/bin/ss" <<'EOF'
@@ -303,6 +325,15 @@ grep -q "playwright-core" "$FIX/root/.config/opencode/AGENTS.md" || fail "AGENTS
 grep -q "PROGRESS 90 Starting server" "$OUT" || fail "progress 90 missing"
 grep -q "^server listening$" "$OUT" || fail "server listening marker missing"
 grep -q "opencode serve --service --port 4096 --hostname 127.0.0.1" "$OC_STUB_LOG" || fail "serve command not assembled"
+# Serve launches through the systemd unit (t8): unit + env
+# file written, unit enabled and started, env file private.
+[ -f "$FIX/systemd/opencode-serve.service" ] || fail "serve unit not installed"
+grep -q "Restart=on-failure" "$FIX/systemd/opencode-serve.service" || fail "serve unit lacks restart policy"
+grep -q "WantedBy=multi-user.target" "$FIX/systemd/opencode-serve.service" || fail "serve unit not boot-enabled"
+[ -f "$FIX/root/.config/opencode/serve.env" ] || fail "serve env file missing"
+[ "$(stat -c %a "$FIX/root/.config/opencode/serve.env")" = "600" ] || fail "serve env file not private"
+grep -q "systemctl enable opencode-serve.service" "$OC_STUB_LOG" || fail "serve unit not enabled"
+grep -q "systemctl start opencode-serve.service" "$OC_STUB_LOG" || fail "serve unit not started"
 # Extras install behind serve: the marker lands and the
 # boot log carries the network verdict + diagnostics.
 wait_extras || fail "apt extras never reported"
@@ -328,6 +359,13 @@ if grep -q "OC-RECV" "$OUT"; then fail "warm boot requested a bundle push"; fi
 if grep -q "Extracting tools" "$OUT"; then fail "warm boot re-extracted the bundle"; fi
 grep -q "socat: WITH_VSOCK 1 · VSOCK-LISTEN present (cached proof" "$OUT" || fail "warm boot did not use the cached socat proof"
 grep -q "TIMING stage=listening " "$OUT" || fail "warm boot TIMING lines missing"
+# Warm-boot timing assertion: the script's own TIMING total
+# (not fixture wall time) stays under 6 s, and the listening
+# stage carries a measured delta.
+WARM_TOTAL_MS=$(grep -o "TIMING stage=total elapsed=[0-9]*ms" "$OUT" | tail -1 | grep -o "[0-9]*")
+[ -n "$WARM_TOTAL_MS" ] || fail "warm boot TIMING total missing"
+[ "$WARM_TOTAL_MS" -lt 6000 ] || fail "warm boot script total ${WARM_TOTAL_MS}ms (target under 6000ms)"
+grep -q "serve already running (systemd unit" "$OUT" || fail "warm boot did not reuse the boot-started serve"
 grep -q "Tools already installed (bundle v3)" "$OUT" || fail "second run did not skip tool install"
 grep -q "DNS: resolv.conf already the resolved stub" "$OUT" || fail "second run DNS fix not idempotent"
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "second run did not repair the npm link"
@@ -473,6 +511,17 @@ grep -q "OC-BOOTSTRAP-START" "$OUT" || fail "start marker missing on tee-broken 
 grep -q "ERROR " "$OUT" || fail "tee-broken boot printed no ERROR"
 [ -f "$FIX/boot.log" ] || fail "boot log missing on tee-broken boot"
 rm -f "$FIX/bin/tee"
+
+# Case 8b: serve killed in-guest (the screen-off/on
+# recovery case): the boot script relaunches serve through
+# the unit without any guest restart — the unit starts
+# again and listening is reached.
+rm -f "$FIX/systemd/.serve-active"
+: > "$OC_STUB_LOG"
+run_boot
+grep -q "systemctl start opencode-serve.service" "$OC_STUB_LOG" || fail "serve-killed boot did not relaunch serve via unit"
+grep -q "^server listening$" "$OUT" || fail "serve-killed boot did not reach listening"
+grep -q "opencode serve --service --port 4096" "$OC_STUB_LOG" || fail "serve-killed boot serve command missing"
 
 # Case 9: five consecutive fresh boots (fresh tools,
 # homes, and DNS config each time) all reach listening
