@@ -496,6 +496,8 @@ jobs:
 
   release:
     needs: [version, ios, android]
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-latest
