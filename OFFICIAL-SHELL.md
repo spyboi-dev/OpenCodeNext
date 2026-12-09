@@ -1622,3 +1622,26 @@ Device test owed: iOS warm launch (engine 2.5.0 line in
 the log, TIMING total <6 s), one chat reply, screen
 off/on recovery; Android first launch on 2.5.0 engine,
 one message, one browser tool call.
+
+## OpenCodeNext 1.0.1 (2026-12-09)
+
+Unified iOS+Android release with engine 2.5.0. CI run
+48267179447 (head 3837b58): success on attempt 7 after
+repeated ios zero-step cancellations (xcode-27 runner not
+acquired); no code failure. Head carries the Android
+upstream remap to anomalyco/opencode-android, engine
+2.5.0 adoption, iOS bundle v4/t9, Android engine v2.5.0.
+
+Assets: OpenCode-1.0.1.ipa 60,118,679 bytes SHA-256
+0df9d399212601f1a6b2a5014d22c9503144543e6c52c9436b9724e78ab0d873;
+OpenCode-1.0.1.apk 208,878,344 bytes SHA-256
+7ccbf2bd268d90e9a80a71b49c218a2191518c61507b0362a67f449aa70e623b.
+Release:
+https://github.com/spyboi-dev/OpenCodeNext/releases/tag/v1.0.1
+
+Device test owed: iOS warm launch (engine 2.5.0 in log,
+TIMING total <6 s, no -1), one chat reply on Big Pickle
+and DeepSeek, screen off/on recovery without -3, 2048 MiB
+cap line, return engine.log. Android: install on Android
+13+ ARM64, first launch extracts the 2.5.0 engine and
+opens a session, one message, one browser tool call.
