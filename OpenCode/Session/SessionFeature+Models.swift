@@ -45,44 +45,12 @@ extension SessionFeature {
       return .send(.agentsRequested)
 
     case let .modelsResponse(.success(catalog)):
+      applyCatalog(catalog, &state)
+      // Persist for the next cold start: the cached catalogue
+      // seeds the composer instantly while the live read runs.
       let serverID = state.server.persistenceID
-      var names = state.modelDisplayNamesByServer[serverID] ?? ModelDisplayNames()
-      names.remember(catalog.models)
-      if !names.entries.isEmpty, state.modelDisplayNamesByServer[serverID] != names {
-        state.$modelDisplayNamesByServer.withLock { $0[serverID] = names }
-      }
-      // Every write here redraws whatever reads it, the open picker and the
-      // composer's chip included, and the refetch lands while the picker is
-      // still opening: an unchanged catalogue writes nothing.
-      if state.isLoadingModels { state.isLoadingModels = false }
-      if state.modelsLoadError != nil { state.modelsLoadError = nil }
-      // A momentarily empty answer never replaces a list already shown.
-      if !catalog.models.isEmpty || state.models.isEmpty, state.models != catalog.models {
-        state.models = catalog.models
-      }
-      // A pick whose provider or model went away (often one saved before a
-      // relaunch) falls back to the session's model rather than fail the send.
-      if let pending = state.pendingModel, !state.models.isEmpty, !Self.catalog(state.models, offers: pending) {
-        state.pendingModel = nil
-        state.currentModel = state.session?.model ?? catalog.defaultModel?.ref
-      }
-      // A draft starts on the configured model, else the last one picked,
-      // else its last session's, at the level last picked for it; until the
-      // catalog lands it has none, and a send leaves the choice to the
-      // server. Until a pick replaces it, each later read chooses again: a
-      // cold server's first list can lack the providers that offer it.
-      if state.session == nil {
-        let choosesAgain = state.currentModel == nil
-          || (state.currentModel == state.automaticModel && !catalog.models.isEmpty)
-        if choosesAgain {
-          let model = catalog.newSessionModel(
-            levels: state.modelVariants, recents: state.recentModelIDs, lastSession: state.lastSessionModel
-          )
-          if state.currentModel != model { state.currentModel = model }
-          if state.automaticModel != model { state.automaticModel = model }
-        }
-      } else if state.currentModel == nil {
-        state.currentModel = catalog.defaultModel?.ref
+      if state.modelCatalogByServer[serverID] != catalog {
+        state.$modelCatalogByServer.withLock { $0[serverID] = catalog }
       }
       return .none
 
@@ -519,10 +487,60 @@ extension SessionFeature {
     }
   }
 
+  /// Applies a catalogue (live or cached) to the state: display
+  /// names, the model list, and the draft/session default pick.
+  func applyCatalog(_ catalog: OpenCodeModelCatalog, _ state: inout State) {
+    let serverID = state.server.persistenceID
+    var names = state.modelDisplayNamesByServer[serverID] ?? ModelDisplayNames()
+    names.remember(catalog.models)
+    if !names.entries.isEmpty, state.modelDisplayNamesByServer[serverID] != names {
+      state.$modelDisplayNamesByServer.withLock { $0[serverID] = names }
+    }
+    // Every write here redraws whatever reads it, the open picker and the
+    // composer's chip included, and the refetch lands while the picker is
+    // still opening: an unchanged catalogue writes nothing.
+    if state.isLoadingModels { state.isLoadingModels = false }
+    if state.modelsLoadError != nil { state.modelsLoadError = nil }
+    // A momentarily empty answer never replaces a list already shown.
+    if !catalog.models.isEmpty || state.models.isEmpty, state.models != catalog.models {
+      state.models = catalog.models
+    }
+    // A pick whose provider or model went away (often one saved before a
+    // relaunch) falls back to the session's model rather than fail the send.
+    if let pending = state.pendingModel, !state.models.isEmpty, !Self.catalog(state.models, offers: pending) {
+      state.pendingModel = nil
+      state.currentModel = state.session?.model ?? catalog.defaultModel?.ref
+    }
+    // A draft starts on the configured model, else the last one picked,
+    // else its last session's, at the level last picked for it; until the
+    // catalog lands it has none, and a send leaves the choice to the
+    // server. Until a pick replaces it, each later read chooses again: a
+    // cold server's first list can lack the providers that offer it.
+    if state.session == nil {
+      let choosesAgain = state.currentModel == nil
+        || (state.currentModel == state.automaticModel && !catalog.models.isEmpty)
+      if choosesAgain {
+        let model = catalog.newSessionModel(
+          levels: state.modelVariants, recents: state.recentModelIDs, lastSession: state.lastSessionModel
+        )
+        if state.currentModel != model { state.currentModel = model }
+        if state.automaticModel != model { state.automaticModel = model }
+      }
+    } else if state.currentModel == nil {
+      state.currentModel = catalog.defaultModel?.ref
+    }
+  }
+
   /// Loads the model catalog once per session view — needed up front so the
   /// composer can show the model's display name instead of its raw ID.
+  /// The last live catalogue seeds the state instantly; the live
+  /// read still runs behind it and replaces it when it lands.
   func loadModelsIfNeeded(_ state: inout State) -> Effect<Action> {
     guard state.models.isEmpty, !state.isLoadingModels else { return .none }
+    if let cached = state.modelCatalogByServer[state.server.persistenceID], !cached.models.isEmpty {
+      applyCatalog(cached, &state)
+      return fetchModels(state)
+    }
     return reloadModels(&state)
   }
 

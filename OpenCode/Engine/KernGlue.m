@@ -188,6 +188,16 @@ static uint32_t OCComputeGuestMemoryMiB(uint64_t engineBytes,
     uint64_t guestMiB = total > committed ? (total - committed) >> 20 : 0;
     guestMiB = (guestMiB / 64) * 64;
     if (guestMiB > ceilingMiB) guestMiB = ceilingMiB;
+    // Workload cap: serve RSS is ~277 MB and the tool bundle is
+    // small, so guest RAM past 2 GiB buys nothing and costs
+    // footprint — the 3264 MiB sizing was jetsam-killed 13 s
+    // after a successful listening (device log 2026-12-09).
+    // The budget arithmetic stays the upper bound below the
+    // cap; the cap only trims the excess.
+    if (guestMiB > 2048) {
+        [[OCEngine shared] appendEngineLogSync:[NSString stringWithFormat:@"Guest RAM: capped at 2048 MiB (budget arithmetic gave %llu MiB; serve RSS ~277 MB)", (unsigned long long)guestMiB]];
+        guestMiB = 2048;
+    }
     uint32_t capMiB = OCAddressSpaceGuestMemoryCapMiB();
     if (capMiB != UINT32_MAX) {
         if (capMiB == 0) {
@@ -373,6 +383,18 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
     // instead of a -3 retry loop.
     _Atomic(NSInteger) _lastRunEndKind;
     _Atomic(BOOL) _processSpent;
+    // YES when the in-flight stop had to issue request_stop: a
+    // host stop spends the runtime even when run() then returns
+    // 0 (device log 2026-12-09: request_stop, run() 0, next
+    // run() -3), so the run-end classification must not read
+    // that 0 as a clean guest power-off.
+    _Atomic(BOOL) _stopUsedRequestStop;
+    // Generation of the last run whose end classifyRunEnd has
+    // processed on the lifecycle queue. A boot waits for the
+    // previous run's classification, not just its thread exit,
+    // so prepareAndLaunchRun never races the previous run's
+    // teardown bookkeeping.
+    NSUInteger _classifiedGeneration;
     // Guest memory for the next boot: device-decided at each
     // boot (OCComputeGuestMemoryMiB), stepped down after a
     // memory refusal (the runtime's guidance: lower the size
@@ -790,6 +812,30 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
 }
 
 - (void)bootOnLifecycleQueue {
+    [self bootOnLifecycleQueueAttempt:0];
+}
+
+- (void)bootOnLifecycleQueueAttempt:(NSUInteger)attempt {
+    // The previous run's end classification is dispatched to
+    // this same serial queue by the run thread, so it can sit
+    // behind this boot block (stop block, boot block, classify
+    // block). Booting before the classification runs races the
+    // previous run's teardown: prepareAndLaunchRun would read
+    // _processSpent and the session record before they settle.
+    // Re-queue behind the classification instead; bounded so a
+    // lost classification fails by name rather than looping.
+    if (_runGeneration > _classifiedGeneration) {
+        if (attempt >= 50) {
+            [self finishBootWithSuccess:NO error:GlueError(10, @"The previous guest run did not finish stopping")];
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(_lifecycleQueue, ^{
+            typeof(self) strongSelf = weakSelf;
+            if (strongSelf) [strongSelf bootOnLifecycleQueueAttempt:attempt + 1];
+        });
+        return;
+    }
     // A spent process cannot run another guest: only a clean
     // guest power-off releases the runtime, and every run()
     // after a host stop or failure returns
@@ -1051,7 +1097,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
         // it: only a clean power-off (result 0) releases the
         // runtime for another in-process run. A memory
         // refusal started nothing, so it spends nothing.
-        if (result == 0) {
+        if (result == 0 && !strongSelf->_stopUsedRequestStop) {
             strongSelf->_lastRunEndKind = 1;
         } else if (result == KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED) {
             strongSelf->_lastRunEndKind = 3;
@@ -1089,9 +1135,14 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
 // a memory refusal allows (lowered guest size). A run failure
 // spends the process, so it never retries.
 - (void)classifyRunEnd:(int)result generation:(NSUInteger)generation reachedLogin:(BOOL)reachedLogin {
+    _classifiedGeneration = generation;
     BOOL isPendingBoot = (_booting && generation == _pendingBootGeneration);
     if (result == 0) {
-        [[OCEngine shared] appendEngineLogSync:@"Guest powered off"];
+        // request_stop can also return 0 while the runtime is
+        // spent; only a guest power-off releases the process.
+        [[OCEngine shared] appendEngineLogSync:_stopUsedRequestStop
+            ? @"Guest run ended after request_stop (process spent)"
+            : @"Guest powered off"];
         if (isPendingBoot) [self finishBootWithSuccess:NO error:GlueError(4, @"Guest powered off")];
         return;
     }
@@ -1475,11 +1526,17 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
 
 - (void)stopGuest {
     // Mark the stop synchronously so a boot requested right after
-    // sees the guest as not booted and queues behind the stop on
-    // the lifecycle queue instead of racing it.
+    // queues behind the stop on the lifecycle queue instead of
+    // racing it (bootWithCompletion's fast path already requires
+    // !_stopping). _booted stays set until the run thread clears
+    // it: the stop block below reads it to choose the clean
+    // power-off path, and clearing it here made that check
+    // always false, so every stop fell back to request_stop and
+    // spent the process (device log 2026-12-09: screen off/on,
+    // request_stop, next run -3).
     _hostRequestedStop = YES;
-    _booted = NO;
     _stopping = YES;
+    _stopUsedRequestStop = NO;
     __weak typeof(self) weakSelf = self;
     dispatch_async(_lifecycleQueue, ^{
         typeof(self) strongSelf = weakSelf;
@@ -1523,6 +1580,7 @@ static NSString *OCGuestSuspensionWord(uint32_t suspension) {
                 }
             }
             if (!exited && strongSelf->_running) {
+                strongSelf->_stopUsedRequestStop = YES;
                 if (strongSelf->_api->request_stop) strongSelf->_api->request_stop();
                 [[OCEngine shared] appendEngineLogSync:@"Stop: request_stop issued — waiting for the run thread to exit"];
                 exited = [strongSelf waitForRunThreadExitWithTimeout:10 label:@"Stop"];

@@ -70,7 +70,7 @@ nonisolated struct OpenCodeModelRef: Hashable, Codable, Sendable {
   func sameModel(as other: OpenCodeModelRef) -> Bool { id == other.id && providerID == other.providerID }
 }
 
-nonisolated struct OpenCodeModel: Equatable, Identifiable, Sendable {
+nonisolated struct OpenCodeModel: Equatable, Codable, Identifiable, Sendable {
   var modelID: String
   var providerID: String
   var name: String
@@ -230,7 +230,7 @@ nonisolated enum ModelVariant {
   }
 }
 
-nonisolated struct OpenCodeModelCatalog: Equatable, Sendable {
+nonisolated struct OpenCodeModelCatalog: Equatable, Codable, Sendable {
   var models: [OpenCodeModel]
   /// `GET /api/model/default`: the configured `model`, else the server's
   /// newest available model.

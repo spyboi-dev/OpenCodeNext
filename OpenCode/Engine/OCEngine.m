@@ -101,6 +101,7 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // YES once the post-serve tuning script (socat swap, app.py,
 // PERF probes) was delivered for this serve attempt.
 @property (nonatomic, assign) BOOL postServeBootstrapSent;
+@property (nonatomic, assign) BOOL diagnosticsBootstrapSent;
 // YES once the guest console printed "server listening" (the
 // bootstrap's curl probe to /api/info succeeded in the guest).
 @property (nonatomic, assign) BOOL serverListening;
@@ -126,6 +127,12 @@ static NSString *const kGuestImageInstalled = @"oc.guestImageInstalled";
 // and bridge rebind wait until the boot reaches Running (or
 // fails on its own) instead of stopping a boot in flight.
 @property (nonatomic, assign) BOOL foregroundProbeDeferred;
+// Console liveness probe (foreground/health recovery): the
+// nonce typed into the guest console and whether its echo
+// came back. A live console means serve can be relaunched
+// in-guest; only a silent console justifies a guest restart.
+@property (nonatomic, strong, nullable) NSString *consoleProbeNonce;
+@property (nonatomic, assign) BOOL consoleProbeSeen;
 @property (nonatomic, assign) BOOL lastProbeOK;
 @property (nonatomic, assign) BOOL serverProbeEverOK;
 @property (nonatomic, strong, nullable) NSString *lastProbeError;
@@ -1119,6 +1126,9 @@ static NSString *OCEngineStripANSI(NSString *line) {
     // cleaned line or they never match.
     NSString *clean = [OCEngineStripANSI(line) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!clean.length) return;
+    if (self.consoleProbeNonce && [clean containsString:self.consoleProbeNonce]) {
+        self.consoleProbeSeen = YES;
+    }
     if ([clean containsString:@"termx@iphone"]) {
         // The shell prompt prefixes every echoed command line,
         // and the bare prompt itself is caught on the raw text
@@ -1716,8 +1726,13 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.serverListening = NO;
     self.serveLaunchReported = NO;
     self.scriptStaleHandled = NO;
-    self.bootStartedAt = nil;
-    self.guestUpAt = nil;
+    // bootStartedAt/guestUpAt survive into the serve launch:
+    // the boot path set them, and the host TIMING line reads
+    // them at first healthy probe. Clearing them here emitted
+    // total=-1ms guest-boot=-1ms on every auto-start (device
+    // log 2026-12-09). A serve relaunch on a live guest keeps
+    // the original boot marks; startEngine stamps a fresh
+    // bootStartedAt for a fresh boot.
     self.phase1SentAt = nil;
     self.scriptStartAt = nil;
     self.listeningAt = nil;
@@ -1742,6 +1757,7 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.phase1Complete = NO;
     self.serveRecoverySent = NO;
     self.postServeBootstrapSent = NO;
+    self.diagnosticsBootstrapSent = NO;
     self.toolsPushStarted = [NSMutableSet set];
     self.pushActiveName = nil;
     self.pushLastByteAt = nil;
@@ -2236,11 +2252,44 @@ static NSString *OCEngineStripANSI(NSString *line) {
 // on the first healthy probe: whichever fires first sends it,
 // the others are no-ops. Main queue only, so the check-and-set
 // cannot race.
+//
+// Deferral: the post-serve and diagnostics bootstraps write
+// files through the server and run guest work while serve is
+// still burning its first-minute CPU on provider init
+// (167% in the 2026-12-09 log, model-list 14.3 s). They fire
+// when warm-up completes, never inside the first 15 s after
+// listening, and no later than 60 s after listening even if
+// warm-up is still running.
 - (void)deliverCliBootstrapIfNeeded {
     if (self.cliBootstrapSent) return;
     if (self.state == OCEngineStateStopped) return;
     self.cliBootstrapSent = YES;
-    [self deliverPostServeBootstrap];
+    NSDate *listening = self.listeningAt ?: [NSDate date];
+    NSTimeInterval sinceListening = [[NSDate date] timeIntervalSinceDate:listening];
+    NSTimeInterval delay = sinceListening < 15.0 ? 15.0 - sinceListening : 0;
+    if (delay > 0) {
+        [self appendEngineLog:[NSString stringWithFormat:@"Post-serve bootstrap deferred %.0f s (serve warm-up window)", delay]];
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        [strongSelf deliverPostServeBootstrap];
+    });
+    // 60 s backstop for diagnostics: if warm-up outlasts it,
+    // diagnostics still land (they are how a wedged serve
+    // gets named), just never inside the first 15 s.
+    NSTimeInterval diagDelay = 60.0 - sinceListening;
+    if (diagDelay < 15.0) diagDelay = 15.0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(diagDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        if (strongSelf.diagnosticsBootstrapSent) return;
+        [strongSelf appendEngineLog:@"Diagnostics bootstrap backstop (60 s after listening)"];
+        [strongSelf deliverDiagnosticsBootstrap];
+    });
 }
 
 // Post-serve tuning delivery: file through the server API,
@@ -2325,6 +2374,8 @@ static NSString *OCEngineStripANSI(NSString *line) {
 }
 
 - (void)deliverDiagnosticsBootstrap {
+    if (self.diagnosticsBootstrapSent) return;
+    self.diagnosticsBootstrapSent = YES;
     OCSettings *settings = [OCSettings shared];
     OCServerClient *client = [[OCServerClient alloc] initWithServerURL:settings.serverURL password:[settings serverPassword]];
     NSData *data = [[self diagnosticsBootstrap] dataUsingEncoding:NSUTF8StringEncoding];
@@ -2584,12 +2635,86 @@ static NSString *OCEngineStripANSI(NSString *line) {
     self.phase1GroupIndex = 0;
     self.phase1Complete = NO;
     self.postServeBootstrapSent = NO;
+    self.diagnosticsBootstrapSent = NO;
     [self setServeProgress:0 status:nil];
 #ifdef OC_KERNARIUM_LINKED
     [[OCKernGlue shared] stopGuest];
 #endif
     [self appendEngineLog:@"Engine stopped"];
     [self setState:OCEngineStateStopped];
+}
+
+// Console liveness probe: type an echo nonce into the guest
+// console and wait for it to come back. Three sends over a
+// 10 s grace; a live shell answers in well under a second.
+// The console is the ground truth for "guest alive": bridge
+// and HTTP probes fail for serve-side reasons (busy CPU,
+// dead serve, stale bridge) that say nothing about the guest.
+- (void)probeGuestConsoleWithCompletion:(void (^)(BOOL alive))completion {
+    // The expected answer is computed by the shell, so the
+    // tty's echo of the typed command cannot fake a live
+    // shell: only execution prints the nonce.
+    unsigned a = 10 + arc4random_uniform(40);
+    unsigned b = 10 + arc4random_uniform(40);
+    NSString *nonce = [NSString stringWithFormat:@"OC-ALIVE-%u", a + b];
+    NSString *command = [NSString stringWithFormat:@"echo OC-ALIVE-$((%u+%u))\n", a, b];
+    self.consoleProbeNonce = nonce;
+    self.consoleProbeSeen = NO;
+    __weak typeof(self) weakSelf = self;
+    __block NSInteger sends = 0;
+    __block void (^poll)(void);
+    poll = ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) { completion(NO); return; }
+        if (strongSelf.consoleProbeSeen) {
+            strongSelf.consoleProbeNonce = nil;
+            completion(YES);
+            return;
+        }
+        if (sends >= 3) {
+            strongSelf.consoleProbeNonce = nil;
+            completion(NO);
+            return;
+        }
+        sends++;
+        [[OCKernGlue shared] sendConsoleText:command];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), poll);
+    };
+    poll();
+}
+
+// Serve recovery without a guest restart: probe the console;
+// a live guest relaunches serve in place (phase 1 + boot
+// script, which stops any wedged serve first). Only a
+// console silent through the whole grace earns a full guest
+// restart — a probe failure alone never stops the guest
+// (device log 2026-12-09: screen off/on, probe timeout +
+// auth failure under serve CPU load, guest restart,
+// request_stop spent the process, -3 forever).
+- (void)recoverServeWithReason:(NSString *)reason {
+    if (self.foregroundRecoveryInFlight) return;
+    self.foregroundRecoveryInFlight = YES;
+    NSUInteger generation = self.serveGeneration;
+    [self appendEngineLog:[NSString stringWithFormat:@"Recovery: %@ — probing the guest console", reason]];
+    __weak typeof(self) weakSelf = self;
+    [self probeGuestConsoleWithCompletion:^(BOOL alive) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.foregroundRecoveryInFlight = NO;
+        if (generation != strongSelf.serveGeneration) return;
+        if (strongSelf.state == OCEngineStateStopped) return;
+        if (alive) {
+            [strongSelf appendEngineLog:@"Recovery: guest console alive — relaunching serve in-guest"];
+            [strongSelf setState:OCEngineStateStarting];
+            [strongSelf setServeProgress:0.5 status:@"Restarting server…"];
+            strongSelf.healthGraceUntil = [NSDate dateWithTimeIntervalSinceNow:60];
+            [strongSelf startServeWithCompletion:^(BOOL started, NSError * _Nullable error) { (void)started; (void)error; }];
+            return;
+        }
+        [strongSelf appendEngineLog:@"Recovery: guest console silent through the grace — restarting the guest"];
+        [strongSelf stopEngine];
+        [strongSelf startEngineWithCompletion:^(BOOL started, NSError * _Nullable error) { (void)started; (void)error; }];
+    }];
 }
 
 // Foreground return, after KernGlue resumed the guest (or
@@ -2651,13 +2776,12 @@ static NSString *OCEngineStripANSI(NSString *line) {
                         [innerSelf startHealthTimer];
                         return;
                     }
-                    if ([[OCKernGlue shared] guestShowsActivity]) {
-                        [innerSelf appendEngineLog:@"Foreground: probe still failing but the guest shows activity — server unresponsive, restarting engine"];
-                    } else {
-                        [innerSelf appendEngineLog:@"Foreground: guest is dead (probe failing, no console/display activity) — restarting engine"];
-                    }
-                    [innerSelf stopEngine];
-                    [innerSelf startEngineWithCompletion:^(BOOL started, NSError * _Nullable error) { (void)started; (void)error; }];
+                    // Probe + rebind both failed. The verdict
+                    // is the console's, not the probe's: a live
+                    // console relaunches serve in-guest; only
+                    // a silent console restarts the guest.
+                    innerSelf.foregroundRecoveryInFlight = NO;
+                    [innerSelf recoverServeWithReason:@"foreground probe failed after bridge rebind"];
                 }];
             });
         }];
@@ -2707,12 +2831,20 @@ static NSString *OCEngineStripANSI(NSString *line) {
                     // went (the guest logs its own stages).
                     {
                         NSDate *now = [NSDate date];
-                        long long msBoot = strongSelf.bootStartedAt ? (long long)([now timeIntervalSinceDate:strongSelf.bootStartedAt] * 1000) : -1;
-                        long long msGuest = (strongSelf.bootStartedAt && strongSelf.guestUpAt) ? (long long)([strongSelf.guestUpAt timeIntervalSinceDate:strongSelf.bootStartedAt] * 1000) : -1;
-                        long long msPhase1 = (strongSelf.guestUpAt && strongSelf.scriptStartAt) ? (long long)([strongSelf.scriptStartAt timeIntervalSinceDate:strongSelf.guestUpAt] * 1000) : -1;
-                        long long msScript = (strongSelf.scriptStartAt && strongSelf.listeningAt) ? (long long)([strongSelf.listeningAt timeIntervalSinceDate:strongSelf.scriptStartAt] * 1000) : -1;
-                        long long msProbe = strongSelf.listeningAt ? (long long)([now timeIntervalSinceDate:strongSelf.listeningAt] * 1000) : -1;
-                        long long msLoginToListening = (strongSelf.guestUpAt && strongSelf.listeningAt) ? (long long)([strongSelf.listeningAt timeIntervalSinceDate:strongSelf.guestUpAt] * 1000) : -1;
+                        // Never emit -1: a serve relaunch on a live
+                        // guest has no fresh boot mark, so fall
+                        // back to the script start (the relaunch's
+                        // own zero point).
+                        NSDate *bootMark = strongSelf.bootStartedAt ?: strongSelf.scriptStartAt ?: now;
+                        long long msBoot = (long long)([now timeIntervalSinceDate:bootMark] * 1000);
+                        long long msGuest = strongSelf.guestUpAt ? (long long)([strongSelf.guestUpAt timeIntervalSinceDate:bootMark] * 1000) : 0;
+                        NSDate *guestMark = strongSelf.guestUpAt ?: bootMark;
+                        NSDate *scriptMark = strongSelf.scriptStartAt ?: guestMark;
+                        NSDate *listeningMark = strongSelf.listeningAt ?: now;
+                        long long msPhase1 = (long long)([scriptMark timeIntervalSinceDate:guestMark] * 1000);
+                        long long msScript = (long long)([listeningMark timeIntervalSinceDate:scriptMark] * 1000);
+                        long long msProbe = (long long)([now timeIntervalSinceDate:listeningMark] * 1000);
+                        long long msLoginToListening = (long long)([listeningMark timeIntervalSinceDate:guestMark] * 1000);
                         [strongSelf appendEngineLog:[NSString stringWithFormat:@"TIMING host total=%lldms guest-boot=%lldms phase1=%lldms script=%lldms probe=%lldms login-to-listening=%lldms", msBoot, msGuest, msPhase1, msScript, msProbe, msLoginToListening]];
                     }
                     // Phase 2 of the bootstrap goes now, not with
@@ -2754,6 +2886,18 @@ static NSString *OCEngineStripANSI(NSString *line) {
                             if (engine.state == OCEngineStateStopped) return;
                             [engine runWarmUpIfNeeded];
                         });
+                        // Bootstrap backstop: warm-up normally
+                        // triggers the post-serve bootstrap at
+                        // its end; if warm-up hangs, the
+                        // bootstrap still lands 60 s after
+                        // listening (idempotent via
+                        // cliBootstrapSent).
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            OCEngine *engine = weakEngine;
+                            if (!engine) return;
+                            if (engine.state == OCEngineStateStopped) return;
+                            [engine deliverCliBootstrapIfNeeded];
+                        });
                     }
                     // Running now means the server answers, not the
                     // CLI marker: the marker is a console line
@@ -2780,12 +2924,16 @@ static NSString *OCEngineStripANSI(NSString *line) {
             if (strongSelf.healthGraceUntil && [[NSDate date] compare:strongSelf.healthGraceUntil] == NSOrderedAscending) return;
             strongSelf.healthFailures++;
             if (strongSelf.healthFailures >= 3) {
-                // Guest died (iOS suspended or killed the app).
-                // Files do not persist in this engine (see
-                // PERSISTENCE-TODO), processes do not: mark stopped
-                // and try to restart the server.
-                [strongSelf stopEngine];
-                [strongSelf startEngineWithCompletion:^(BOOL started, NSError * _Nullable error) { (void)started; (void)error; }];
+                // Three failed probes say serve is not
+                // answering; they do not say the guest died.
+                // A busy serve times probes out (device log
+                // 2026-12-09: timeout + auth failure at 167%
+                // serve CPU, then a guest restart spent the
+                // process). Recover by console verdict:
+                // relaunch serve in-guest, restart the guest
+                // only if the console is silent.
+                strongSelf.healthFailures = 0;
+                [strongSelf recoverServeWithReason:@"three consecutive health probe failures"];
             }
         }];
     }];

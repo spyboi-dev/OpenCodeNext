@@ -4,25 +4,26 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 
-// Release t7 carries boot.sh and tools.tar.xz. t1-t6
+// Release t8 carries boot.sh and tools.tar.xz. t1-t7
 // stay published untouched: earlier builds pin their
 // boot script hashes, and replacing an asset would break
-// their script-update path. t7: the bundle is v3
-// unchanged (same SHA-256); the boot script adds the
-// warm-boot fast path (marker version + hash, cheap
-// binary checks, cached socat proof — no receive, no
-// extract, no chmod walk on a current install),
-// per-stage TIMING lines, 250 ms listening poll, and
-// version checks moved behind serve. t6's mode
-// normalization, socat execution proof, and stage-tagged
-// errors carry over, as do t5's DNS stub fix,
+// their script-update path. t8: the bundle is v3
+// unchanged (same SHA-256); serve launches through an
+// enabled systemd unit (opencode-serve.service) so serve
+// init overlaps guest boot instead of starting after the
+// console login, with Restart=on-failure relaunching a
+// dead serve in-guest, and the watcher ignores widen to
+// .local/.config/tmp/.npm/.bun. t7's warm-boot fast path,
+// per-stage TIMING lines, and 250 ms listening poll carry
+// over, as do t6's mode normalization, socat execution
+// proof, and stage-tagged errors, and t5's DNS stub fix,
 // serve-first order, and background apt extras.
-NSString *const kOCBootScriptSHA256 = @"ac69d564a326afc83070d1fac4f5e76495012c987d2db82dd321d6424a87ae02";
-const long long kOCBootScriptSize = 33518;
+NSString *const kOCBootScriptSHA256 = @"967491d457f01e08fb2277a2232fcb5beefe4f02546eedf0c56a192508442096";
+const long long kOCBootScriptSize = 36166;
 NSString *const kOCToolBundleSHA256 = @"7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2";
 const long long kOCToolBundleSize = 121922160;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t7";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t8";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {

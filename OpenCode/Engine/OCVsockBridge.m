@@ -38,6 +38,8 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
     NSLock *_fdsLock;
     NSTimeInterval _lastConnectFailLogAt;
     NSUInteger _suppressedConnectFails;
+    NSTimeInterval _lastCloseLogAt;
+    NSUInteger _suppressedCloses;
 }
 @end
 
@@ -190,10 +192,26 @@ static void OCTuneBridgeFd(int fd, BOOL tcp) {
     close(vsock);
     [self untrackFd:client];
     [self untrackFd:vsock];
-    // One line per connection, so a reconnect loop is visible in
-    // engine.log as short-lived connections instead of silence.
+    // Throttled like connect failures (one line per 30 s with
+    // the suppressed count): a busy server closes dozens of
+    // short connections a minute, and one line each buried the
+    // boot story (device log 2026-12-09). The aggregate still
+    // shows a reconnect loop as a rising suppressed count.
     NSTimeInterval lived = [NSDate timeIntervalSinceReferenceDate] - openedAt;
-    [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: connection closed after %.1fs", _vsockPort, lived]];
+    NSTimeInterval closeNow = [NSDate timeIntervalSinceReferenceDate];
+    @synchronized (self) {
+        if (closeNow - _lastCloseLogAt >= 30.0) {
+            if (_suppressedCloses > 0) {
+                [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: connection closed after %.1fs (%lu more closed in the last 30 s)", _vsockPort, lived, (unsigned long)_suppressedCloses]];
+            } else {
+                [[OCEngine shared] appendEngineLog:[NSString stringWithFormat:@"Bridge %u: connection closed after %.1fs", _vsockPort, lived]];
+            }
+            _lastCloseLogAt = closeNow;
+            _suppressedCloses = 0;
+        } else {
+            _suppressedCloses++;
+        }
+    }
 }
 
 - (void)pumpFrom:(int)src to:(int)dst {

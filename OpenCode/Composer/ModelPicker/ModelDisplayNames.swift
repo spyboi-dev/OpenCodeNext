@@ -69,3 +69,14 @@ extension SharedReaderKey where Self == BackgroundFileStorageKey<[String: ModelD
     Self[BackgroundFileStorageKey(.documentsDirectory.appending(component: "model-display-names.json")), default: [:]]
   }
 }
+
+extension SharedReaderKey where Self == BackgroundFileStorageKey<[String: OpenCodeModelCatalog]>.Default {
+  /// The last live catalogue per server, seeded into the session
+  /// state at load so the composer and picker work instantly on
+  /// a cold server while the live read refreshes behind them
+  /// (a cold serve's first model list took 14 s of provider
+  /// init, device log 2026-12-09).
+  static var modelCatalogByServer: Self {
+    Self[BackgroundFileStorageKey(.documentsDirectory.appending(component: "model-catalog.json")), default: [:]]
+  }
+}

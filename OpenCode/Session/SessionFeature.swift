@@ -333,6 +333,7 @@ struct SessionFeature {
     @Shared(.recentModelIDs) var recentModelIDs: [String] = []
     @Shared(.modelVariants) var modelVariants: [String: String] = [:]
     @Shared(.modelDisplayNamesByServer) var modelDisplayNamesByServer: [String: ModelDisplayNames] = [:]
+    @Shared(.modelCatalogByServer) var modelCatalogByServer: [String: OpenCodeModelCatalog] = [:]
     @Shared(.voiceModeEnabled) var voiceModeEnabled = false
     @Shared(.openAIAPIKey) var openAIAPIKey: String?
     @Shared(.xaiAPIKey) var xaiAPIKey: String?

@@ -95,13 +95,31 @@ jobs:
           # rootfs-build); the base image is the plain TermX
           # slim fix10 (TermX pin hashes). The app downloads
           # boot.sh + tools.tar.xz itself (OCToolsInstall,
-          # t7 pins) and pushes them to the guest over the
+          # t8 pins) and pushes them to the guest over the
           # vsock bridge; phase 1 never fetches over the
           # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t7" OpenCode/Engine/OCToolsInstall.m
-          grep -q "ac69d564a326afc83070d1fac4f5e76495012c987d2db82dd321d6424a87ae02" OpenCode/Engine/OCToolsInstall.m
+          grep -q "releases/download/t8" OpenCode/Engine/OCToolsInstall.m
+          grep -q "967491d457f01e08fb2277a2232fcb5beefe4f02546eedf0c56a192508442096" OpenCode/Engine/OCToolsInstall.m
           grep -q "7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2" OpenCode/Engine/OCToolsInstall.m
+          # 2026-12-09 screen-off/on + slow start: stop takes
+          # the clean poweroff path (wasBooted captured before
+          # the stop, request_stop never spends the process),
+          # boot waits for run-end classification, foreground
+          # recovery probes the guest console and relaunches
+          # serve in-guest instead of restarting the guest,
+          # guest RAM caps at 2048 MiB, bridge close lines
+          # throttle, and the cached model catalogue seeds
+          # the composer while the live read refreshes.
+          grep -q "stopUsedRequestStop" OpenCode/Engine/KernGlue.m
+          grep -q "classifiedGeneration" OpenCode/Engine/KernGlue.m
+          grep -q "capped at 2048" OpenCode/Engine/KernGlue.m
+          grep -q "OC-ALIVE" OpenCode/Engine/OCEngine.m
+          grep -q "recoverServeWithReason" OpenCode/Engine/OCEngine.m
+          grep -q "Post-serve bootstrap deferred" OpenCode/Engine/OCEngine.m
+          grep -q "suppressedCloses" OpenCode/Engine/OCVsockBridge.m
+          grep -q "modelCatalogByServer" OpenCode/Session/SessionFeature+Models.swift
+          grep -q "applyCatalog" OpenCode/Session/SessionFeature+Models.swift
           # 2026-12-08 slow start: warm phase 1 launches a
           # current script in two groups (receiver lines
           # only behind OC-SCRIPT-STALE), the guest signals

@@ -1390,3 +1390,88 @@ one bundle extract (script and bundle version changed).
 Close and reopen twice: warm boots should reach Connected
 in about 5 s. Return engine.log with the TIMING lines
 either way.
+
+## Fix round after 10adb62 — start time and screen-off/on (build pending)
+
+Device test of 10adb62 (2026-12-09, log 12:38–12:45):
+warm boot script fast (tools 315 ms, script total 5.6 s,
+login-to-listening 6.5 s) but perceived start still ~15 s,
+and screen off/on after start restarted the engine,
+sometimes crashing into "refusing to start".
+
+Root causes, verified in code:
+
+- Perceived start: guest boot ~4 s + script 5.6 s + host
+  model warm-up 14.3 s. Serve-launch→listening 5038 ms;
+  the first model list ran provider init at 167% serve
+  CPU, and the post-serve and diagnostics bootstraps ran
+  inside that window and competed for the same CPU.
+- Screen off/on: `KernGlue.stopGuest` cleared `_booted`
+  synchronously, then the stop block checked `_booted` to
+  choose the clean power-off path — always false, so
+  every stop issued `request_stop` and spent the
+  process; the next run returned -3. `request_stop` can
+  also make `run()` return 0 while the runtime is spent,
+  and the run-end classification read that 0 as a clean
+  power-off. Boot could also read the previous run's
+  teardown state before its classification ran on the
+  lifecycle queue. Three failed health probes (serve busy,
+  not guest dead) triggered a full guest restart into the
+  same spent-process path.
+- Jetsam: guest RAM 3264 MiB against serve RSS ~277 MB;
+  kills landed 13 s after a successful listening.
+- Host TIMING printed total=-1ms guest-boot=-1ms:
+  `startServeWithCompletion` cleared the boot marks the
+  TIMING line reads.
+- Bridge "connection closed" lines were unthrottled.
+
+Fixes:
+
+- Model catalogue cached per server
+  (`modelCatalogByServer`) and seeded into the session
+  state instantly; the live read refreshes behind it and
+  never gates the composer. Post-serve and diagnostics
+  bootstraps fire at warm-up completion, never inside
+  the first 15 s after listening, no later than 60 s.
+  Serve launches through an enabled systemd unit (boot
+  script t8) so serve init overlaps guest boot;
+  `Restart=on-failure` relaunches a dead serve in-guest.
+  Watcher ignores widen to .local/.config/tmp/.npm/.bun.
+- Stop keeps `_booted` until the run thread clears it,
+  so the clean power-off path is reachable;
+  `_stopUsedRequestStop` keeps a request_stop 0 from
+  reading as a clean power-off. Boot waits for the
+  previous run's classification
+  (`_classifiedGeneration`). Foreground and health
+  recovery probe the guest console with a computed-nonce
+  echo (`OC-ALIVE`, 10 s grace): a live console
+  relaunches serve in-guest; only a silent console
+  restarts the guest. The -3 path is unreachable from
+  the screen-off/on flow.
+- Guest RAM capped at 2048 MiB over the budget formula
+  (cap logs its decision). Verified against the real
+  serve binary under qemu: serve RSS 383–410 MB after
+  model-list work (device-native ~277 MB), node ~114 MB;
+  serve + tool calls + headless Chromium fit inside
+  2 GiB with headroom.
+- Host TIMING marks survive the serve launch and fall
+  back to the script start; -1 is never emitted.
+- Bridge close lines throttle to one per 30 s with a
+  suppressed count, like refusals.
+
+Fixture: five consecutive fresh boots green; warm-boot
+script TIMING total under 6 s with a measured listening
+delta; serve-killed-in-guest boot relaunches serve via
+the unit and reaches listening; unit + env file (600)
+asserted. t8 pins: boot.sh SHA-256 967491d4… (36,166
+bytes), tools.tar.xz SHA-256 7a0514eb… (bundle v3,
+unchanged). Release t8 published 2026-12-09.
+
+Device test owed on the fix build: update install over
+10adb62; warm boot launch→usable UI ≤8 s with the model
+list instant from cache; screen off/on after start
+recovers without a guest restart (log shows probe OK or
+"Recovery: guest console alive — relaunching serve
+in-guest", never -3); TIMING host line has no -1; guest
+RAM log shows the 2048 MiB cap; bridge close lines
+throttled. Return engine.log either way.
