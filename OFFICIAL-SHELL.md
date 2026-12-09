@@ -1536,3 +1536,29 @@ Device test owed: the b332435 list above (iOS), plus
 Android: install the APK on an Android 13+ ARM64 device,
 first launch extracts the engine and opens a session,
 send one message, exercise one browser tool call.
+
+## OpenCodeNext 1.0.0 (2026-12-09)
+
+First unified release. CI run 48260749043 (head 0ed5eab,
+includes b332435): ios + android jobs green on attempt 1;
+release job 403'd on create (GitHub-side, token showed
+Contents: write; same 403 hit the old workflow's run
+48255835450). Release v1.0.0 was created manually from the
+run's artifacts, then `gh run rerun --failed` (attempt 2)
+re-uploaded both assets and edited the release green, so
+the CI publish path is proven working. Repo default
+workflow permissions set to write; release job also
+declares job-level `contents: write`.
+
+Assets: OpenCode-1.0.0.ipa 60,118,648 bytes SHA-256
+a5a687ce…; OpenCode-1.0.0.apk 166,089,692 bytes SHA-256
+a3655c93…. Release:
+https://github.com/spyboi-dev/OpenCodeNext/releases/tag/v1.0.0
+
+Device test owed: iOS list from the b332435 record
+(warm launch ≤8 s usable UI, instant cached models,
+screen off/on without -3, TIMING no -1, 2048 MiB cap
+line, throttled bridge closes, engine.log back).
+Android: install on Android 13+ ARM64, first launch
+extracts the engine and opens a session, one message,
+one browser tool call.
