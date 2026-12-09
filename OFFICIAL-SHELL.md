@@ -1497,6 +1497,22 @@ root. Sources are separate, not mixed.
   publishes tag `opencode-<sha>` with `OpenCode-<sha>.ipa`
   + `OpenCode-<sha>.apk`. Every main push builds and
   releases both platforms.
+- Upstream sync (2026-12-09, user direction "every release
+  update the code so we are updated"): standing rule in
+  AGENTS.md Shipping. The workflow runs an `upstream-sync` job
+  before builds (push, dispatch, and weekly Monday 06:00 UTC):
+  it compares `UPSTREAM.md` with anomalyco/opencode-mobile dev,
+  applies the upstream diff (ios/ to root, android/ to
+  android/) with our files protected, verifies with the
+  bootstrap check, and commits the sync; conflicts outside our
+  files file an "Upstream sync conflict" issue and the release
+  proceeds on current code. Scheduled runs build only when the
+  sync changed something. Engine pin is checked against
+  anomalyco/opencode releases; a newer engine files an issue
+  with the bundle-rebuild steps (no CI bundle rebuild). First
+  sync 2026-12-09: upstream dev still at the adoption commit
+  246428c2, so no shell changes to merge; engine 2.5.0 is
+  newer than the 2.3.0 pin, issue #1 filed.
 - Release naming changed 2026-12-09 (user direction): version
   names, not SHAs. A `version` job derives the next patch from
   the latest `v*` tag (first release 1.0.0); tag `v<version>`,

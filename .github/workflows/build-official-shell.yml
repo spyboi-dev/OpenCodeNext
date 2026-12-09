@@ -4,12 +4,34 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    # Weekly upstream pickup (Monday 06:00 UTC). A scheduled run
+    # builds only when the sync changed something.
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
+  upstream-sync:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+      changed: ${{ steps.sync.outputs.changed }}
+      proceed: ${{ steps.sync.outputs.proceed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/upstream-sync.sh
+
   version:
+    needs: upstream-sync
+    if: needs.upstream-sync.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -17,6 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ needs.upstream-sync.outputs.sha }}
       - id: v
         run: |
           LATEST=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -1)
@@ -30,7 +53,8 @@ jobs:
           echo "next version: $NEXT"
 
   ios:
-    needs: version
+    needs: [upstream-sync, version]
+    if: needs.upstream-sync.outputs.proceed == 'true'
     env:
       VERSION: ${{ needs.version.outputs.version }}
     # xcode-27 image: the upstream source targets Swift 6.3 (Xcode 27);
@@ -40,6 +64,8 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.upstream-sync.outputs.sha }}
 
       - name: Check engine bootstrap payloads
         run: python3 scripts/check-engine-bootstrap.py
@@ -438,7 +464,8 @@ jobs:
           path: ${{ env.IPA_NAME }}
 
   android:
-    needs: version
+    needs: [upstream-sync, version]
+    if: needs.upstream-sync.outputs.proceed == 'true'
     env:
       VERSION: ${{ needs.version.outputs.version }}
       OC_VERSION_NAME: ${{ needs.version.outputs.version }}
@@ -446,6 +473,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.upstream-sync.outputs.sha }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -495,14 +524,17 @@ jobs:
           path: ${{ env.APK_NAME }}
 
   release:
-    needs: [version, ios, android]
+    needs: [upstream-sync, version, ios, android]
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      SYNC_SHA: ${{ needs.upstream-sync.outputs.sha }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.upstream-sync.outputs.sha }}
 
       - name: Download IPA
         uses: actions/download-artifact@v4
@@ -534,5 +566,5 @@ jobs:
             gh release upload "$TAG" "$IPA" "$APK" --clobber
             gh release edit "$TAG" --title "OpenCode $VERSION" --notes "$NOTES"
           else
-            gh release create "$TAG" "$IPA" "$APK" --target "$GITHUB_SHA" --title "OpenCode $VERSION" --notes "$NOTES"
+            gh release create "$TAG" "$IPA" "$APK" --target "$SYNC_SHA" --title "OpenCode $VERSION" --notes "$NOTES"
           fi
