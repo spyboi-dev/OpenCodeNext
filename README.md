@@ -23,7 +23,9 @@ Added by these builds:
   filesystem, project import/export via Files, port forwarding
   (3000, 5000, 8080, 8888), apt package management
 - Android: bundled ARM64 engine in a foreground service, native
-  WebView bridge for `tools.browser.*`
+  WebView bridge for `tools.browser.*` (tabs, navigation, DOM
+  snapshots, JS evaluate, input, screenshots, dialogs, console
+  and network diagnostics, downloads, uploads, HTML preview)
 
 ## Install
 
@@ -35,7 +37,8 @@ Requires iOS 26.0 or later. First launch downloads the Debian
 guest image and the tool bundle.
 
 Android: install the APK by sideloading. Requires Android 13 or
-later on ARM64. First launch extracts the bundled engine.
+later on ARM64. First launch extracts the bundled engine and
+opens a new session.
 
 ## How it works
 
@@ -47,7 +50,6 @@ the guest running when the app is not in the foreground.
 
 Android: the app extracts the bundled `opencode` binary and runs
 `opencode serve` on 127.0.0.1:41298 in a foreground service.
-Detail: [android/README.md](android/README.md).
 
 ## Build
 
@@ -58,13 +60,17 @@ iOS source is at the repo root; the workflow builds it on an
 Xcode 27 runner.
 
 Android source is in `android/`. Local build needs JDK 17 and
-Android SDK platform 37:
+Android SDK platform 37. The engine binary is fetched from this
+repo's `android-engine-v0.1.0` release and verified by SHA-256:
 
 ```sh
 cd android
 bash scripts/fetch-engine.sh
 ./gradlew :app:assembleRelease
 ```
+
+`bash build.sh` does both steps. Tests: `bash scripts/check.sh`.
+Android conventions: [android/AGENTS.md](android/AGENTS.md).
 
 ## Credits
 
