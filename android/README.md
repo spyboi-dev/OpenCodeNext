@@ -28,7 +28,7 @@ Added by this build:
 
 Requires Android 13 or later on ARM64.
 
-Download `OpenCode-<sha>.apk` from
+Download `OpenCode-<version>.apk` from
 [Releases](https://github.com/spyboi-dev/OpenCodeNext/releases),
 allow installs from your browser or file manager, and install.
 First launch extracts the engine and opens a new session.

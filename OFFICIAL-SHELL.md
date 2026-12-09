@@ -1497,6 +1497,13 @@ root. Sources are separate, not mixed.
   publishes tag `opencode-<sha>` with `OpenCode-<sha>.ipa`
   + `OpenCode-<sha>.apk`. Every main push builds and
   releases both platforms.
+- Release naming changed 2026-12-09 (user direction): version
+  names, not SHAs. A `version` job derives the next patch from
+  the latest `v*` tag (first release 1.0.0); tag `v<version>`,
+  title "OpenCode <version>", assets `OpenCode-<version>.ipa`
+  + `OpenCode-<version>.apk`. iOS MARKETING_VERSION and Android
+  versionName carry the same version; build numbers use the
+  workflow run number.
 - iOS pins moved to the new repo name for future builds:
   OCToolsInstall t8 base URL, OCGuestInstall
   rootfs-termx-fix10 base URL, Send Feedback issue URL,

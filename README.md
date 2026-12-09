@@ -4,8 +4,8 @@ OpenCode for iPhone and Android, with the OpenCode server running
 on the phone. Code, sessions, and tools stay on the device. Models
 connect over the internet.
 
-Releases carry both builds: `OpenCode-<sha>.ipa` and
-`OpenCode-<sha>.apk`.
+Releases carry both builds: `OpenCode-<version>.ipa` and
+`OpenCode-<version>.apk`.
 
 ## Features
 
