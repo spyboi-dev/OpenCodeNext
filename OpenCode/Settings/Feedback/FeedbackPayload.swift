@@ -49,7 +49,7 @@ nonisolated struct FeedbackEnvironment: Equatable, Sendable {
 
 /// Builds the prefilled GitHub new-issue URL for this port's repository.
 nonisolated enum FeedbackIssueURL {
-  static let newIssue = URL(string: "https://github.com/spyboi-dev/opencode-ios/issues/new")!
+  static let newIssue = URL(string: "https://github.com/spyboi-dev/OpenCodeNext/issues/new")!
 
   /// The issue title: the subject when one was typed, else the category and
   /// the message's first line.

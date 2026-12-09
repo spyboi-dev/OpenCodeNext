@@ -1,4 +1,4 @@
-name: Build Official Shell
+name: Build OpenCodeNext
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  ios:
     # xcode-27 image: the upstream source targets Swift 6.3 (Xcode 27);
     # macos-26 carries only Xcode 26.x and its Swift rejects the
     # macro-generated CasePathable conformances under default MainActor
@@ -36,7 +36,7 @@ jobs:
           if grep -R "api.blhp.app" OpenCode OpenCodeShare; then echo "FAIL Bellhop endpoint present"; exit 1; fi
           if grep -R "bh_pub_" OpenCode OpenCodeShare; then echo "FAIL Bellhop key present"; exit 1; fi
           if grep -R "mobile-notifications/pair" OpenCode OpenCodeShare; then echo "FAIL notification pairing call present"; exit 1; fi
-          grep -q "https://github.com/spyboi-dev/opencode-ios/issues/new" OpenCode/Settings/Feedback/FeedbackPayload.swift
+          grep -q "https://github.com/spyboi-dev/OpenCodeNext/issues/new" OpenCode/Settings/Feedback/FeedbackPayload.swift
           test -f OpenCode/Settings/WhatsNew/Entries/2026-12-06-01-voice-notifications-feedback.swift
           python3 - <<'PY'
           import plistlib
@@ -353,10 +353,10 @@ jobs:
           # with the deep app sign below, as in every earlier build.
           codesign --force --deep --sign - --entitlements OpenCode/OpenCode.entitlements Payload/OpenCode.app
           SHORT=$(git rev-parse --short=7 HEAD)
-          zip -qr "OpenCode-Official-$SHORT.ipa" Payload
-          shasum -a 256 "OpenCode-Official-$SHORT.ipa"
-          ls -lh "OpenCode-Official-$SHORT.ipa"
-          echo "IPA_NAME=OpenCode-Official-$SHORT.ipa" >> "$GITHUB_ENV"
+          zip -qr "OpenCode-$SHORT.ipa" Payload
+          shasum -a 256 "OpenCode-$SHORT.ipa"
+          ls -lh "OpenCode-$SHORT.ipa"
+          echo "IPA_NAME=OpenCode-$SHORT.ipa" >> "$GITHUB_ENV"
           echo "SHORT_SHA=$SHORT" >> "$GITHUB_ENV"
 
       - name: Verify linkage
@@ -414,13 +414,96 @@ jobs:
           name: ${{ env.IPA_NAME }}
           path: ${{ env.IPA_NAME }}
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licenses and install platform 37
+        run: |
+          SDK_MANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -maxdepth 3 -name sdkmanager | head -n 1)"
+          if [[ -n "$SDK_MANAGER" ]]; then
+            yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDK_MANAGER" "platforms;android-37" "build-tools;37.0.0" >/dev/null 2>&1 || true
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch bundled ARM64 engine archive
+        working-directory: android
+        run: bash scripts/fetch-engine.sh
+
+      - name: Check engine assets
+        run: |
+          test -x android/app/src/main/assets/engine/opencode
+          test -f android/app/src/main/assets/engine/lib/ld-linux-aarch64.so.1
+          echo "engine assets present"
+
+      - name: Build release APK
+        working-directory: android
+        run: ./gradlew :app:assembleRelease --no-daemon --console=plain
+
+      - name: Stage APK
+        run: |
+          SHORT=$(git rev-parse --short=7 HEAD)
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "apk: $APK"
+          test -n "$APK"
+          cp "$APK" "OpenCode-$SHORT.apk"
+          sha256sum "OpenCode-$SHORT.apk"
+          ls -lh "OpenCode-$SHORT.apk"
+          echo "APK_NAME=OpenCode-$SHORT.apk" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$SHORT" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_NAME }}
+
+  release:
+    needs: [ios, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download IPA
+        uses: actions/download-artifact@v4
+        with:
+          pattern: OpenCode-*.ipa
+          merge-multiple: true
+
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          pattern: OpenCode-*.apk
+          merge-multiple: true
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="opencode-$SHORT_SHA"
+          SHORT=$(git rev-parse --short=7 HEAD)
+          TAG="opencode-$SHORT"
+          IPA="OpenCode-$SHORT.ipa"
+          APK="OpenCode-$SHORT.apk"
+          test -f "$IPA"
+          test -f "$APK"
+          sha256sum "$IPA" "$APK"
+          NOTES="OpenCode for iOS and Android. The engine runs on the phone; models connect over the internet.
+
+          iOS: ad-hoc signed IPA. Install with SideStore, AltStore, or LiveContainer. Requires iOS 26.0 or later.
+          Android: APK for Android 13 or later on ARM64. Install by sideloading."
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$IPA_NAME" --clobber
+            gh release upload "$TAG" "$IPA" "$APK" --clobber
+            gh release edit "$TAG" --title "OpenCode $SHORT" --notes "$NOTES"
           else
-            gh release create "$TAG" "$IPA_NAME" --target "$GITHUB_SHA" --title "OpenCode $SHORT_SHA" --notes "OpenCode for iOS. Ad-hoc signed; install with SideStore, AltStore, or LiveContainer."
+            gh release create "$TAG" "$IPA" "$APK" --target "$GITHUB_SHA" --title "OpenCode $SHORT" --notes "$NOTES"
           fi

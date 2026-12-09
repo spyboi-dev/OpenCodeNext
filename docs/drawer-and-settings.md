@@ -1103,7 +1103,7 @@ issue on GitHub under their own account.
   server's friendly label. No logs, tokens, server addresses, model, agent, or screen
   name.
 - **Opening:** `FeedbackIssueURL` builds
-  `https://github.com/spyboi-dev/opencode-ios/issues/new` with the encoded title and
+  `https://github.com/spyboi-dev/OpenCodeNext/issues/new` with the encoded title and
   body. `FeedbackFeature` opens it through the `openURL` dependency and dismisses the
   form when the page opens. When it cannot, the form stays with “Couldn’t open GitHub.
   Try again.”

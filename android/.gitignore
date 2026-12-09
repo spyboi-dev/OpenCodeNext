@@ -1,0 +1,28 @@
+# Gradle / build outputs
+.gradle/
+build/
+**/build/
+.kotlin/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+# Local config and secrets
+local.properties
+*.keystore
+*.jks
+google-services.json
+secrets.properties
+.env*
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+.externalNativeBuild/
+.cxx/
+__pycache__/
+# Bundled prebuilt ARM64 CLI engine binaries (fetched via scripts/fetch-engine.sh)
+app/src/main/assets/engine/*
+!app/src/main/assets/engine/.gitkeep

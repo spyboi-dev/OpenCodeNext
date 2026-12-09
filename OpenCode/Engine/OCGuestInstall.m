@@ -81,7 +81,7 @@
 // gunzip cleanly instead of being frozen mid-write and killed
 // while suspended.
 NSString *const kOCGuestImageChunkBaseURL =
-    @"https://github.com/spyboi-dev/opencode-ios/releases/download/rootfs-termx-fix10/";
+    @"https://github.com/spyboi-dev/OpenCodeNext/releases/download/rootfs-termx-fix10/";
 // The on-disk name stays stable across base releases: the
 // fingerprint and the update flow key on this path, and an
 // older release's image at the same path is an update, not a

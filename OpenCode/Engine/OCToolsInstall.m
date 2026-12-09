@@ -23,7 +23,7 @@ const long long kOCBootScriptSize = 36166;
 NSString *const kOCToolBundleSHA256 = @"7a0514eb9f23ee3eda0a15721bde42a97a2e53918379700556f256bd365743b2";
 const long long kOCToolBundleSize = 121922160;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/opencode-ios/releases/download/t8";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/OpenCodeNext/releases/download/t8";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {

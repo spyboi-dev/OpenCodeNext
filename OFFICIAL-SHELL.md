@@ -1475,3 +1475,41 @@ recovers without a guest restart (log shows probe OK or
 in-guest", never -3); TIMING host line has no -1; guest
 RAM log shows the 2048 MiB cap; bridge close lines
 throttled. Return engine.log either way.
+
+## Repo rename + Android integration (2026-12-09)
+
+User direction: the repo is now **OpenCodeNext**
+(`spyboi-dev/OpenCodeNext`, renamed from `opencode-ios`)
+because it carries both platforms. Android source lives in
+`android/` (Kotlin/Compose Gradle project, structure
+untouched, its `.github/` dropped); iOS stays at the repo
+root. Sources are separate, not mixed.
+
+- Engine asset moved: `opencode-engine-aarch64.tar.gz`
+  (93,211,918 bytes, SHA-256 a30ed786…) republished under
+  tag `android-engine-v0.1.0` on OpenCodeNext;
+  `android/scripts/fetch-engine.sh` defaults point there.
+- Unified workflow (`.github/workflows/build-official-shell.yml`,
+  name "Build OpenCodeNext"): `ios` job (xcode-27, all prior
+  assertion steps intact), `android` job (ubuntu-latest,
+  JDK 17 temurin, platform 37, fetch-engine,
+  `:app:assembleRelease`), `release` job needs both and
+  publishes tag `opencode-<sha>` with `OpenCode-<sha>.ipa`
+  + `OpenCode-<sha>.apk`. Every main push builds and
+  releases both platforms.
+- iOS pins moved to the new repo name for future builds:
+  OCToolsInstall t8 base URL, OCGuestInstall
+  rootfs-termx-fix10 base URL, Send Feedback issue URL,
+  CI grep updated. Shipped builds keep working through
+  GitHub's rename redirect.
+- Root README rewritten for OpenCodeNext (anti-slop checker
+  clean, 0 banned hits); repo description and topics set
+  for both platforms.
+- The iOS-only run 48255835450 (b332435) was superseded by
+  the unified run at the integration head, which includes
+  b332435.
+
+Device test owed: the b332435 list above (iOS), plus
+Android: install the APK on an Android 13+ ARM64 device,
+first launch extracts the engine and opens a session,
+send one message, exercise one browser tool call.
