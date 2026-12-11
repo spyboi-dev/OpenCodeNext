@@ -4,13 +4,14 @@
 #import "OCGuestInstall.h"
 #import "OCEngine.h"
 
-// Release t9 carries boot.sh and tools.tar.xz. t1-t8
+// Release t10 carries boot.sh and tools.tar.xz. t1-t9
 // stay published untouched: earlier builds pin their
 // boot script hashes, and replacing an asset would break
-// their script-update path. t9: bundle v4 carries
-// OpenCode 2.5.0 (route and config compatibility smoked
+// their script-update path. t10: bundle v5 carries
+// OpenCode 2.5.1 (route and config compatibility smoked
 // against the pinned binary before shipping); the script
-// is t8 with the v4 pins. t8: serve launches through an
+// is t9 with the v5 pins. t9: bundle v4 carried OpenCode
+// 2.5.0. t8: serve launches through an
 // enabled systemd unit (opencode-serve.service) so serve
 // init overlaps guest boot instead of starting after the
 // console login, with Restart=on-failure relaunching a
@@ -20,12 +21,12 @@
 // over, as do t6's mode normalization, socat execution
 // proof, and stage-tagged errors, and t5's DNS stub fix,
 // serve-first order, and background apt extras.
-NSString *const kOCBootScriptSHA256 = @"d6e0e1ce9068055c74a5aca08cd920ba13d9c1b75af7e0b84d1bb16dd68db4b3";
+NSString *const kOCBootScriptSHA256 = @"d5aa847da7c0e9371c6236cb62fa25bc57b4f8873b05670c735fe946e225d5fc";
 const long long kOCBootScriptSize = 36166;
-NSString *const kOCToolBundleSHA256 = @"8a899dc33295c2b8663dd075f4a40abfd5d54794ee053d6937ca8bf02836cccc";
-const long long kOCToolBundleSize = 130014216;
+NSString *const kOCToolBundleSHA256 = @"7c562f3899863e205655e001c56e7a3c91179433f96758e577f997256fdff8e0";
+const long long kOCToolBundleSize = 131389424;
 
-static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/OpenCodeNext/releases/download/t9";
+static NSString *const kOCToolsBaseURL = @"https://github.com/spyboi-dev/OpenCodeNext/releases/download/t10";
 static NSString *const kOCVerifiedToolsKey = @"oc.verified-tools";
 
 static void OCToolsLog(NSString *line) {

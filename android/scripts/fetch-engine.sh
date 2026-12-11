@@ -8,9 +8,9 @@ ENGINE_DIR="$ASSETS_DIR/engine"
 JNILIBS_DIR="$ROOT_DIR/app/src/main/jniLibs/arm64-v8a"
 
 REPO="${OPENCODE_ENGINE_REPO:-spyboi-dev/OpenCodeNext}"
-TAG="${OPENCODE_ENGINE_TAG:-android-engine-v2.5.0}"
+TAG="${OPENCODE_ENGINE_TAG:-android-engine-v2.5.1}"
 ASSET_NAME="opencode-engine-aarch64.tar.gz"
-EXPECTED_SHA256="b1a7411511315d47a82b124122e91ce852d970f21f34486f0edc5302590311aa"
+EXPECTED_SHA256="cd340feb6ec35e9ccabc26fba681fd6623322f98ade7279ae4cd169ec61b6750"
 URL="${OPENCODE_ENGINE_URL:-https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME}"
 ENGINE_VERSION="${TAG#android-engine-v}"
 

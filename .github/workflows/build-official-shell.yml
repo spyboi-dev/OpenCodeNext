@@ -147,13 +147,13 @@ jobs:
           # rootfs-build); the base image is the plain TermX
           # slim fix10 (TermX pin hashes). The app downloads
           # boot.sh + tools.tar.xz itself (OCToolsInstall,
-          # t9 pins) and pushes them to the guest over the
+          # t10 pins) and pushes them to the guest over the
           # vsock bridge; phase 1 never fetches over the
           # guest network (2026-12-07 DNS failure).
           grep -q "opencode-boot.sh" OpenCode/Engine/OCEngine.m
-          grep -q "releases/download/t9" OpenCode/Engine/OCToolsInstall.m
-          grep -q "d6e0e1ce9068055c74a5aca08cd920ba13d9c1b75af7e0b84d1bb16dd68db4b3" OpenCode/Engine/OCToolsInstall.m
-          grep -q "8a899dc33295c2b8663dd075f4a40abfd5d54794ee053d6937ca8bf02836cccc" OpenCode/Engine/OCToolsInstall.m
+          grep -q "releases/download/t10" OpenCode/Engine/OCToolsInstall.m
+          grep -q "d5aa847da7c0e9371c6236cb62fa25bc57b4f8873b05670c735fe946e225d5fc" OpenCode/Engine/OCToolsInstall.m
+          grep -q "7c562f3899863e205655e001c56e7a3c91179433f96758e577f997256fdff8e0" OpenCode/Engine/OCToolsInstall.m
           # 2026-12-09 screen-off/on + slow start: stop takes
           # the clean poweroff path (wasBooted captured before
           # the stop, request_stop never spends the process),
