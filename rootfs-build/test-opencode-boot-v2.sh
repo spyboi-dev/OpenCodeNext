@@ -296,10 +296,10 @@ grep -q "Tools bundle received" "$OUT" || fail "bundle received line missing"
 grep -q "PROGRESS 35 Verifying tools" "$OUT" || fail "verify progress missing"
 grep -q "PROGRESS 50 Extracting tools" "$OUT" || fail "extract progress missing"
 grep -q "PROGRESS 60 Starting vsock proxies" "$OUT" || fail "proxy progress missing"
-grep -q "Tools installed (bundle v4)" "$OUT" || fail "tools installed line missing"
-[ -f "$FIX/tools/.installed-v4" ] || fail "bundle marker missing"
-[ "$(cat "$FIX/tools/.installed-v4")" = "4 $BUNDLE_SHA" ] || fail "bundle marker does not carry version + hash"
-[ "$(cat "$FIX/tools/.socat-ok-v4")" = "$BUNDLE_SHA" ] || fail "socat proof cache missing"
+grep -q "Tools installed (bundle v5)" "$OUT" || fail "tools installed line missing"
+[ -f "$FIX/tools/.installed-v5" ] || fail "bundle marker missing"
+[ "$(cat "$FIX/tools/.installed-v5")" = "5 $BUNDLE_SHA" ] || fail "bundle marker does not carry version + hash"
+[ "$(cat "$FIX/tools/.socat-ok-v5")" = "$BUNDLE_SHA" ] || fail "socat proof cache missing"
 for stage in dns receive verify extract chmod socat proxies tools recipe migrations serve-launch listening total; do
   grep -q "TIMING stage=$stage " "$OUT" || fail "TIMING stage $stage missing"
 done
@@ -354,7 +354,7 @@ run_boot
 WARM_MS=$(( $(date +%s%3N) - WARM_T0 ))
 echo "warm boot fixture time: ${WARM_MS}ms"
 [ "$WARM_MS" -lt 5000 ] || fail "warm boot took ${WARM_MS}ms (target under 5000ms)"
-grep -q "OC-TOOLS-CURRENT v4" "$OUT" || fail "warm boot did not signal tools current"
+grep -q "OC-TOOLS-CURRENT v5" "$OUT" || fail "warm boot did not signal tools current"
 if grep -q "OC-RECV" "$OUT"; then fail "warm boot requested a bundle push"; fi
 if grep -q "Extracting tools" "$OUT"; then fail "warm boot re-extracted the bundle"; fi
 grep -q "socat: WITH_VSOCK 1 · VSOCK-LISTEN present (cached proof" "$OUT" || fail "warm boot did not use the cached socat proof"
@@ -366,7 +366,7 @@ WARM_TOTAL_MS=$(grep -o "TIMING stage=total elapsed=[0-9]*ms" "$OUT" | tail -1 |
 [ -n "$WARM_TOTAL_MS" ] || fail "warm boot TIMING total missing"
 [ "$WARM_TOTAL_MS" -lt 6000 ] || fail "warm boot script total ${WARM_TOTAL_MS}ms (target under 6000ms)"
 grep -q "serve already running (systemd unit" "$OUT" || fail "warm boot did not reuse the boot-started serve"
-grep -q "Tools already installed (bundle v4)" "$OUT" || fail "second run did not skip tool install"
+grep -q "Tools already installed (bundle v5)" "$OUT" || fail "second run did not skip tool install"
 grep -q "DNS: resolv.conf already the resolved stub" "$OUT" || fail "second run DNS fix not idempotent"
 [ "$("$FIX/bin/npm")" = "npm-fixture" ] || fail "second run did not repair the npm link"
 grep -q "Browser recipe already installed (v3)" "$OUT" || fail "second run recipe not idempotent"
@@ -380,14 +380,14 @@ grep -q "^server listening$" "$OUT" || fail "second run did not reach listening"
 # upgrades in place: cheap verification passes, the socat
 # proof re-runs once (no cache yet), the marker gains the
 # hash, and no bundle push happens.
-echo "4" > "$FIX/tools/.installed-v4"
-rm -f "$FIX/tools/.socat-ok-v4"
+echo "5" > "$FIX/tools/.installed-v5"
+rm -f "$FIX/tools/.socat-ok-v5"
 run_boot
-grep -q "OC-TOOLS-CURRENT v4" "$OUT" || fail "legacy marker boot did not take the warm path"
+grep -q "OC-TOOLS-CURRENT v5" "$OUT" || fail "legacy marker boot did not take the warm path"
 if grep -q "OC-RECV" "$OUT"; then fail "legacy marker boot requested a bundle push"; fi
 grep -q "socat: socat version 1.8.0.3" "$OUT" || fail "legacy marker boot did not re-run the socat proof"
-[ "$(cat "$FIX/tools/.installed-v4")" = "4 $BUNDLE_SHA" ] || fail "legacy marker not upgraded with the hash"
-[ "$(cat "$FIX/tools/.socat-ok-v4")" = "$BUNDLE_SHA" ] || fail "socat proof cache not rewritten"
+[ "$(cat "$FIX/tools/.installed-v5")" = "5 $BUNDLE_SHA" ] || fail "legacy marker not upgraded with the hash"
+[ "$(cat "$FIX/tools/.socat-ok-v5")" = "$BUNDLE_SHA" ] || fail "socat proof cache not rewritten"
 grep -q "^server listening$" "$OUT" || fail "legacy marker boot did not reach listening"
 
 # User AGENTS.md without our marker is left untouched.
@@ -406,7 +406,7 @@ PUSHER=$!
 if run_boot; then fail "damaged bundle boot unexpectedly succeeded"; fi
 wait $PUSHER || true
 grep -q "ERROR \[download\] Couldn't download the tools — the guest didn't receive them" "$OUT" || fail "damaged bundle delivery not named"
-[ ! -f "$FIX/tools/.installed-v4" ] || fail "marker written for damaged bundle"
+[ ! -f "$FIX/tools/.installed-v5" ] || fail "marker written for damaged bundle"
 
 # Case 3b: damaged first, good second: the receiver's
 # BAD loop accepts the retry and the boot succeeds.
@@ -415,7 +415,7 @@ PUSHER=$!
 run_boot
 wait $PUSHER
 grep -q "Tools bundle received" "$OUT" || fail "BAD-then-good bundle not received"
-[ -f "$FIX/tools/.installed-v4" ] || fail "BAD-then-good marker missing"
+[ -f "$FIX/tools/.installed-v5" ] || fail "BAD-then-good marker missing"
 grep -q "^server listening$" "$OUT" || fail "BAD-then-good boot did not reach listening"
 
 # Case 4: no push at all: the wait names the missing
@@ -490,7 +490,7 @@ rm -f /tmp/boot.sh.new /tmp/boot.ready /tmp/recv.ready /tmp/recv.pl
 # boot log exists. Marker present (case 5b installed
 # it), bin dir a regular file: linking the tools must
 # fail by name.
-[ -f "$FIX/tools/.installed-v4" ] || fail "case 7 setup has no marker"
+[ -f "$FIX/tools/.installed-v5" ] || fail "case 7 setup has no marker"
 touch "$FIX/binfile"
 if OC_BIN_DIR="$FIX/binfile" run_boot; then fail "broken-link boot unexpectedly succeeded"; fi
 grep -q "OC-BOOTSTRAP-START" "$OUT" || fail "start marker missing on broken boot"

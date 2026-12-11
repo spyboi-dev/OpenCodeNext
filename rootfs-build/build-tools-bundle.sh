@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build the first-boot tool bundle (release t9): OpenCode
-# 2.5.0 + Node 22 + socat + the vsock proxy units, as
+# Build the first-boot tool bundle (release t10): OpenCode
+# 2.5.1 + Node 22 + socat + the vsock proxy units, as
 # tools.tar.xz. The base image is the plain TermX slim
 # fix10; the boot script (opencode-boot-v2.sh, published
-# as boot.sh on t9) installs this bundle into the guest
+# as boot.sh on t10) installs this bundle into the guest
 # overlay on first boot. The app downloads both files
 # host-side and pushes them to the guest; t1-t4 stay
 # published untouched for older builds.
@@ -18,8 +18,8 @@
 # that sets LD_LIBRARY_PATH.
 #
 # Pins: node v22.23.5 linux-arm64 tarball SHA-256
-# 8bd3dc69... (nodejs.org SHASUMS256), opencode v2.5.0
-# linux-arm64 tarball SHA-256 23ca0076... (anomalyco/opencode
+# 8bd3dc69... (nodejs.org SHASUMS256), opencode v2.5.1
+# linux-arm64 tarball SHA-256 6afc1b95... (anomalyco/opencode
 # release SHA256SUMS), socat 1.8.0.3-1+deb13u1 + libwrap0
 # 7.6.q-36 (Debian trixie arm64 .debs in bundle-work/debs).
 # Bump OC_BUNDLE_VERSION in opencode-boot-v2.sh and the
@@ -33,8 +33,8 @@ cd "$WORK"
 
 NODE_VER="v22.23.5"
 NODE_SHA="8bd3dc69"
-OC_VER="v2.5.0"
-OC_SHA="23ca0076a63c187405eb16a659cb4de319200b16d022915baa84fda5f759836c"
+OC_VER="v2.5.1"
+OC_SHA="6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372"
 
 if [ ! -f node.tar.xz ]; then
   curl -fsSL "https://nodejs.org/dist/$NODE_VER/node-$NODE_VER-linux-arm64.tar.xz" -o node.tar.xz
