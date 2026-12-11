@@ -5,20 +5,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ASSETS_DIR="$ROOT_DIR/app/src/main/assets"
 ENGINE_DIR="$ASSETS_DIR/engine"
+JNILIBS_DIR="$ROOT_DIR/app/src/main/jniLibs/arm64-v8a"
 
 REPO="${OPENCODE_ENGINE_REPO:-spyboi-dev/OpenCodeNext}"
 TAG="${OPENCODE_ENGINE_TAG:-android-engine-v2.5.0}"
 ASSET_NAME="opencode-engine-aarch64.tar.gz"
 EXPECTED_SHA256="b1a7411511315d47a82b124122e91ce852d970f21f34486f0edc5302590311aa"
 URL="${OPENCODE_ENGINE_URL:-https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME}"
+ENGINE_VERSION="${TAG#android-engine-v}"
 
-if [[ -f "$ENGINE_DIR/opencode" && -f "$ENGINE_DIR/lib/ld-linux-aarch64.so.1" ]]; then
-  echo "[OK] Bundled engine assets already present in $ENGINE_DIR"
+if [[ -f "$JNILIBS_DIR/libopencode.so" && -f "$ENGINE_DIR/engine-libs.txt" ]]; then
+  echo "[OK] Bundled engine payload already staged (jniLibs + assets/engine)"
   exit 0
 fi
 
 TMP_FILE="$(mktemp -t opencode-engine.XXXXXX.tar.gz)"
-cleanup() { rm -f "$TMP_FILE"; }
+TMP_DIR="$(mktemp -d -t opencode-engine.XXXXXX)"
+cleanup() { rm -f "$TMP_FILE"; rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 
 echo "[*] Downloading $URL ..."
@@ -45,16 +48,62 @@ if [[ -n "$ACTUAL_SHA256" && "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
   exit 1
 fi
 
-mkdir -p "$ASSETS_DIR"
-echo "[*] Extracting engine bundle into $ASSETS_DIR ..."
-if tar -xzf "$TMP_FILE" -C "$ASSETS_DIR" 2>/dev/null; then
+echo "[*] Extracting engine bundle ..."
+if tar -xzf "$TMP_FILE" -C "$TMP_DIR" 2>/dev/null; then
   true
 elif command -v python3 >/dev/null 2>&1; then
-  python3 -c 'import tarfile,sys; tarfile.open(sys.argv[1],"r:gz").extractall(sys.argv[2])' "$TMP_FILE" "$ASSETS_DIR"
+  python3 -c 'import tarfile,sys; tarfile.open(sys.argv[1],"r:gz").extractall(sys.argv[2])' "$TMP_FILE" "$TMP_DIR"
 else
   echo "[ERR] Failed to extract $TMP_FILE" >&2
   exit 1
 fi
 
-chmod +x "$ENGINE_DIR/opencode" "$ENGINE_DIR/rg" "$ENGINE_DIR/lib/"* 2>/dev/null || true
-echo "[OK] Engine bundle ready in $ENGINE_DIR"
+SRC_DIR="$TMP_DIR/engine"
+if [[ ! -f "$SRC_DIR/opencode" || ! -f "$SRC_DIR/lib/ld-linux-aarch64.so.1" ]]; then
+  echo "[ERR] Engine bundle layout unexpected: $SRC_DIR/opencode or lib/ld-linux-aarch64.so.1 missing" >&2
+  exit 1
+fi
+
+# Executable payload ships as native libraries so it lands in nativeLibraryDir,
+# where Android allows exec; app data files are not executable on strict devices.
+# Library files keep their SONAME as the symlink name the loader searches for.
+mkdir -p "$JNILIBS_DIR" "$ENGINE_DIR"
+find "$JNILIBS_DIR" -maxdepth 1 -name '*.so' -delete
+find "$ENGINE_DIR" -maxdepth 1 -type f ! -name '.gitkeep' -delete
+rm -rf "$ENGINE_DIR/lib"
+
+cp "$SRC_DIR/opencode" "$JNILIBS_DIR/libopencode.so"
+cp "$SRC_DIR/rg" "$JNILIBS_DIR/librg.so"
+
+MANIFEST="$ENGINE_DIR/engine-libs.txt"
+{
+  echo "version $ENGINE_VERSION"
+  for lib in "$SRC_DIR"/lib/*; do
+    name="$(basename "$lib")"
+    case "$name" in
+      *.so.*)
+        base="${name%%.so.*}"
+        libfile="lib${base#lib}.so"
+        ;;
+      *.so)
+        # Plain duplicates of versioned libraries (libc.so next to libc.so.6) share a SONAME; skip them.
+        if compgen -G "$SRC_DIR/lib/${name}.*" >/dev/null; then
+          continue
+        fi
+        libfile="$name"
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    cp "$lib" "$JNILIBS_DIR/$libfile"
+    echo "$name $libfile"
+  done
+} > "$MANIFEST"
+
+# Non-executable data stays in assets and is copied to filesDir at runtime.
+cp "$SRC_DIR/ca-certificates.crt" "$ENGINE_DIR/ca-certificates.crt"
+
+chmod +x "$JNILIBS_DIR"/*.so
+echo "[OK] Engine $ENGINE_VERSION staged: $(ls "$JNILIBS_DIR" | wc -l | tr -d ' ') native libraries, data in $ENGINE_DIR"
+cat "$MANIFEST"

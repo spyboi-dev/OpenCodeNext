@@ -26,3 +26,6 @@ __pycache__/
 # Bundled prebuilt ARM64 CLI engine binaries (fetched via scripts/fetch-engine.sh)
 app/src/main/assets/engine/*
 !app/src/main/assets/engine/.gitkeep
+
+# Bundled engine native libraries (staged by scripts/fetch-engine.sh)
+app/src/main/jniLibs/arm64-v8a/*.so

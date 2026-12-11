@@ -55,6 +55,13 @@ android {
             isProfileable = true
         }
     }
+    packaging {
+        jniLibs {
+            // The bundled engine ships as native libraries and must be extracted
+            // to nativeLibraryDir, where Android allows exec.
+            useLegacyPackaging = true
+        }
+    }
     buildFeatures {
         buildConfig = true
     }

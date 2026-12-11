@@ -502,9 +502,12 @@ jobs:
 
       - name: Check engine assets
         run: |
-          test -x android/app/src/main/assets/engine/opencode
-          test -f android/app/src/main/assets/engine/lib/ld-linux-aarch64.so.1
-          echo "engine assets present"
+          test -f android/app/src/main/jniLibs/arm64-v8a/libopencode.so
+          test -f android/app/src/main/jniLibs/arm64-v8a/libld-linux-aarch64.so
+          test -f android/app/src/main/jniLibs/arm64-v8a/libsigsys_trap.so
+          test -f android/app/src/main/assets/engine/engine-libs.txt
+          test -f android/app/src/main/assets/engine/ca-certificates.crt
+          echo "engine payload staged as native libraries"
 
       - name: Decode release keystore
         env:

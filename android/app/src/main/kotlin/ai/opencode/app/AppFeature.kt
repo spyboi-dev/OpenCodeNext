@@ -282,6 +282,14 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
                     lines += listOf("", context.detailText)
                 }
             }
+            val engineDiagnostics = if (serverURL.startsWith(ai.opencode.app.engine.LocalEngineManager.ENGINE_URL)) {
+                ai.opencode.app.engine.LocalEngineManager.failureDiagnostics()
+            } else {
+                emptyList()
+            }
+            if (engineDiagnostics.isNotEmpty()) {
+                lines += listOf("", "Local engine:") + engineDiagnostics
+            }
             return (lines + listOf("", "Message:", message)).joinToString("\n")
         }
 
