@@ -1704,3 +1704,36 @@ device model, Android version/SDK, and page size.
 Verified: qemu-aarch64 smoke of the new layout (read-only
 native dir, SONAME symlinks, serve on 41298, /api/info
 200, version 2.5.0). CI run 48742652612 builds v1.0.2.
+
+## Engine 2.5.1 (2026-12-11)
+
+Adopted OpenCode engine 2.5.1 (issue #2, user-confirmed).
+Upstream 2.5.1 is a patch release: desktop tab-strip and
+model-picker fixes plus core bug fixes; no serve CLI,
+config, auth, or route changes. Verified against the
+pinned binary before shipping: every route the shells
+call is present in the 2.5.1 OpenAPI surface, and a live
+qemu serve smoke answered /api/info (version 2.5.1),
+/api/model, session create, /api/form, /api/fs/list,
+/api/experimental/fs/write, and /api/config with 200,
+401 without credentials.
+
+iOS: tool bundle v5 (tools.tar.xz 131,389,424 bytes,
+SHA-256 7c562f38...) on boot script release t10 (boot.sh
+36,166 bytes, SHA-256 d5aa847d...); pins updated in
+OCToolsInstall.m and the CI greps. Guest fixture green:
+five fresh boots, warm boot 1693 ms, serve-killed
+recovery through the unit. Guest commit 8c58180.
+
+Android: engine archive rebuilt with the 2.5.1 binary
+(release android-engine-v2.5.1, 136,335,812 bytes,
+SHA-256 cd340feb...); fetch-engine.sh pins updated. ELF
+PT_LOAD alignment stays 64 KB.
+
+CI run 48776174826 (head 8d34dd7) succeeded on attempt
+1 and published v1.0.3: OpenCode-1.0.3.ipa (60,118,679
+bytes, SHA-256 40ed7865...) and OpenCode-1.0.3.apk
+(183,372,681 bytes, SHA-256 29bbb0a6...). Digests match
+the release; the APK signature verifies (v2 scheme) and
+its engine manifest reads version 2.5.1; the IPA binary
+carries the t10 pins.
