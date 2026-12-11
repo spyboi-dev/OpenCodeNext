@@ -6,8 +6,8 @@ it in the sync commit.
 
 | Source | Upstream | Branch / pin | Synced |
 | --- | --- | --- | --- |
-| iOS shell | anomalyco/opencode-mobile | ios dev @ 246428c2d11069ddac184e84a2802cf412f9e89d | 2026-12-09 |
-| Android shell | anomalyco/opencode-android | android dev @ 15101d93afedc2bcb3621fa75a42e9985fd4837c | 2026-12-09 |
+| iOS shell | anomalyco/opencode-mobile | ios dev @ e528d98472913d74e9c13119c6b284ac4238529b | 2026-12-09 |
+| Android shell | anomalyco/opencode-android | android dev @ a700677101aa002796345ab344f6e11f631a8d77 | 2026-12-09 |
 | Engine | anomalyco/opencode | 2.5.0 (v2.5.0) | 2026-12-09 |
 
 Mapping: upstream `ios/` lands at the repo root; the
