@@ -1675,3 +1675,32 @@ cap line, return engine.log. Android: install the signed
 APK on Android 13+ ARM64, first launch extracts the 2.5.0
 engine and opens a session, one message, one browser tool
 call.
+
+## Android engine exec fix (2026-12-11)
+
+Field failure on some Android devices: "Couldn't connect to
+This Device", ConnectException to 127.0.0.1:41298 after 29
+attempts; the bundled engine never listened. Root cause:
+the engine payload was extracted to filesDir and exec'd
+from there; with targetSdk 37, W^X/SELinux denies execve
+and PROT_EXEC mmap from app_data_file on stricter
+devices/OEMs, so the engine died instantly while other
+devices allowed it. ELF PT_LOAD alignment is already
+64 KB, so 16 KB-page devices were not the cause.
+
+Fix (commit 7d439ef): the executable payload (engine
+binary, glibc loader and libraries, libsigsys_trap, rg)
+ships as jniLibs lib*.so files and executes from
+nativeLibraryDir (extractNativeLibs, legacy packaging);
+versioned SONAMEs the loader searches for are symlinks in
+filesDir/engine/lib. Data files (certificates, library
+manifest) stay in filesDir, versioned by engine version
+so updates re-extract. Startup retries once after
+re-extracting data, then falls back to a filesDir copy of
+the payload. The connection error report now carries the
+engine exit code, launch route, last 40 output lines,
+device model, Android version/SDK, and page size.
+
+Verified: qemu-aarch64 smoke of the new layout (read-only
+native dir, SONAME symlinks, serve on 41298, /api/info
+200, version 2.5.0). CI run 48742652612 builds v1.0.2.
